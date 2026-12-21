@@ -5,9 +5,9 @@ CFLAGS  := -march=rv32i -mabi=ilp32 -O2 -Wall -Wextra \
            -ffreestanding -nostdlib -fno-builtin -I.
 LDFLAGS := -T linker.ld -nostdlib
 
-APPS := app_hello app_bounce app_npu_dot
+APPS := app_hello app_bounce app_npu_dot app_tetris
 
-.PHONY: all clean
+.PHONY: all clean test-host
 all: $(addsuffix .hex,$(APPS))
 
 %.elf: crt0.s %.c libn2ai.h linker.ld
@@ -22,5 +22,9 @@ all: $(addsuffix .hex,$(APPS))
 	d+=b'\\x00'*((-len(d))%4); \
 	print('\\n'.join(f'{w:08x}' for w in struct.unpack('<'+'I'*(len(d)//4),d)))" $< > $@
 
+test-host: test_tetris_host.c tetris_core.h
+	cc -O2 -Wall -Wextra -Werror test_tetris_host.c -o test_tetris_host
+	./test_tetris_host
+
 clean:
-	rm -f *.elf *.bin *.hex
+	rm -f *.elf *.bin *.hex test_tetris_host

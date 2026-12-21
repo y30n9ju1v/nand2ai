@@ -95,4 +95,6 @@ include::part4-sys/11-hdmi-console-and-shell.adoc[]
 
 include::part4-sys/11b-user-app-sdk-and-examples.adoc[]
 
+include::part4-sys/11c-hdmi-tetris-game.adoc[]
+
 include::part4-sys/12-capstone-heterogeneous-os.adoc[]

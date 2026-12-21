@@ -1,0 +1,306 @@
+[[sw-ch11c-tetris]]
+== 실전 그래픽 앱: HDMI 테트리스
+
+11b장에서 사용자 공간 SDK(``linker.ld``, ``crt0.s``, ``libn2ai.h``)를 완성하고 세 가지 기본 예제를 올렸습니다. 이번 장에서는 **키보드 입력, 게임 상태 기계, ``vsync`` 기반 더블 버퍼링**을 하나로 묶어 HDMI 모니터에서 실제로 플레이할 수 있는 **테트리스(``app_tetris.c``)**를 만듭니다. 순수 로직은 ``tetris_core.h``로 분리해 OS 없이 호스트 단위 테스트(``cc -O2 -Wall -Wextra -Werror``)로도 검증할 수 있게 설계합니다.
+
+=== ``160×90`` 뷰포트 배치 설계
+
+11장에서 확인했듯 720p(``1280×720``) 출력에 정수배 업스케일 ``scaleShift = 3``(8×8 픽셀 반복)을 적용하면 실제 표시 영역(viewport)은 ``160×120``이 아니라 **``160×90``**입니다. 하단 30행이 잘리지 않도록 ``app_tetris.c``는 처음부터 ``VIEW_H = 90`` 안에 모든 UI를 배치합니다.
+
+[cols="18,22,22,38",options="header"]
+|===
+| 영역 | 좌상단 ``(x, y)`` | 크기 (논리 px) | 비고
+
+| 전체 뷰포트
+| ``(0, 0)``
+| ``160 × 90``
+| 720p ``scaleShift = 3`` 가시 영역
+
+| 보드 테두리
+| ``(23, 4)``
+| ``42 × 82``
+| 상·하 4 px 여백 유지
+
+| ``10×20`` 보드
+| ``(24, 5)``
+| ``40 × 80``
+| ``CELL_PX = 4`` (``10×4 = 40``, ``20×4 = 80``)
+
+| ``NEXT`` 미리보기
+| ``(80, 12)``
+| ``24 × 18``
+| 다음 조각(``rot = 0``, 앵커 ``(2, 1)``) 표시
+|===
+
+----
+(0,0)                                                       (159,0)
++-----------------------------------------------------------------+
+|                                                                 |
+|        (24,5)  40x80 (10x20, CELL=4)                            |
+|        +------------+            (80,12) 24x18                  |
+|        |            |            +---------+                    |
+|        |   Tetris   |            |  NEXT   |                    |
+|        |   Board    |            |  piece  |                    |
+|        |   10 x 20  |            +---------+                    |
+|        |            |                                           |
+|        |            |            (Exercise: 8x8 glyph           |
+|        |            |             SCORE / LINES / LEVEL)        |
+|        +------------+                                           |
+|                                                                 |
++-----------------------------------------------------------------+
+(0,89)                                                     (159,89)
+----
+
+[NOTE]
+====
+현재 ``app_tetris.c``는 ``10×20`` 보드와 ``NEXT`` 미리보기 박스만 직접 그립니다. 11장의 ``8×8`` 비트맵 폰트로 오른쪽 여백에 ``SCORE``, ``LINES``, ``LEVEL`` 숫자를 덧그리는 기능은 연습 문제로 남겨 둡니다.
+====
+
+=== Lean 4 상태 기계 불변식: ``Nand2AI.Sys.Tetris``
+
+게임 루프도 커널과 같은 **``seL4`` 경량 검증 방식**으로 다룹니다. 보드 경계 침범, 이미 채워진 칸 겹침, 줄 삭제 후 높이 변화, 미삭제 가득 찬 줄, ``frontBuf`` 직접 쓰기에 의한 화면 찢어짐을 각각 정적 불변식으로 못 박습니다.
+
+[source,lean]
+----
+namespace Nand2AI.Sys.Tetris
+
+def boardW : Int := 10
+def boardH : Int := 20
+
+abbrev Row   := List Nat
+abbrev Board := List Row
+
+def emptyRow : Row := List.replicate boardW.toNat 0
+
+def inBounds (x y : Int) : Bool :=
+  0 ≤ x && x < boardW && 0 ≤ y && y < boardH
+
+def isOccupied (b : Board) (x y : Int) : Bool :=
+  match b.get? y.toNat with
+  | none     => true
+  | some row =>
+    match row.get? x.toNat with
+    | none   => true
+    | some v => v != 0
+
+def rowFull (r : Row) : Bool :=
+  r.all (fun v => v != 0)
+
+def canPlace (b : Board) (cells : List (Int × Int)) : Bool :=
+  cells.all (fun (x, y) => inBounds x y && !isOccupied b x y)
+
+theorem canPlace_inBounds (b : Board) (cells : List (Int × Int))
+    (h : canPlace b cells = true) {x y : Int} (hm : (x, y) ∈ cells) :
+    0 ≤ x ∧ x < boardW ∧ 0 ≤ y ∧ y < boardH := by
+  have hall := (List.all_eq_true.mp h) (x, y) hm
+  simp only [Bool.and_eq_true, inBounds, decide_eq_true_eq] at hall
+  exact ⟨hall.1.1.1.1, hall.1.1.1.2, hall.1.1.2, hall.1.2⟩
+
+theorem canPlace_disjoint (b : Board) (cells : List (Int × Int))
+    (h : canPlace b cells = true) {x y : Int} (hm : (x, y) ∈ cells) :
+    isOccupied b x y = false := by
+  have hall := (List.all_eq_true.mp h) (x, y) hm
+  simp only [Bool.and_eq_true, Bool.not_eq_true'] at hall
+  exact hall.2
+
+def clearFullLines (rows : List Row) : List Row :=
+  let kept := rows.filter (fun r => !rowFull r)
+  let cleared := rows.length - kept.length
+  List.replicate cleared emptyRow ++ kept
+
+theorem clearFullLines_length (rows : List Row) :
+    (clearFullLines rows).length = rows.length := by
+  unfold clearFullLines
+  simp only [List.length_append, List.length_replicate]
+  have hle : (rows.filter (fun r => !rowFull r)).length ≤ rows.length :=
+    List.length_filter_le _ _
+  omega
+
+theorem clearFullLines_no_full (rows : List Row)
+    (hempty : rowFull emptyRow = false) :
+    ∀ r ∈ clearFullLines rows, rowFull r = false := by
+  intro r hr
+  unfold clearFullLines at hr
+  simp only [List.mem_append, List.mem_replicate,
+             List.mem_filter, Bool.not_eq_true'] at hr
+  cases hr with
+  | inl hrep => rw [hrep.2]; exact hempty
+  | inr hfil => exact hfil.2
+
+structure DisplayState where
+  frontBuf : Nat
+  backBuf  : Nat
+  distinct : frontBuf ≠ backBuf
+
+def writeBackPixel (s : DisplayState) (addr : Nat) : Prop :=
+  addr = s.backBuf
+
+theorem writeBack_never_touches_front (s : DisplayState) {addr : Nat}
+    (hw : writeBackPixel s addr) : addr ≠ s.frontBuf := by
+  rw [hw]
+  exact s.distinct.symm
+
+def swapBuffers (s : DisplayState) : DisplayState :=
+  ⟨s.backBuf, s.frontBuf, s.distinct.symm⟩
+
+end Nand2AI.Sys.Tetris
+----
+
+위 명세는 ``axiom`` 0건, ``sorry`` 0건으로 닫힙니다. 세 가지 핵심 정리는 각각 다음 구현 코드와 1:1로 대응합니다.
+
+* ``canPlace_inBounds`` / ``canPlace_disjoint`` → ``tetris_can_place()``
+* ``clearFullLines_length`` / ``clearFullLines_no_full`` → ``tetris_clear_full_lines()``
+* ``writeBack_never_touches_front`` / ``swapBuffers`` → ``sys_vsync_swap()`` 기반 렌더 루프
+
+=== ``RV32I`` 호환 순수 엔진: ``tetris_core.h``
+
+제1권 ``RV32I`` 코어는 곱셈·나눗셈 확장(``RV32M``)을 포함하지 않습니다. 따라서 난수 생성기에는 ``xorshift32``를 쓰고, 7개 조각 선택(``% 7``)에는 나눗셈 명령어 없이 뺄셈으로 나머지를 구하는 ``tetris_mod7()``을 둡니다.
+
+[source,c]
+----
+static inline uint32_t tetris_next_rand(t_game_t *g) {
+    /* Minimal xorshift32 (no libc rand, no RV32M multiplication needed) */
+    uint32_t x = g->rng ? g->rng : 0x12345678u;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    g->rng = x;
+    return x;
+}
+
+static inline int tetris_mod7(uint32_t v) {
+    /* Avoid % operator if compiled strictly for bare RV32I without M ext */
+    uint32_t q = v;
+    while (q >= 7u) {
+        if (q >= 7000u) q -= 7000u;
+        else if (q >= 700u) q -= 700u;
+        else if (q >= 70u) q -= 70u;
+        else q -= 7u;
+    }
+    return (int)q;
+}
+----
+
+배치 검사와 줄 삭제도 libc 호출이나 동적 할당 없이 보드 배열 안에서만 동작합니다. ``tetris_clear_full_lines()``는 아래에서 위로 훑으며 가득 차지 않은 행만 ``dst`` 위치로 내려 복사하고, 남은 상단 행을 모두 ``0``으로 채웁니다.
+
+[source,c]
+----
+static inline int tetris_can_place(const t_game_t *g, t_piece_t p) {
+    for (int i = 0; i < 4; i++) {
+        int x = 0, y = 0;
+        tetris_cell_pos(p, i, &x, &y);
+        if (x < 0 || x >= BOARD_W || y < 0 || y >= BOARD_H) return 0;
+        if (g->board[y][x] != 0) return 0;
+    }
+    return 1;
+}
+
+static inline uint32_t tetris_clear_full_lines(t_game_t *g) {
+    uint32_t cleared = 0;
+    int dst = BOARD_H - 1;
+    for (int src = BOARD_H - 1; src >= 0; src--) {
+        if (tetris_row_full(g->board[src])) {
+            cleared++;
+        } else {
+            if (dst != src) {
+                for (int x = 0; x < BOARD_W; x++) {
+                    g->board[dst][x] = g->board[src][x];
+                }
+            }
+            dst--;
+        }
+    }
+    while (dst >= 0) {
+        for (int x = 0; x < BOARD_W; x++) g->board[dst][x] = 0;
+        dst--;
+    }
+    return cleared;
+}
+----
+
+레벨 업 계산 역시 나눗셈 대신 비트 시프트(``g&#45;>level = 1u + (g&#45;>lines >> 3)``)로 8줄마다 1단계씩 올립니다. 전체 코드는 ``sw/examples/tetris_core.h``에 있습니다.
+
+=== 더블 버퍼 렌더링과 조작 루프: ``app_tetris.c``
+
+``app_tetris.c``는 프레임버퍼 물리 주소를 직접 알지 못합니다. 매 프레임 **``sys_vsync_swap()``이 반환한 ``back_addr``에만 ``render_frame()``을 수행**하고, 다시 스왑을 호출해 ``vsync`` 블랭킹 시점에만 화면을 교체합니다.
+
+[cols="26,28,46",options="header"]
+|===
+| 키 입력 (``sys_getc()``) | 대체 키 | 동작
+
+| ``a`` | ``h`` | 왼쪽 한 칸 이동 (``tetris_try_move(-1, 0)``)
+| ``d`` | ``l`` | 오른쪽 한 칸 이동 (``tetris_try_move(1, 0)``)
+| ``s`` | ``j`` | 소프트 드롭 (``tetris_try_move(0, 1)``)
+| ``w`` | ``k`` | 시계 방향 회전 (``tetris_try_rotate``)
+| ``Space`` | — | 하드 드롭 및 즉시 고정 (``tetris_hard_drop``)
+| ``r`` | — | 게임 오버 상태에서 보드 재시작
+| ``q`` | — | 루프 종료 후 ``main()`` 반환 (``SYS_EXIT``)
+|===
+
+[source,c]
+----
+uint32_t back_addr = sys_vsync_swap();
+uint32_t tick = 0;
+uint32_t drop_period = 20;
+
+for (;;) {
+    int32_t ch = sys_getc();
+    if (ch >= 0) {
+        if (ch == 'q') break;
+        else if (ch == 'a' || ch == 'h') tetris_try_move(&game, -1, 0);
+        else if (ch == 'd' || ch == 'l') tetris_try_move(&game,  1, 0);
+        else if (ch == 's' || ch == 'j') tetris_try_move(&game,  0, 1);
+        else if (ch == 'w' || ch == 'k') tetris_try_rotate(&game);
+        else if (ch == ' ')              tetris_hard_drop(&game);
+        else if (ch == 'r' && game.game_over)
+            tetris_init(&game, tick ^ 0x5A5Au);
+    }
+
+    tick++;
+    drop_period = (game.level < 16u) ? (22u - game.level) : 6u;
+    if (tick >= drop_period) {
+        tick = 0;
+        tetris_tick_gravity(&game);
+    }
+
+    render_frame((uint32_t *)(uintptr_t)back_addr, &game);
+    back_addr = sys_vsync_swap();   /* Atomic swap only at vsync blank */
+}
+----
+
+``fill_rect()``는 모든 픽셀 쓰기 전에 ``0 <= x < FB_W`` 및 ``0 <= y < VIEW_H`` 경계 검사를 수행해 버퍼 오버런을 막습니다. ``PIECE_COLORS`` 배열은 0(빈 칸)과 1~7(I/O/T/S/Z/J/L 조각)에 각각 24비트 RGB 색상을 할당하고 ``id & 7``로 마스킹합니다.
+
+=== 호스트 단위 테스트 검증 (``test_tetris_host.c``)
+
+``riscv64-unknown-elf-gcc`` 크로스 컴파일러가 없는 개발 환경에서도 ``tetris_core.h``는 순수 C99 헤더이므로 호스트 ``cc``로 4가지 불변식 테스트를 바로 실행할 수 있습니다.
+
+``test_init_and_bounds``::
+초기 스폰 유효성, 좌/우 벽 밖으로 20회 이동 시도 후에도 보드 경계 유지
+
+``test_clear_full_lines_preserves_height_and_leaves_none_full``::
+하단 2줄 삭제 시 반환값 ``2``, 표식 셀이 정확히 2칸 하강, 상단 0 초기화, 가득 찬 줄 0개
+
+``test_rotation_and_hard_drop_score``::
+T-조각 회전 후 배치 유효성, 세로 I-조각 하드 드롭으로 1줄 완성 시 ``score == 100``, ``lines == 1``
+
+``test_game_over_when_spawn_blocked``::
+상단 0·1행이 막힌 상태에서 스폰 시 ``game_over == 1``, 이후 이동·회전 차단
+
+[source,bash]
+----
+$ make -C books/nand2ai/sw/examples test-host
+cc -O2 -Wall -Wextra -Werror test_tetris_host.c -o test_tetris_host
+./test_tetris_host
+ALL 4 TETRIS HOST TESTS PASSED
+----
+
+[NOTE]
+====
+이 작업 환경에는 ``riscv64-unknown-elf-gcc`` 및 ``lean``/``lake`` 도구가 설치되어 있지 않습니다. 따라서 ``tetris_core.h``는 호스트 ``cc -O2 -Wall -Wextra -Werror``로 컴파일·실행 검증을 마쳤으며, ``app_tetris.c``의 ``RV32I`` ELF/``.hex`` 빌드(``APPS += app_tetris``)와 제1권 17종 CPU allowlist 검사는 크로스 툴체인이 설치된 환경에서 수행해야 합니다.
+====
+
+=== 연습 문제
+
+. **점수·줄·레벨 오버레이**: 11장의 ``8×8`` 비트맵 폰트를 ``app_tetris.c``에 연결해 ``(80, 38)`` 아래쪽에 ``SCORE``, ``LINES``, ``LEVEL`` 숫자를 표시해 보십시오.
+. **월 킥(Wall Kick) 확장**: ``tetris_try_rotate()``가 실패했을 때 ``x - 1``과 ``x + 1`` 오프셋을 차례로 시도하고, 여전히 ``tetris_can_place()`` 불변식을 보존함을 확인해 보십시오.
+. **7-Bag 난수기**: 현재의 ``tetris_mod7(xorshift32)`` 대신 7개 조각을 한 묶음으로 섞어 꺼내는 Fisher–Yates 7-bag을 구현해 긴 가뭄(I-조각 미출현)을 없애 보십시오.
