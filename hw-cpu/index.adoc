@@ -64,6 +64,8 @@ include::part1-cpu/10-compiler-code-generation.adoc[]
 
 include::part1-cpu/11-operating-system.adoc[]
 
+include::part1-cpu/11b-hardware-pmp-mpu.adoc[]
+
 include::part1-cpu/12-bringing-it-together.adoc[]
 
 include::part1-cpu/13-what-verification-bought-us.adoc[]

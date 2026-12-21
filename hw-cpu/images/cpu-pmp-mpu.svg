@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 315" font-family="KoPubWorldDotum, sans-serif">
+  <defs>
+    <marker id="apmp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
+    </marker>
+    <marker id="apmp-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#047857"/>
+    </marker>
+    <marker id="apmp-err" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b91c1c"/>
+    </marker>
+  </defs>
+
+  <rect width="820" height="315" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="410" y="28" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0f172a">RV32I 코어와 메모리 버스 사이의 경량 PMP/MPU (8슬롯 병렬 비교기)</text>
+
+  <!-- CPU Core -->
+  <rect x="34" y="88" width="142" height="106" rx="8" fill="#e0f2fe" stroke="#0369a1" stroke-width="1.5"/>
+  <text x="105" y="114" text-anchor="middle" font-size="12" font-weight="700" fill="#0c4a6e">RV32I 코어</text>
+  <text x="105" y="136" text-anchor="middle" font-size="9.5" fill="#075985">addr [31:0]</text>
+  <text x="105" y="152" text-anchor="middle" font-size="9.5" fill="#075985">kind ∈ {R, W, X}</text>
+  <text x="105" y="168" text-anchor="middle" font-size="9.5" fill="#075985">priv ∈ {M, U}</text>
+
+  <!-- Arrow CPU -> PMP -->
+  <line x1="176" y1="141" x2="218" y2="141" stroke="#334155" stroke-width="1.5" marker-end="url(#apmp)"/>
+
+  <!-- PMP Block -->
+  <rect x="220" y="54" width="330" height="176" rx="10" fill="#ffffff" stroke="#1e293b" stroke-width="1.6"/>
+  <text x="385" y="76" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0f172a">경량 PMP/MPU 검사기 (TLB · 페이지 테이블 없음)</text>
+
+  <!-- Slot boxes -->
+  <rect x="240" y="88" width="290" height="24" rx="4" fill="#fef3c7" stroke="#b45309" stroke-width="1.2"/>
+  <text x="385" y="104" text-anchor="middle" font-size="9.2" font-family="D2Coding, monospace" fill="#78350f">slot 0: [base, limit)  R W X  EN  L(lock)</text>
+
+  <rect x="240" y="118" width="290" height="24" rx="4" fill="#fef3c7" stroke="#b45309" stroke-width="1.2"/>
+  <text x="385" y="134" text-anchor="middle" font-size="9.2" font-family="D2Coding, monospace" fill="#78350f">slot 1: [base, limit)  R W X  EN  L(lock)</text>
+
+  <text x="385" y="158" text-anchor="middle" font-size="10" fill="#475569">⋮   (우선순위: 낮은 번호 슬롯 우선)</text>
+
+  <rect x="240" y="168" width="290" height="24" rx="4" fill="#f1f5f9" stroke="#64748b" stroke-width="1.2"/>
+  <text x="385" y="184" text-anchor="middle" font-size="9.2" font-family="D2Coding, monospace" fill="#334155">slot 7: [base, limit)  R W X  EN  L(lock)</text>
+
+  <text x="385" y="214" text-anchor="middle" font-size="9.3" font-weight="700" fill="#334155">U-mode 기본 거부(Default Deny) · M-mode L=1 강제</text>
+
+  <!-- Allow path -->
+  <line x1="550" y1="122" x2="608" y2="122" stroke="#047857" stroke-width="1.6" marker-end="url(#apmp-ok)"/>
+  <text x="579" y="114" text-anchor="middle" font-size="9" font-weight="700" fill="#047857">ALLOW</text>
+  <rect x="610" y="84" width="176" height="76" rx="8" fill="#ecfdf5" stroke="#047857" stroke-width="1.5"/>
+  <text x="698" y="110" text-anchor="middle" font-size="11.5" font-weight="700" fill="#065f46">메모리 · MMIO 버스</text>
+  <text x="698" y="129" text-anchor="middle" font-size="9.3" fill="#047857">RAM · 프레임버퍼 · GPU</text>
+  <text x="698" y="144" text-anchor="middle" font-size="9.3" fill="#047857">NPU · PWM · LiDAR</text>
+
+  <!-- Trap path -->
+  <path d="M 550 176 L 584 176 L 584 214 L 608 214" fill="none" stroke="#b91c1c" stroke-width="1.6" marker-end="url(#apmp-err)"/>
+  <text x="579" y="169" text-anchor="middle" font-size="9" font-weight="700" fill="#b91c1c">DENY</text>
+  <rect x="610" y="182" width="176" height="64" rx="8" fill="#fef2f2" stroke="#b91c1c" stroke-width="1.5"/>
+  <text x="698" y="206" text-anchor="middle" font-size="11" font-weight="700" fill="#991b1b">접근 위반 트랩</text>
+  <text x="698" y="224" text-anchor="middle" font-size="9.2" font-family="D2Coding, monospace" fill="#b91c1c">mcause = 1(X) / 5(R) / 7(W)</text>
+  <text x="698" y="238" text-anchor="middle" font-size="8.8" fill="#7f1d1d">버스 쓰기 차단 (we = 0)</text>
+
+  <!-- Bottom note -->
+  <rect x="34" y="260" width="752" height="36" rx="7" fill="#0f172a"/>
+  <text x="410" y="282" text-anchor="middle" font-size="9.8" font-weight="700" fill="#f8fafc">제3권(sw/) 6장 Region [base, limit) + RWX 계약의 실제 하드웨어 근거 — 조합 논리 1사이클 판정 (지터 0)</text>
+</svg>

@@ -1,0 +1,222 @@
+[[cpu-11b-pmp-mpu]]
+== 하드웨어 메모리 보호: 경량 PMP/MPU와 접근 위반 트랩
+
+11장까지 기본 OS의 메모리 할당자를 만들었고, 제3권 ``sw/`` 6장에서는 ``U-mode`` 프로세스를 커널과 다른 프로세스로부터 격리하기 위해 PMP 스타일 ``Region``([``base``, ``limit``), ``RWX``) 보호 모델을 사용합니다. 그런데 질문이 하나 남습니다. **“풀 MMU(``Sv32`` 페이지 테이블 + TLB)를 하드웨어에 만들어야 하는가?”**
+
+결론은 **아니오**입니다. 제4·5권의 50 Hz 실시간 제어와 워치독 마감시간에서는 페이지 폴트·TLB 미스가 예측 불가능한 지터를 만들며, Linux 같은 동적 가상 메모리도 이 시리즈의 범위 밖입니다. 대신 **고정 8슬롯 조합 논리 PMP/MPU 비교기**를 CPU와 메모리 버스 사이에 두면, **TLB 없이 1사이클 판정**으로 물리 메모리 격리를 하드웨어에서 강제할 수 있습니다.
+
+[[fig-cpu-pmp-mpu]]
+.RV32I 코어와 메모리 버스 사이에 놓이는 경량 PMP/MPU(8슬롯 병렬 비교기)
+image::cpu-pmp-mpu.svg[RV32I 코어에서 나오는 주소와 접근 종류(R/W/X) 및 특권 모드(M/U)를 8개 PMP/MPU 슬롯이 병렬 비교해 허용 시 버스로, 거부 시 mcause 1/5/7 트랩으로 분기시키는 구조,width=94%,align=center]
+
+=== ``Sv32`` MMU vs 경량 PMP/MPU 비교
+
+[cols="24,38,38",options="header"]
+|===
+| 항목 | ``Sv32`` 풀 MMU | 경량 8슬롯 PMP/MPU (본 책)
+
+| 주소 변환
+| 가상 → 물리 페이지 테이블 워크
+| 없음 (물리 주소 그대로 검사)
+
+| 실시간 지터
+| TLB 미스 · 페이지 폴트로 가변
+| **조합 논리 1사이클 고정 (지터 0)**
+
+| 하드웨어 크기
+| TLB + 워커 + 페이지 폴트 경로 (수천 LUT)
+| 비교기 8쌍 + ``RWX/L`` 플립플롭 (수십~수백 LUT)
+
+| 적합한 용도
+| 범용 멀티유저 OS (Linux 등)
+| 임베디드 RTOS · 자율 로버 · 고정 메모리 맵
+|===
+
+=== 8슬롯 레지스터 맵과 트랩 코드
+
+RISC-V 표준 PMP는 ``TOR``/``NA4``/``NAPOT`` 인코딩을 쓰지만, 본 책은 회로와 증명을 단순하게 유지하기 위해 **반열린 구간 ``[base, limit)``**을 직접 저장하는 8슬롯 레지스터를 정의합니다.
+
+[cols="22,22,56",options="header"]
+|===
+| 레지스터 | 폭 / 개수 | 비트 의미
+
+| ``pmpcfg[i]``
+| 8비트 × 8 (``i = 0..7``)
+| ``bit0=R``, ``bit1=W``, ``bit2=X``, ``bit3=EN``, ``bit7=L(lock)``
+
+| ``pmpbase[i]``
+| 32비트 × 8
+| 허용 구간 시작 물리 주소 (4바이트 정렬)
+
+| ``pmplimit[i]``
+| 32비트 × 8
+| 허용 구간 끝 주소(배타적, ``base ≤ addr < limit``)
+|===
+
+권한 위반이 일어나면 **버스 쓰기 신호(``we``)를 즉시 0으로 차단**하고, 제3권 ``sw/`` 1부의 트랩 핸들러로 아래 표준 ``mcause`` 예외 코드를 넘깁니다.
+
+[cols="18,32,50",options="header"]
+|===
+| ``mcause`` | 예외 이름 | 발생 조건
+
+| ``1`` | Instruction access fault | 명령어 페치(``exec``)가 허용 영역 밖이거나 ``X=0``
+| ``5`` | Load access fault | ``LW`` 읽기(``read``)가 허용 영역 밖이거나 ``R=0``
+| ``7`` | Store access fault | ``SW`` 쓰기(``write``)가 허용 영역 밖이거나 ``W=0``
+|===
+
+=== Lean 4 하드웨어 명세: ``Nand2AI.Cpu.Pmp``
+
+아래 명세는 ``U-mode`` 기본 거부(Default Deny), ``L=1`` 잠금 불변성, 커널·``PWM`` MMIO 무단 쓰기 차단, 그리고 제3권 ``sw/`` 6장 ``Region`` 계약과의 1:1 동치를 ``axiom=0, sorry=0``으로 증명합니다.
+
+[source,lean]
+----
+namespace Nand2AI.Cpu.Pmp
+
+inductive PrivMode where
+  | machine
+  | user
+  deriving DecidableEq, Repr
+
+inductive AccessKind where
+  | read
+  | write
+  | exec
+  deriving DecidableEq, Repr
+
+structure PmpEntry where
+  base    : Nat
+  limit   : Nat
+  r       : Bool
+  w       : Bool
+  x       : Bool
+  enabled : Bool
+  locked  : Bool
+  deriving DecidableEq, Repr
+
+inductive PmpResult where
+  | allow
+  | trap (kind : AccessKind)
+  deriving DecidableEq, Repr
+
+def PmpEntry.inRange (e : PmpEntry) (addr : Nat) : Bool :=
+  e.enabled && e.base ≤ addr && addr < e.limit
+
+def PmpEntry.permOk (e : PmpEntry) : AccessKind → Bool
+  | .read  => e.r
+  | .write => e.w
+  | .exec  => e.x
+
+def findMatch : List PmpEntry → Nat → Option PmpEntry
+  | [], _      => none
+  | e :: es, a => if e.inRange a then some e else findMatch es a
+
+def pmpCheck (mode : PrivMode) (entries : List PmpEntry)
+    (addr : Nat) (kind : AccessKind) : PmpResult :=
+  match findMatch entries addr with
+  | some e =>
+    if mode == .machine && !e.locked then .allow
+    else if e.permOk kind then .allow
+    else .trap kind
+  | none =>
+    if mode == .machine then .allow else .trap kind
+
+theorem uMode_no_match_denies (entries : List PmpEntry)
+    (addr : Nat) (kind : AccessKind) (h : findMatch entries addr = none) :
+    pmpCheck .user entries addr kind = .trap kind := by
+  simp [pmpCheck, h]
+
+theorem mMode_no_match_allows (entries : List PmpEntry)
+    (addr : Nat) (kind : AccessKind) (h : findMatch entries addr = none) :
+    pmpCheck .machine entries addr kind = .allow := by
+  simp [pmpCheck, h]
+
+theorem uMode_match_perm_denied (entries : List PmpEntry)
+    (addr : Nat) (kind : AccessKind) (e : PmpEntry)
+    (hmatch : findMatch entries addr = some e)
+    (hperm : e.permOk kind = false) :
+    pmpCheck .user entries addr kind = .trap kind := by
+  simp [pmpCheck, hmatch, hperm]
+
+def writeEntry (old new : PmpEntry) : PmpEntry :=
+  if old.locked then old else new
+
+theorem writeEntry_locked_ignored (old new : PmpEntry)
+    (h : old.locked = true) : writeEntry old new = old := by
+  simp [writeEntry, h]
+
+theorem pmp_inRange_iff_region (e : PmpEntry) (addr : Nat)
+    (he : e.enabled = true) :
+    e.inRange addr = (e.base ≤ addr && addr < e.limit) := by
+  simp [PmpEntry.inRange, he]
+
+theorem findMatch_none_of_all_out (entries : List PmpEntry) (addr : Nat)
+    (h : ∀ e ∈ entries, e.inRange addr = false) :
+    findMatch entries addr = none := by
+  induction entries with
+  | nil => rfl
+  | cons e es ih =>
+    have he : e.inRange addr = false := h e (by simp)
+    have hes : ∀ e' ∈ es, e'.inRange addr = false :=
+      fun e' hm => h e' (by simp [hm])
+    simp [findMatch, he, ih hes]
+
+end Nand2AI.Cpu.Pmp
+----
+
+마지막 두 정리는 **제3권 ``sw/`` 6장의 ``Region`` 계약이 실제 하드웨어 신호로 내려가는 다리**입니다.
+
+* **``pmp_inRange_iff_region``**: 활성화된 슬롯의 ``inRange``는 제3권 ``inRegion``(``base ≤ addr && addr < limit``)과 정확히 같습니다.
+* **``findMatch_none_of_all_out`` + ``uMode_no_match_denies``**: 커널이 사용자 태스크의 슬롯 목록에 커널 스택(``0x0400``~``0x1FFF``)과 로봇 ``PWM`` MMIO(``0x00054200``~``0x0005423F``)를 넣지 않으면, ``U-mode``의 무단 ``SW`` 명령은 반드시 ``.trap .write``(``mcause = 7``)로 막힙니다.
+* **``writeEntry_locked_ignored``**: 부팅 시 커널 코드 영역에 ``L = 1``을 걸어 두면, 설령 ``M-mode`` 버그가 생기더라도 하드웨어 리셋 전까지 그 보호 영역을 지울 수 없습니다.
+
+=== 조합 논리 SystemVerilog 스케치
+
+8슬롯 PMP/MPU 비교기는 실제로 아래 35줄 안팎의 순수 조합 논리로 합성됩니다.
+
+[source,systemverilog]
+----
+module pmp_mpu_8 (
+  input  logic        is_u_mode,
+  input  logic [31:0] addr,
+  input  logic [1:0]  kind,        // 0=read, 1=write, 2=exec
+  input  logic [7:0]  en, lock, r_bit, w_bit, x_bit,
+  input  logic [31:0] base [0:7],
+  input  logic [31:0] limit[0:7],
+  output logic        allow,
+  output logic        trap_en,
+  output logic [3:0]  mcause
+);
+  logic       hit;
+  logic [2:0] idx;
+  logic       perm_ok;
+
+  always_comb begin
+    hit = 1'b0;
+    idx = 3'd0;
+    for (int i = 7; i >= 0; i--) begin
+      if (en[i] && (addr >= base[i]) && (addr < limit[i])) begin
+        hit = 1'b1;
+        idx = i[2:0];
+      end
+    end
+    perm_ok = (kind == 2'd0) ? r_bit[idx]
+            : (kind == 2'd1) ? w_bit[idx]
+            :                  x_bit[idx];
+    if (hit)
+      allow = (!is_u_mode && !lock[idx]) ? 1'b1 : perm_ok;
+    else
+      allow = !is_u_mode;
+    trap_en = !allow;
+    mcause  = (kind == 2'd2) ? 4'd1
+            : (kind == 2'd1) ? 4'd7 : 4'd5;
+  end
+endmodule
+----
+
+``for (int i = 7; i >= 0; i--)`` 순서로 덮어쓰므로 낮은 번호 슬롯이 항상 우선합니다. 메모리 쓰기 허가 신호는 ``mem_we = is_store && allow``로 게이트해, 위반 시 **데이터 메모리가 1비트도 바뀌지 않습니다.**
+
+=== 연습 문제
+
+. **``NAPOT`` 확장**: ``base``/``limit`` 두 개의 32비트 레지스터 대신 RISC-V 표준 ``NAPOT``(Naturally Aligned Power-Of-Two) 인코딩을 쓰면 레지스터가 절반으로 줄어듭니다. 2의 거듭제곱이 아닌 크기(예: 12 KB)를 표현할 때의 장단점을 비교해 보십시오.
+. **``M-mode`` 쓰기 차단 테스트**: ``lock[0] = 1, w_bit[0] = 0``인 ROM 슬롯에 ``M-mode``에서도 ``SW``가 트랩으로 막힘을 위 ``pmpCheck``로부터 증명해 보십시오.
+. **비정렬 접근 결합**: ``addr % 4 != 0``인 접근을 PMP 검사보다 앞단에서 ``mcause = 4``(Load misaligned) / ``6``(Store misaligned)로 먼저 거르는 래퍼 함수를 작성해 보십시오.
