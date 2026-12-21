@@ -5,7 +5,7 @@
 ## 구성
 
 - **서문** (`00-preface.adoc`): 5부작 전체 지도, 코드·증명 표기 기준
-- **1부: RISC-V(RV32I) CPU와 운영체제** (`part1-cpu/`, 15장 — 경량 PMP/MPU 포함)
+- **1부: RISC-V(RV32I) CPU와 운영체제** (`part1-cpu/`, 16장 — `PicoRV32` 스타일 멀티사이클 `RV32IM`+`Zicsr` FSM 및 경량 PMP/MPU 포함)
 - **부록** (`appendix-rv32i-and-exercises.adoc`): RV32I 치트시트, ABI 레지스터 별칭, `spike`/`riscv-tests` 교차검증, 제1·2권 `sorry` 인덱스
 
 ## 빌드

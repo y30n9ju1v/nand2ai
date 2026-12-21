@@ -52,6 +52,8 @@ include::part1-cpu/04-machine-language.adoc[]
 
 include::part1-cpu/05-computer-architecture.adoc[]
 
+include::part1-cpu/05b-multicycle-rv32im-zicsr.adoc[]
+
 include::part1-cpu/06-assembler.adoc[]
 
 include::part1-cpu/07-vm-stack-arithmetic.adoc[]

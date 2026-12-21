@@ -15,7 +15,7 @@ image::overview-stack.svg[NAND 게이트에서 CPU·GPU·NPU·트랜스포머로
 
 | **제1권 (본 책)**
 | ``hw-cpu/``
-| **1부**: NAND → 32비트 ALU → ``x0 = 0`` 레지스터 파일 → ``RV32I`` 핵심 서브셋 CPU(``custom-0`` 예약) → 어셈블러 · VM · 컴파일러 · 기초 OS · 경량 PMP/MPU (15장 + 부록)
+| **1부**: NAND → 32비트 ALU → ``x0 = 0`` 레지스터 파일 → ``RV32I`` 단일 사이클 명세 & ``PicoRV32`` 스타일 멀티사이클 ``RV32IM``+``Zicsr`` FSM → 어셈블러 · VM · 컴파일러 · 기초 OS · 경량 PMP/MPU (16장 + 부록)
 
 | **제2권**
 | ``hw-accel/``
