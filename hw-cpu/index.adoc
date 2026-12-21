@@ -70,6 +70,8 @@ include::part1-cpu/11b-hardware-pmp-mpu.adoc[]
 
 include::part1-cpu/12-bringing-it-together.adoc[]
 
+include::part1-cpu/12b-verilator-hands-on.adoc[]
+
 include::part1-cpu/13-what-verification-bought-us.adoc[]
 
 // ============================================================================

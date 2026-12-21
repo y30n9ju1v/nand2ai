@@ -43,3 +43,8 @@ image::robotics-stack.svg[제1·2권 HW, 제3권 OS/드라이버 위에 로봇 �
 
 * **다루는 것**: 순수 디지털 로봇 주변장치 RTL, 고정소수점 제어/오도메트리/Pure Pursuit, Fail-safe 상태 기계 및 블랙박스 Lean 4 증명(전 장 ``axiom=0, sorry=0``), HDMI HUD, 순수 Python 시뮬레이터(``examples/robot_sim.py``), 동적 할당 없는 C99 펌웨어 코어와 호스트 단위 테스트(``examples/rover_control.h``, ``examples/test_rover_host.c``).
 * **범위 밖**: 실제 모터 드라이버 PCB·전원/EMC 회로, 물리 센서 노이즈 캘리브레이션, 3D 전체 ``SE(3)`` LiDAR SLAM, ROS 2/DDS 풀 스택.
+
+[IMPORTANT]
+====
+*재현성 경계*: ``examples/``의 C99/Python 구현과 테스트는 이 저장소에서 실행할 수 있습니다. 본문 Lean 4·RTL·Verilator 목록은 설명용 코드 조각이고 해당 전체 소스 트리는 포함되어 있지 않으므로, ``axiom=0, sorry=0``은 제시된 장별 명세의 상태를 뜻하며 저장소 수준의 기계 검증 인증을 뜻하지 않습니다.
+====

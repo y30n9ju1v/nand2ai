@@ -1,0 +1,154 @@
+[[cpu-12b-verilator]]
+== 보드 없이 RTL 검증하기: ``Verilator`` 입문과 시뮬레이션 하네스
+
+이 책은 곳곳에서 **``Verilator``**를 언급합니다. 하지만 FPGA 보드를 사기 전에 *"``Verilator``가 정확히 무엇이고, ``Yosys``·``nextpnr``와는 어떻게 다르며, 실제로 어떻게 돌려 파형을 보는가?"*를 한 장에 정리해 두면 제1~5권 전체를 훨씬 현실적으로 따라갈 수 있습니다.
+
+=== ``Verilator`` · ``Yosys`` · ``nextpnr`` · ``openFPGALoader`` 역할 구분
+
+소프트웨어 개발에 비유하면 역할이 한눈에 나뉩니다.
+
+[cols="24,24,52",options="header"]
+|===
+| 도구 | 소프트웨어 비유 | 확인해 주는 것
+
+| **``Verilator``**
+| 컴파일러 + 테스트 실행기
+| Verilog/SystemVerilog를 **C++로 변환해 초고속 시뮬레이션**. *"CPU·GPU·NPU가 논리적으로 맞는가?"*
+
+| **``Yosys``**
+| 합성기 (넷리스트 변환)
+| RTL을 LUT·플립플롭·BRAM·DSP로 변환. *"``LFE5U-45F``(44K LUT)에 들어가는 크기인가?"*
+
+| **``nextpnr``**
+| 배치·배선(링커/레이아웃)
+| 실제 칩 핀·배선에 배치하고 **최대 클럭(Fmax)** 계산 후 ``.bit`` 생성
+
+| **``openFPGALoader``**
+| 플래셔(업로더)
+| 생성된 ``.bit`` 파일을 USB로 실물 보드(``Colorlight i9``, ``ULX3S`` 등)에 업로드
+|===
+
+----
+Lean 4 (명세·증명) -> SystemVerilog -> Verilator (동작·파형·.ppm 검증)
+                                   -> Yosys     (LUT 크기·래치 점검)
+                                   -> nextpnr   (물리 배치·배선·Fmax)
+                                   -> openFPGALoader (FPGA 보드 굽기)
+----
+
+=== 설치 (macOS / Ubuntu)
+
+``Verilator``는 무료 오픈소스이며 실물 보드 없이 일반 노트북에서 동작합니다.
+
+[source,bash]
+----
+# macOS (Homebrew)
+brew install verilator
+# 선택: VCD 파형을 눈으로 볼 때 (GUI)
+brew install --cask gtkwave
+
+# Ubuntu / Debian
+sudo apt install verilator gtkwave build-essential
+----
+
+설치가 끝나면 ``verilator --version``으로 버전을 확인합니다(이 장의 예제는 ``Verilator 5.x`` 기준 ``--cc --exe --build --trace`` 옵션을 사용합니다).
+
+=== 실습 예제: ``alu32_smoke.sv`` + C++ 테스트벤치
+
+``hw-cpu/examples/verilator_demo/``에는 ``Verilator``가 처음인 독자도 1분 안에 돌려 볼 수 있는 최소 예제 3개 파일이 들어 있습니다.
+
+* ``alu32_smoke.sv``: ``ADD``/``SUB``/``AND``/``OR``/``XOR``/``SLL``/``SRL``/``SLT`` 8종 32비트 조합 ALU
+* ``tb_alu32.cpp``: ``dut.eval()``로 8개 테스트 벡터를 검증하고 ``alu32_smoke.vcd`` 파형 파일을 저장하는 C++ 하네스
+* ``Makefile``: 정적 린트(``make lint``), C++ 변환·빌드·실행(``make sim``), 정리(``make clean``)
+
+[source,systemverilog]
+----
+// examples/verilator_demo/alu32_smoke.sv
+module alu32_smoke (
+  input  logic [31:0] a,
+  input  logic [31:0] b,
+  input  logic [2:0]  op,   // 0=ADD 1=SUB 2=AND 3=OR 4=XOR 5=SLL 6=SRL 7=SLT
+  output logic [31:0] y,
+  output logic        zero
+);
+  always_comb begin
+    unique case (op)
+      3'd0:    y = a + b;
+      3'd1:    y = a - b;
+      3'd2:    y = a & b;
+      3'd3:    y = a | b;
+      3'd4:    y = a ^ b;
+      3'd5:    y = a << b[4:0];
+      3'd6:    y = a >> b[4:0];
+      3'd7:    y = ($signed(a) < $signed(b)) ? 32'd1 : 32'd0;
+      default: y = 32'd0;
+    endcase
+    zero = (y == 32'd0);
+  end
+endmodule
+----
+
+``Verilator``는 이 모듈을 ``Valu32_smoke``라는 C++ 클래스로 변환합니다. 테스트벤치는 일반 C++ 프로그램처럼 ``dut.a``, ``dut.b``, ``dut.op``에 값을 넣고 **``dut.eval()``**을 호출해 출력 ``dut.y``·``dut.zero``를 검사합니다.
+
+[source,cpp]
+----
+// examples/verilator_demo/tb_alu32.cpp (핵심 발췌)
+Valu32_smoke dut;
+VerilatedVcdC tfp;
+dut.trace(&tfp, 99);
+tfp.open("alu32_smoke.vcd");
+
+for (const auto &v : tests) {
+  dut.a = v.a;
+  dut.b = v.b;
+  dut.op = v.op;
+  dut.eval();
+  tfp.dump(t);
+  t += 10;
+  if (dut.y != v.expected || dut.zero != exp_zero) {
+    failed++;
+  }
+}
+tfp.close();
+----
+
+=== 실행 명령과 정적 린트(``--lint-only -Wall``)
+
+[source,bash]
+----
+cd books/nand2ai/hw-cpu/examples/verilator_demo
+make lint     # verilator --lint-only -Wall alu32_smoke.sv
+make sim      # C++ 변환 → 빌드 → 실행 (alu32_smoke.vcd 생성)
+# 기대 출력: ALL 8 VERILATOR ALU SMOKE TESTS PASSED
+gtkwave alu32_smoke.vcd   # 선택: 파형 확인
+----
+
+``--lint-only -Wall``은 시뮬레이션도 돌리기 전에 **비트 폭 불일치(``WIDTH``), 의도치 않은 래치(``LATCH``), 미사용 신호(``UNUSED``), 조합 루프(``UNOPTFLAT``)** 같은 대표 RTL 버그를 컴파일러 경고처럼 잡아 줍니다.
+
+[NOTE]
+====
+*재현성 경계*: 이 원고를 빌드한 환경에는 ``verilator``와 ``yosys``가 설치되어 있지 않아, 위 ``make lint``/``make sim`` 명령과 기대 출력은 **독자 환경에서 직접 실행할 목표 검증 절차**로 제시합니다.
+====
+
+=== 이 하네스를 제1~5권 전체로 키우는 3가지 패턴
+
+위 최소 예제의 C++ 루프만 조금 늘리면 실물 보드 없이도 제1~5권 핵심 모듈을 모두 검증할 수 있습니다.
+
+[cols="28,72",options="header"]
+|===
+| 확장 대상 | ``Verilator`` 테스트벤치 패턴
+
+| **CPU + ``.hex`` 실행** (1권 `05b`·3권 `sw/`)
+| 클럭 토글 함수 ``tick()`` 안에서 ``dut.clk = 0; eval(); dut.clk = 1; eval();``를 반복하고, 명령어 커밋마다 ``(pc, rd, value)``를 출력해 ``spike --log-commits`` 로그와 ``diff`` 비교
+
+| **HDMI 프레임버퍼** (2권 `08b`·3권 `11c`)
+| 모니터 대신 C++ 배열에 ``de=1`` 구간의 ``(R, G, B)`` 픽셀을 모아 **``frame.ppm`` 이미지**로 저장해 눈으로 확인
+
+| **로버 · SLAM SIL** (4권 `11`·5권 `16`)
+| ``PWM`` 출력을 C++ 물리 모델(``robot_sim.py``)로 되돌려 보내고, 가상 엔코더·IMU·2D 스캔을 다음 클럭 입력으로 주입하는 폐루프 시뮬레이션
+|===
+
+=== 연습 문제
+
+. **``SRA``(산술 우시프트) 추가**: ``alu32_smoke.sv``의 ``op``를 4비트로 확장해 ``SRA``(``$signed(a) >>> b[4:0]``)를 추가하고, 음수 벡터(예: ``0x80000000 >>> 4 = 0xF8000000``)를 ``tb_alu32.cpp``에서 검증해 보십시오.
+. **``pmp_mpu_8`` 린트·검증**: 11b장의 ``pmp_mpu_8`` 모듈을 ``verilator --lint-only -Wall``로 검사하고, ``U-mode``에서 ``0x00054200``(``PWM``)에 쓰기 시도 시 ``trap_en == 1 && mcause == 7``이 뜨는지 C++ 테스트벤치로 확인해 보십시오.
+. **``Yosys`` 면적 미리 보기**: ``yosys -p "read_verilog -sv alu32_smoke.sv; synth_ecp5 -top alu32_smoke; stat"``를 실행해 ``Colorlight i9``(``LFE5U-45F``, 44K LUT) 대비 점유율을 계산해 보십시오.

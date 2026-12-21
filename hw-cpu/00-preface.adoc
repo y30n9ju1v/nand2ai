@@ -15,7 +15,7 @@ image::overview-stack.svg[NAND 게이트에서 CPU·GPU·NPU·트랜스포머로
 
 | **제1권 (본 책)**
 | ``hw-cpu/``
-| **1부**: NAND → 32비트 ALU → ``x0 = 0`` 레지스터 파일 → ``RV32I`` 단일 사이클 명세 & ``PicoRV32`` 스타일 멀티사이클 ``RV32IM``+``Zicsr`` FSM → 어셈블러 · VM · 컴파일러 · 기초 OS · 경량 PMP/MPU (16장 + 부록)
+| **1부**: NAND → 32비트 ALU → ``x0 = 0`` 레지스터 파일 → ``RV32I`` 단일 사이클 명세 & ``PicoRV32`` 스타일 멀티사이클 ``RV32IM``+``Zicsr`` FSM → 어셈블러 · VM · 컴파일러 · 기초 OS · 경량 PMP/MPU · ``Verilator`` 입문 (17장 + 부록)
 
 | **제2권**
 | ``hw-accel/``
@@ -58,5 +58,7 @@ image::overview-stack.svg[NAND 게이트에서 CPU·GPU·NPU·트랜스포머로
 
 [IMPORTANT]
 ====
+*재현성 경계*: 이 배포본에는 본문에 인용한 ``Gates/*.lean``·MLIR·SystemVerilog·Verilator 소스 트리와 고정 도구체인이 포함되어 있지 않습니다. 따라서 아래의 ``axiom``/``sorry`` 개수와 명령 실행 결과는 장별 리터러트 코드의 설명 범위를 나타냅니다. 저장소에서 재실행되는 전권 검증 결과로 간주하려면 인용 코드를 별도 프로젝트로 추출하고 버전을 고정해 다시 검사해야 합니다.
+
 *툴체인 버전 안내*: ``Lean 4``, ``MLIR/CIRCT``, ``Verilator``는 버전마다 세부 플래그와 방출 포맷이 달라질 수 있습니다. 각 장의 코드와 명령어는 안정적인 핵심 기능(``decide``/``induction``, ``hw``/``comb``/``seq`` dialect, ``--export-verilog``)을 기준으로 기술했습니다.
 ====

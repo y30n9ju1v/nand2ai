@@ -128,7 +128,7 @@ int main(int argc, char** argv) {
 
 [TIP]
 ====
-*확인*: ``APPROX EXP MONOTONIC OVER 10 SAMPLES``가 나와야 합니다. 이 테스트가 실제로 검증하는 건 "이 LUT가 ``approxExp_monotonic``의 전제(``Monotonic``)를 만족하는가"입니다 — 전제 자체가 깨지면(LUT를 잘못 채워 넣으면) 정리는 아무것도 보장해주지 않으니, LUT를 바꿀 때마다 이 테스트를 다시 돌리는 게 중요합니다.
+*확인*: ``APPROX EXP MONOTONIC OVER 10 SAMPLES``가 나와야 합니다. 다만 이 코드는 선택한 10개 입력에 대한 **스모크 테스트**일 뿐, LUT 전체가 ``approxExp_monotonic``의 전제(``Monotonic``)를 만족함을 증명하지는 않습니다. LUT를 바꿀 때는 모든 인접 항목의 경계가 엄격히 증가하고 값이 비감소하는지 별도로 전수 검사하고, 대표 입력 테스트는 RTL 배선·부호 처리 회귀를 찾는 용도로 사용해야 합니다.
 ====
 
 === 이 장에서 확정한 것

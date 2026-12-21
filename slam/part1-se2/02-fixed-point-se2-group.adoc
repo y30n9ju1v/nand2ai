@@ -193,7 +193,7 @@ end Nand2AI.Slam
 
 [cols="1.7,2.5,1.8",options="header"]
 |===
-| 연산 | 정수 분자 계산 (C99 0 방향 절삭) | 결과 ``(x, y, θ)``
+| 연산 | 정수 분자 계산 | 동반 C99 구현 결과 ``(x, y, θ)``
 
 | ``T₁ ∘ T₂``
 | ``nx = 866×400 − 500×200 = 246,400`` +
@@ -208,7 +208,7 @@ end Nand2AI.Slam
 | ``T₁ ∘ T₁⁻¹``
 | ``c² + s² = 866² + 500² = 999,956`` +
   ``nx = −999,956``, ``ny = −499,978``
-| ``(1, 1, 0)``
+| ``(0, 0, 0)``
 
 | ``T₁⁻¹ ∘ T₁``
 | ``c(−300) = 866, s(−300) = −500`` +
@@ -218,14 +218,19 @@ end Nand2AI.Slam
 
 [NOTE]
 ====
-*왜 ``T₁ ∘ T₁⁻¹``이 ``(0, 0, 0)``이 아니라 ``(1, 1, 0)``인가요?* ``866² + 500² = 999,956``이 정확한 ``1,000,000``보다 ``44`` 작기 때문에, C99 정수 나눗셈(0 방향 절삭)에서 ``−999,956 / 1000 = −999``가 되어 **``1 mm`` 반올림 잔차**가 남습니다. 이것이 실수 ``SE(2)`` 군과 고정소수점 근사 ``SE(2)``의 결정적 차이입니다. 따라서 Lean 4에서는 항등원 법칙은 **정확한 등식**으로, 역원 합성 ``T ∘ T⁻¹``은 실전 검증 시 **허용 오차 ``±2 mm``** 이내 계약으로 분리해 다룹니다.
+``866² + 500² = 999,956``이 정확한 ``1,000,000``보다 ``44`` 작으므로 회전 행렬 자체에는 오차가 있습니다. 다만 동반 C99 구현은 ``slam_div_round_i64``로 최근접 정수 반올림을 사용해, 이 예의 원시 잔차 ``(+0.044 mm, +0.022 mm)``는 둘 다 ``0 mm``가 됩니다. 0 방향 절삭을 썼다면 ``(1, 1, 0)``이 되었을 것입니다. 한 예가 정확히 0으로 돌아온다고 고정소수점 변환이 일반적인 군 역원 법칙을 만족하는 것은 아니므로, 역원 합성은 여전히 **허용 오차 계약**으로 검증해야 합니다.
 ====
 
 또한 **빔 투영(beam projection)**도 같은 ``composePose``로 처리됩니다. 로봇이 ``T₁ = (1000, 500, 300)``에서 ``+30°`` 방향 거리 ``r = 2000 mm`` 반사를 얻으면, 로컬 끝점 ``(1732, 1000, 0)``을 ``T₁ ∘ T_local``에 넣어 월드 좌표 **``(1999 mm, 2232 mm)``**를 얻습니다.
 
-=== C99 구현 (``examples/slam_core.h`` 호환)
+=== C99 동반 구현과 나눗셈 의미
 
-C99의 ``%`` 연산자는 음수 피연산자에 대해 음수를 반환하므로, Lean 4의 유클리드 나머지 ``Int.emod``와 정확히 같아지도록 ``while`` 또는 이중 모듈로 보정을 넣어야 합니다.
+C99의 ``%`` 연산자는 음수 피연산자에 대해 음수를 반환하므로, Lean 4의 유클리드 나머지 ``Int.emod``와 같아지도록 음수 나머지를 보정합니다. 곱셈 중간값은 ``int64_t``로 승격하고, 위치 환산은 동반 구현의 ``slam_div_round_i64``로 최근접 정수 반올림합니다.
+
+[IMPORTANT]
+====
+앞의 Lean 스케치가 쓴 ``Int`` 나눗셈과 C99의 기본 정수 나눗셈, 아래의 최근접 반올림은 음수에서 일반적으로 같은 연산이 아닙니다. 비트 단위 차등 검증을 하려면 Lean 명세에도 ``slam_div_round_i64``와 같은 부호 대칭 반올림 함수를 정의해 ``composePose``·``inversePose``가 그것을 사용하도록 해야 합니다. 항등원 정리는 분자가 정확히 1000의 배수라 이 차이의 영향을 받지 않지만, 일반 합성과 역원 오차 정리는 반올림 정책을 전제로 명시해야 합니다.
+====
 
 [source,c]
 ----
@@ -234,40 +239,39 @@ typedef struct {
     int32_t x_mm;
     int32_t y_mm;
     int32_t theta_d10;  /* [-1800, 1799], 0.1 deg */
-} SlamPose2D;
+} slam_pose_t;
 
-static inline int32_t slam_wrap_deg10(int32_t a) {
+static inline int32_t slam_wrap_d10(int32_t a) {
     int32_t m = (a + 1800) % 3600;
     if (m < 0) m += 3600;
     return m - 1800;
 }
 
-static inline int32_t slam_cos_d10(int32_t theta_d10); /* 4권 7장 LUT 대칭 */
-static inline int32_t slam_sin_d10(int32_t theta_d10); /* 4권 7장 LUT 대칭 */
+static inline int32_t slam_div_round_i64(int64_t num, int64_t den);
+static inline int32_t slam_cos_d10(int32_t theta_d10);
+static inline int32_t slam_sin_d10(int32_t theta_d10);
 
-static inline SlamPose2D slam_pose_compose(SlamPose2D a, SlamPose2D b) {
+static inline slam_pose_t slam_compose(slam_pose_t a, slam_pose_t b) {
     int32_t c = slam_cos_d10(a.theta_d10);
     int32_t s = slam_sin_d10(a.theta_d10);
-    int32_t nx = c * b.x_mm - s * b.y_mm;
-    int32_t ny = s * b.x_mm + c * b.y_mm;
-    SlamPose2D out = {
-        a.x_mm + (nx / 1000),
-        a.y_mm + (ny / 1000),
-        slam_wrap_deg10(a.theta_d10 + b.theta_d10)
-    };
+    int64_t dx = (int64_t)c * b.x_mm - (int64_t)s * b.y_mm;
+    int64_t dy = (int64_t)s * b.x_mm + (int64_t)c * b.y_mm;
+    slam_pose_t out;
+    out.x_mm = a.x_mm + slam_div_round_i64(dx, 1000);
+    out.y_mm = a.y_mm + slam_div_round_i64(dy, 1000);
+    out.theta_d10 = slam_wrap_d10(a.theta_d10 + b.theta_d10);
     return out;
 }
 
-static inline SlamPose2D slam_pose_inverse(SlamPose2D a) {
+static inline slam_pose_t slam_inverse(slam_pose_t a) {
     int32_t c = slam_cos_d10(a.theta_d10);
     int32_t s = slam_sin_d10(a.theta_d10);
-    int32_t nx = -(c * a.x_mm + s * a.y_mm);
-    int32_t ny = s * a.x_mm - c * a.y_mm;
-    SlamPose2D out = {
-        nx / 1000,
-        ny / 1000,
-        slam_wrap_deg10(-a.theta_d10)
-    };
+    int64_t nx = -(int64_t)c * a.x_mm - (int64_t)s * a.y_mm;
+    int64_t ny =  (int64_t)s * a.x_mm - (int64_t)c * a.y_mm;
+    slam_pose_t out;
+    out.x_mm = slam_div_round_i64(nx, 1000);
+    out.y_mm = slam_div_round_i64(ny, 1000);
+    out.theta_d10 = slam_wrap_d10(-a.theta_d10);
     return out;
 }
 ----
@@ -276,5 +280,5 @@ static inline SlamPose2D slam_pose_inverse(SlamPose2D a) {
 
 * 제4권 7장의 ``cosQuadLUT``/``sinQuadLUT``를 사분면 대칭으로 확장해 FPU 없는 ``RV32I``에서 ``SE(2)`` 합성·역원·빔 투영을 수행합니다.
 * Lean 4로 ``wrapDeg10_in_bounds``, ``wrapDeg10_id_of_bounds``, ``compose_identity_left``, ``compose_identity_right``를 공리·미완 증명 없이 증명했습니다.
-* 수치 트레이스로 고정소수점 역원의 ``±1 mm`` 반올림 잔차를 확인해, 이후 3부 스캔 매칭의 허용 오차 설계 근거를 마련했습니다.
+* 수치 트레이스로 삼각 LUT의 원시 잔차와 반올림 정책의 영향을 분리해, 이후 3부 스캔 매칭의 허용 오차 설계 근거를 마련했습니다.
 * 다음 <<slam-ch03-scan-filter,3장>>에서는 실제 센서 스캔에 섞여 들어오는 이상치와 과도한 빔 개수를 걸러내는 **스캔 필터링·서브샘플링·신선도 가드**를 증명합니다.

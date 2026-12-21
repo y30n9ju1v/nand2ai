@@ -139,7 +139,7 @@ NAND 게이트 하나에서 이종 가속기 OS까지 두 권 전체가 무엇�
 [cols="1.1,1.9,2.2,2.2",options="header"]
 |===
 | 권 · 부 | 핵심 모듈 / 기능 | Lean 4 증명 보장 | 교차검증 · TCB · 한계
-| **1권 1부** (CPU) | ``RV32I`` 17종 + ``custom-0``, ALU, VM·컴파일러 | ``x0=0``, 비트 폭·정렬, 인코딩 왕복 명세 | 일부 디코딩·표준 라이브러리 연습 문제, CIRCT/Verilator TCB
+| **1권 1부** (CPU) | 교육용 ``RV32I`` 17명령 부분집합 + ``custom-0``, ALU, VM·컴파일러 | ``x0=0``, 비트 폭·정렬, 인코딩 왕복 명세 | 표준 RV32I 전체가 아님, 일부 디코딩·표준 라이브러리 연습 문제, CIRCT/Verilator TCB
 | **2권 2부** (GPU/HDMI) | SIMT 레인·워프·공유 메모리, 에지 검출, TMDS | 마스크 무간섭, ``de``-동기 배타, TMDS 왕복 | 워프/타일 연습 문제, ``OSERDES``·``OBUFDS``·PLL PHY 범위 밖
 | **2권 3부** (NPU) | MAC, ``3×3`` 시스톨릭 어레이, 양자화, 마리오 | 비트 폭·포화 규칙, 행동 순서 보존 | 시스톨릭 귀납·``im2col`` 연습 문제, 모델 훈련은 책 밖
 | **2권 4부** (Transformer) | ``matmul`` 어텐션, Softmax/LayerNorm, KV 캐시 | ``project = matmulSpec``, 오차 결합, 문자 안전성 | 단조성·KV 보존 연습 문제, 위치 인코딩·배치 미포함

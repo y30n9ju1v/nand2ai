@@ -33,7 +33,7 @@
 
   <!-- TMDS 3ch Encoder -->
   <rect x="412" y="80" width="182" height="142" rx="8" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.5"/>
-  <text x="503" y="102" text-anchor="middle" font-size="11.2" font-weight="700" fill="#4c1d95">TMDS 8b/10b 인코더</text>
+  <text x="503" y="102" text-anchor="middle" font-size="11.2" font-weight="700" fill="#4c1d95">TMDS 8→10 인코더</text>
   <rect x="428" y="114" width="150" height="26" rx="4" fill="#ffffff" stroke="#6d28d9" stroke-width="1.1"/>
   <text x="503" y="131" text-anchor="middle" font-size="9.4" font-family="D2Coding, monospace" fill="#5b21b6">CH2: Red  (8b → 10b)</text>
   <rect x="428" y="146" width="150" height="26" rx="4" fill="#ffffff" stroke="#6d28d9" stroke-width="1.1"/>
