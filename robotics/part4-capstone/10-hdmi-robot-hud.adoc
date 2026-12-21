@@ -1,0 +1,203 @@
+[[rob-ch10-hud]]
+== HDMI 실시간 로봇 HUD와 비상정지 배너
+
+2부에서 제어기와 Fail-safe 상태 기계를 증명했고, 3부에서 ``SE(2)`` 오도메트리와 GPU 장애물·차선 마스크, INT8 회피 정책의 제어 마진(``2·ε < Δ``)을 묶었습니다. 하지만 터미널 로그만으로는 주행 중인 로버가 무엇을 보고 왜 조향을 꺾었는지 한눈에 알기 어렵습니다. 이 장에서는 제2권 8장의 HDMI 더블 버퍼(``frontBuf`` ``0x00010000``–``0x0002FFFF``, ``backBuf`` ``0x00030000``–``0x0004FFFF``) 위에 **실시간 로봇 HUD**를 합성하고, 비상정지 시 붉은 ``ESTOP`` 배너가 모션 바를 강제로 끄도록 Lean 4로 증명합니다.
+
+=== 더블 버퍼 메모리와 HUD 레이어 배치
+
+내부 프레임버퍼 해상도는 제2권 11장 콘솔과 동일한 **``160×120``**입니다. 제1권 2부 8b장의 정수배 업스케일(``scaleShift = 3``, 8배 확대)을 적용하면 ``1280×720``(720p) 출력에서 별도 스케일러 없이 또렷한 픽셀 격자를 얻습니다. 한 버퍼가 RGBA32 기준 ``76,800 B``이므로 ``128 KB`` 영역 안에 여유롭게 들어갑니다.
+
+[cols="1.3,1.2,1.0,2.5",options="header"]
+|===
+| 레이어 | 좌표 ``(x, y)`` | 크기 ``(w×h)`` | 표시 내용
+| ``roiEdgeRect`` | ``(4, 4)`` | ``88×66`` | GPU 에지·장애물 ROI 축소 맵
+| ``steerArrowRect`` | ``(98, 4)`` | ``58×36`` | NPU 회피 편향 조향 화살표와 방향 막대
+| ``telemetryRect`` | ``(4, 74)`` | ``152×24`` | ``8×8`` 글리프 3행: ``WDT``, ``PWM``, ``PID``
+| ``bannerRect`` | ``(4, 100)`` | ``152×16`` | 상태 배너(정상 숨김 / 주의 황색 / ``ESTOP`` 적색)
+|===
+
+``160×120`` 논리 화면을 위에서 내려다보면 ``8×8`` 글리프 기준 ``20×15`` 격자에 네 레이어가 겹치지 않게 놓입니다.
+
+[source,text]
+----
++----------------------------------------------------------+ (160, 0)
+| [roiEdgeRect: 88x66]        [steerArrowRect: 58x36]      |
+|   # #  ####   #  #            ^   steer=+0.24            |
+|   #   # obs #   #           --+-- [===|     ]            |
+|                                                          |
+| [telemetryRect: 152x24]  (8x8 glyphs, 19 cols x 3 rows)  |
+|   WDT: 00/10  ST:RUN     (row 0: watchdog & FSM state)   |
+|   PWM: L+620 R+680       (row 1: motor duty -1000..1000) |
+|   PID: v=0.58 w=+0.12    (row 2: linear/angular output)  |
+| [bannerRect: 152x16]     (red fill when ESTOP latched)   |
+|   !!! ESTOP: PWM=0  NPU DRAINED  RESET REQUIRED !!!      |
++----------------------------------------------------------+ (160, 120)
+----
+
+[NOTE]
+====
+**이중 방어와 쓰기 격리**: 모든 HUD 합성 루틴은 ``DISP_BACK_ADDR``(``0x00054084``)가 가리키는 ``backBuf``에만 픽셀을 씁니다. 제2권 8장의 ``front_never_writable``과 ``no_swap_during_active``가 살아 있으므로, 배너가 켜지는 순간에도 화면 반쪽만 빨간색으로 찢어지는 일이 없습니다.
+====
+
+=== HUD 경계 증명과 픽셀 안전성
+
+가장 먼저 챙길 계약은 **메모리 오염 방지**입니다. ROI 맵, 화살표, ``8×8`` 텔레메트리 글리프, ``ESTOP`` 배너 중 어느 하나라도 ``160×120`` 바깥에 점을 찍으면 인접 프레임버퍼나 제어 메모리를 건드릴 수 있습니다. ``Nand2AI.Robotics`` 네임스페이스에 레이어 경계와 버퍼 비겹침 정리를 고정합니다.
+
+[source,lean]
+----
+-- Robotics/Hud.lean
+namespace Nand2AI.Robotics
+
+def fbWidth : Nat := 160
+def fbHeight : Nat := 120
+def glyphSize : Nat := 8
+def frontBufBase : Nat := 0x00010000
+def frontBufEnd : Nat := 0x0002FFFF
+def backBufBase : Nat := 0x00030000
+def backBufEnd : Nat := 0x0004FFFF
+
+theorem hud_buffers_disjoint : frontBufEnd < backBufBase := by
+  decide
+
+structure HudRect where
+  x : Nat
+  y : Nat
+  w : Nat
+  h : Nat
+  deriving DecidableEq, Repr
+
+/-- 레이어 사각형이 160x120 논리 프레임버퍼 안에 완전히 들어간다. -/
+def HudRect.inBounds (r : HudRect) : Prop :=
+  r.x + r.w ≤ fbWidth ∧ r.y + r.h ≤ fbHeight
+
+def roiEdgeRect : HudRect := { x := 4, y := 4, w := 88, h := 66 }
+def steerArrowRect : HudRect := { x := 98, y := 4, w := 58, h := 36 }
+def telemetryRect : HudRect := { x := 4, y := 74, w := 152, h := 24 }
+def bannerRect : HudRect := { x := 4, y := 100, w := 152, h := 16 }
+
+theorem layout_all_in_bounds :
+    roiEdgeRect.inBounds ∧ steerArrowRect.inBounds ∧
+    telemetryRect.inBounds ∧ bannerRect.inBounds := by
+  unfold HudRect.inBounds roiEdgeRect steerArrowRect telemetryRect bannerRect
+  unfold fbWidth fbHeight
+  decide
+
+def rectPixel (r : HudRect) (dx dy : Nat) : Nat × Nat :=
+  (r.x + dx, r.y + dy)
+
+/-- 핵심 정리 1: 유효한 레이어 내부 픽셀은 항상 버퍼 경계 안에 머문다. -/
+theorem hud_pixel_in_bounds (r : HudRect) (dx dy : Nat)
+    (hr : r.inBounds) (hx : dx < r.w) (hy : dy < r.h) :
+    (rectPixel r dx dy).1 < fbWidth ∧
+    (rectPixel r dx dy).2 < fbHeight := by
+  rcases hr with ⟨hw, hh⟩
+  simp only [rectPixel]
+  constructor <;> omega
+
+/-- 20x15 격자의 8x8 텔레메트리 글리프 픽셀도 160x120 안에 유계이다. -/
+theorem hud_glyph_in_bounds (col row : Nat) (dx dy : Fin 8)
+    (hcol : col < 20) (hrow : row < 15) :
+    col * glyphSize + dx.val < fbWidth ∧
+    row * glyphSize + dy.val < fbHeight := by
+  have hx := dx.isLt
+  have hy := dy.isLt
+  simp only [glyphSize, fbWidth, fbHeight]
+  constructor <;> omega
+
+end Nand2AI.Robotics
+----
+
+=== 붉은 ``ESTOP`` 배너와 모션 바 차단 계약
+
+비상정지가 걸렸는데 화면의 주행 속도 모션 바가 여전히 초록색으로 차 있으면 운용자의 판단이 흐려집니다. ``composeHud``는 ``estop = true`` 입력에서 다른 인자와 무관하게 **배너를 적색 ``.estop``으로 고정하고 모션 바와 좌·우 PWM 표시값을 모두 ``0``으로 강제**합니다.
+
+[source,lean]
+----
+-- Robotics/Hud.lean (계속)
+namespace Nand2AI.Robotics
+
+inductive HudBanner where
+  | none
+  | degraded
+  | estop
+  deriving DecidableEq, Repr
+
+structure HudState where
+  banner    : HudBanner
+  motionBar : Nat
+  pwmLeft   : Nat
+  pwmRight  : Nat
+  deriving DecidableEq, Repr
+
+/-- estop 우선 합성: 비상정지 시 붉은 배너 활성화, 모션 바와 PWM 표시를 0으로 차단. -/
+def composeHud (estop degraded : Bool) (reqBar pl pr : Nat) : HudState :=
+  if estop then
+    { banner := .estop, motionBar := 0, pwmLeft := 0, pwmRight := 0 }
+  else if degraded then
+    { banner := .degraded, motionBar := min reqBar 15,
+      pwmLeft := pl, pwmRight := pr }
+  else
+    { banner := .none, motionBar := min reqBar 100,
+      pwmLeft := pl, pwmRight := pr }
+
+/-- 핵심 정리 2: ESTOP이면 배너가 켜지고 모션 바 및 PWM 표시가 항상 0이다. -/
+theorem estop_banner_disables_motion_bar
+    (degraded : Bool) (reqBar pl pr : Nat) :
+    let h := composeHud true degraded reqBar pl pr
+    h.banner = .estop ∧ h.motionBar = 0 ∧
+    h.pwmLeft = 0 ∧ h.pwmRight = 0 := by
+  simp [composeHud]
+
+theorem motion_bar_bounded (estop degraded : Bool) (reqBar pl pr : Nat) :
+    (composeHud estop degraded reqBar pl pr).motionBar ≤ 100 := by
+  unfold composeHud
+  split
+  · omega
+  · split <;> omega
+
+end Nand2AI.Robotics
+----
+
+[TIP]
+====
+**감속 상태(``DEGRADED``)의 시각 신호**: ``degraded = true``이지만 아직 ``estop = false``일 때는 모션 바 상한이 ``15``(전체의 15%)로 제한되고 배너가 황색 ``.degraded``로 바뀝니다. ``examples/robot_sim.py``의 감속 명령(``0.15``)과 시각·제어 기준이 정확히 일치합니다.
+====
+
+=== ``vsync`` 동기 합성 루프(C 스케치)
+
+제2권 커널 위에서 도는 HUD 태스크는 우선순위가 **제어 루프보다 낮습니다**. 프레임 그리기가 한 틱 밀려도 PID와 ``WDT`` 마감시간을 빼앗지 않게 분리하고, 매 프레임 끝에서만 ``DISP_SWAP_REQ``(``0x00054088``)를 울립니다.
+
+[source,c]
+----
+// 설계 스케치 — backBuf 전용 로봇 HUD 합성 (160x120 RGBA32, scaleShift=3 -> 720p)
+#define DISP_BACK_ADDR  0x00054084u
+#define DISP_SWAP_REQ   0x00054088u
+#define ROB_WDT_CNT     0x00054210u
+#define ROB_PWM_L       0x00054204u
+#define ROB_PWM_R       0x00054208u
+
+void hud_present_frame(const uint8_t *edge_roi, int estop, int degraded, int steer_q8) {
+    uint32_t *fb = (uint32_t *)(uintptr_t)mmio_read(DISP_BACK_ADDR);
+    blit_edge_roi(fb, 4, 4, 88, 66, edge_roi);             // roiEdgeRect
+    draw_steer_arrow(fb, 98, 4, 58, 36, estop ? 0 : steer_q8);
+    draw_text_8x8(fb, 4, 74, "WDT", mmio_read(ROB_WDT_CNT));
+    draw_text_8x8(fb, 4, 82, "PWM", estop ? 0 : mmio_read(ROB_PWM_L));
+    draw_text_8x8(fb, 4, 90, "PID", estop ? 0 : mmio_read(ROB_PWM_R));
+    if (estop) {
+        fill_rect(fb, 4, 100, 152, 16, 0xFFDC2626u);       // red ESTOP banner
+        draw_banner_text(fb, 8, 104, "ESTOP: PWM=0");
+    } else if (degraded) {
+        fill_rect(fb, 4, 100, 152, 16, 0xFFB45309u);       // amber DEGRADED banner
+        draw_banner_text(fb, 8, 104, "DEGRADED: SLOW");
+    }
+    mmio_write(DISP_SWAP_REQ, 1);                          // vsync 블랭킹에서만 교체
+}
+----
+
+=== 이 장에서 확정한 것
+
+* 제2권 ``160×120`` 더블 버퍼(``frontBuf`` ``0x00010000``–``0x0002FFFF``, ``backBuf`` ``0x00030000``–``0x0004FFFF``)를 720p(``scaleShift = 3``)로 확대하는 4계층 로봇 HUD 레이아웃을 정의했습니다.
+* ``hud_buffers_disjoint``, ``layout_all_in_bounds``, ``hud_pixel_in_bounds``, ``hud_glyph_in_bounds``로 프레임버퍼 경계 이탈을 원천 차단했습니다(``axiom=0, sorry=0``).
+* ``estop_banner_disables_motion_bar``로 비상정지 시 적색 배너 활성화와 모션 바·PWM 표시값 ``0`` 고정을 증명했습니다.
+
+**연습 문제**: ``steerArrowRect``와 ``telemetryRect``가 수직으로 겹치지 않음(``y + h ≤ y'``)을 ``decide``로 증명하고, ``degraded = true, estop = false``일 때 ``motionBar ≤ 15``가 성립함을 확인해 보십시오.

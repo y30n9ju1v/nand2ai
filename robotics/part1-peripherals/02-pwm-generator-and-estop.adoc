@@ -1,0 +1,166 @@
+[[rob-ch02-pwm]]
+== PWM 생성기와 하드 E-stop 게이트
+
+<<rob-ch01-arch,1장>>에서 모터 구동용 PWM 제어 창을 ``0x00054200``–``0x0005423F``(64 B)에 고정했습니다. 소프트웨어 제어 루프는 언제든 교착이나 예외에 빠질 수 있으므로, **비상정지(E-stop)**는 ``if`` 문이 아니라 **출력 핀 직전의 조합논리 AND 게이트**로 박아 넣어야 합니다. 이 장에서는 PWM MMIO 레지스터 맵을 정의하고, ``PwmChannel`` 매개변수화 모델과 ``estop_forces_pwm_zero``·``duty_bounded_by_period`` 정리를 증명한 뒤, MLIR ``hw.module @pwm_gen`` RTL 스케치로 내립니다.
+
+=== PWM MMIO 레지스터 맵 (``0x00054200``–``0x0005423F``)
+
+좌/우 모터 2채널은 동일 주기(``PWM_PERIOD``)를 공유하고, 보조 서보(카메라 틸트 등) 1채널은 별도 주기(``SERVO_PERIOD``)를 가집니다. 모든 레지스터는 4바이트 정렬된 32비트 워드이며 ``M-mode``에서만 쓰기가 허용됩니다.
+
+[cols="1.4,1.6,0.7,3.3",options="header"]
+|===
+| 주소 | 이름 | 속성 | 비트 필드 및 동작
+
+| ``0x00054200`` | ``PWM_CTRL`` | R/W | ``[0]`` 전역 활성, ``[1]`` SW E-stop 요청(W1S), ``[2]`` E-stop 래치(RO), ``[3]`` HW/WDT E-stop 활성(RO)
+| ``0x00054204`` | ``PWM_PERIOD`` | R/W | 좌/우 모터 PWM 주기 카운트 (기본 ``1000``, ``0`` 쓰기는 ``1``로 보정)
+| ``0x00054208`` | ``PWM_LEFT_DUTY`` | R/W | 좌측 모터 듀티 (``0``..``PWM_PERIOD``로 자동 클램프)
+| ``0x0005420C`` | ``PWM_RIGHT_DUTY`` | R/W | 우측 모터 듀티 (``0``..``PWM_PERIOD``로 자동 클램프)
+| ``0x00054210`` | ``PWM_DIR`` | R/W | ``[0]`` 좌측 방향(``0``=전진, ``1``=후진), ``[1]`` 우측 방향
+| ``0x00054214`` | ``SERVO_PERIOD`` | R/W | 보조 서보 PWM 주기 카운트
+| ``0x00054218`` | ``SERVO_DUTY`` | R/W | 보조 서보 듀티 (``0``..``SERVO_PERIOD``로 자동 클램프)
+| ``0x0005421C`` | ``PWM_STATUS`` | RO | ``[0]`` 좌 핀, ``[1]`` 우 핀, ``[2]`` 서보 핀, ``[3]`` 실효 ``estop``
+| ``0x00054220``–``0x0005423F`` | (예약) | — | 읽기 ``0``, 쓰기 무시(RAZ/WI)
+|===
+
+[IMPORTANT]
+====
+*하드웨어 E-stop 우선순위*: 실효 비상정지 신호 ``estop_eff``는 **물리 비상정지 핀**, **소프트웨어 래치 비트(``PWM_CTRL[2]``)**, **워치독 만료 신호(<<rob-ch03-wdt-sensor,3장>>)** 세 입력의 논리합(OR)입니다. 따라서 소프트웨어가 ``PWM_LEFT_DUTY``에 최대치를 써 넣더라도 ``estop_eff = 1``인 동안 출력 핀은 무조건 ``0``(Low)입니다.
+====
+
+=== 매개변수화된 ``PwmChannel``과 안전 증명
+
+각 PWM 채널은 상태 불변식 세 개(**``0 < period``**, **``duty ≤ period``**, **``counter < period``**)를 구조체 필드 증명항으로 들고 다닙니다. 즉 유효 범위를 벗어난 PWM 상태는 Lean 4 타입 수준에서 애초에 만들 수 없습니다.
+
+[source,lean]
+----
+-- Robotics/Pwm.lean
+namespace Nand2AI.Robotics
+
+/-- 단일 PWM 채널: 주기·듀티·카운터 불변식을 타입에 내장한다. -/
+structure PwmChannel where
+  period  : Nat
+  duty    : Nat
+  counter : Nat
+  hPos    : 0 < period
+  hDuty   : duty ≤ period
+  hCnt    : counter < period
+
+/-- 원시 PWM 파형: counter < duty 일 때만 High(true). -/
+def pwmRaw (ch : PwmChannel) : Bool :=
+  decide (ch.counter < ch.duty)
+
+/-- 하드 E-stop 게이트가 직렬 연결된 최종 출력 핀 신호. -/
+def pwmOut (ch : PwmChannel) (estop : Bool) : Bool :=
+  (!estop) && pwmRaw ch
+
+/-- 한 클럭 전진: counter := (counter + 1) % period. -/
+def PwmChannel.tick (ch : PwmChannel) : PwmChannel :=
+  { period  := ch.period
+  , duty    := ch.duty
+  , counter := (ch.counter + 1) % ch.period
+  , hPos    := ch.hPos
+  , hDuty   := ch.hDuty
+  , hCnt    := Nat.mod_lt (ch.counter + 1) ch.hPos }
+
+/-- 듀티 갱신: 요청값을 [0, period] 구간으로 하드 클램프한다. -/
+def PwmChannel.setDuty (ch : PwmChannel) (req : Nat) : PwmChannel :=
+  { period  := ch.period
+  , duty    := min req ch.period
+  , counter := ch.counter
+  , hPos    := ch.hPos
+  , hDuty   := Nat.min_le_right req ch.period
+  , hCnt    := ch.hCnt }
+
+/-- 핵심 안전 정리: E-stop이 true면 듀티·카운터와 무관하게 출력은 항상 false. -/
+theorem estop_forces_pwm_zero (ch : PwmChannel) :
+    pwmOut ch true = false := by
+  simp [pwmOut]
+
+/-- 듀티 상한 불변식: 어떤 요청값을 넣어도 duty ≤ period를 유지한다. -/
+theorem duty_bounded_by_period (ch : PwmChannel) (req : Nat) :
+    (ch.setDuty req).duty ≤ ch.period :=
+  Nat.min_le_right req ch.period
+
+/-- 카운터 유계 불변식: tick 이후에도 항상 counter < period를 유지한다. -/
+theorem pwm_tick_preserves_counter (ch : PwmChannel) :
+    ch.tick.counter < ch.period :=
+  ch.tick.hCnt
+
+/-- 듀티가 0이면 E-stop 여부와 무관하게 출력이 항상 Low다. -/
+theorem zero_duty_forces_pwm_low (ch : PwmChannel) (estop : Bool)
+    (h0 : ch.duty = 0) : pwmOut ch estop = false := by
+  simp [pwmOut, pwmRaw, h0]
+
+/-- 듀티가 100%(period)이고 E-stop이 해제되면 출력은 항상 High다. -/
+theorem full_duty_high_when_armed (ch : PwmChannel)
+    (hf : ch.duty = ch.period) : pwmOut ch false = true := by
+  simp [pwmOut, pwmRaw, hf, ch.hCnt]
+
+/-- 2륜 로버(좌/우 모터) + 보조 서보 3채널 PWM 묶음. -/
+structure RoverPwm where
+  left  : PwmChannel
+  right : PwmChannel
+  servo : PwmChannel
+  estop : Bool
+
+def RoverPwm.outputs (rp : RoverPwm) : Bool × Bool × Bool :=
+  (pwmOut rp.left rp.estop, pwmOut rp.right rp.estop, pwmOut rp.servo rp.estop)
+
+theorem estop_forces_all_channels_zero (rp : RoverPwm) (h : rp.estop = true) :
+    rp.outputs = (false, false, false) := by
+  simp [RoverPwm.outputs, h, estop_forces_pwm_zero]
+
+end Nand2AI.Robotics
+----
+
+``estop_forces_pwm_zero``와 ``estop_forces_all_channels_zero``는 제어기 알고리즘이나 듀티 레지스터의 과거 값에 **전혀 의존하지 않습니다**. 반대로 ``setDuty``는 ``min req ch.period``를 강제해 듀티 레지스터 오버플로로 ``counter < duty``가 100%를 넘는 이상 파형을 차단합니다.
+
+=== MLIR ``hw.module @pwm_gen`` RTL 스케치
+
+위 Lean 4 계약을 CIRCT/MLIR ``hw``·``comb``·``seq`` 방언으로 옮기면 단일 채널 PWM 하드웨어 모듈 ``@pwm_gen``이 됩니다. 출력단의 ``comb.and %not_estop, %raw_pwm``이 곧 ``pwmOut``의 물리적 실체입니다.
+
+[source,mlir]
+----
+// Robotics/pwm_gen.mlir (단일 채널 PWM + 하드 E-stop 게이트)
+hw.module @pwm_gen(
+    in  %clk    : !seq.clock,
+    in  %rst    : i1,
+    in  %period : i32,
+    in  %duty   : i32,
+    in  %estop  : i1,
+    out pwm_pin : i1,
+    out cnt_out : i32) {
+  %c0 = hw.constant 0 : i32
+  %c1 = hw.constant 1 : i32
+  %true = hw.constant true
+
+  // 1) period 방어 클램프: period == 0이면 1로 치환 (hPos 보장)
+  %p_zero = comb.icmp eq %period, %c0 : i32
+  %p_safe = comb.mux %p_zero, %c1, %period : i32
+
+  // 2) duty 상한 클램프: duty_safe = min(duty, p_safe)
+  %d_over = comb.icmp ugt %duty, %p_safe : i32
+  %d_safe = comb.mux %d_over, %p_safe, %duty : i32
+
+  // 3) 카운터 레지스터: 0..p_safe-1 순환 (hCnt 보장)
+  %cnt_inc = comb.add %cnt_reg, %c1 : i32
+  %wrap    = comb.icmp uge %cnt_inc, %p_safe : i32
+  %cnt_wr  = comb.mux %wrap, %c0, %cnt_inc : i32
+  %cnt_nxt = comb.mux %rst, %c0, %cnt_wr : i32
+  %cnt_reg = seq.compreg %cnt_nxt, %clk : i32
+
+  // 4) 원시 비교 + 하드 E-stop 게이트 (estop=1 => pwm_pin=0)
+  %raw_pwm   = comb.icmp ult %cnt_reg, %d_safe : i32
+  %not_estop = comb.xor %estop, %true : i1
+  %pwm_out   = comb.and %not_estop, %raw_pwm : i1
+
+  hw.output %pwm_out, %cnt_reg : i1, i32
+}
+----
+
+[TIP]
+====
+*Python 시뮬레이터와의 대응*: ``examples/robot_sim.py``의 ``PwmOutput.apply(left_cmd, right_cmd, estop)``는 ``estop=True``일 때 ``(0, 0)``을 반환하고, 아닐 때는 ``[-1.0, 1.0]`` 명령을 클램프해 ``[-period, +period]`` 정수 듀티로 바꿉니다. 부호 비트는 ``PWM_DIR``에, 절댓값은 ``PWM_LEFT_DUTY``/``PWM_RIGHT_DUTY``에 매핑됩니다.
+====
+
+이제 **E-stop 신호가 내려오면 모터 출력이 즉시 0으로 잠긴다**는 하반부 계약을 확보했습니다. 다음 <<rob-ch03-wdt-sensor,3장>>에서는 **제어 루프가 멈췄을 때 누가 E-stop을 당기는가**를 해결하는 **워치독 타이머(``WDT``)**와, 로버의 눈과 귀가 되는 **엔코더·IMU 센서 링 버퍼**를 설계합니다.

@@ -1,0 +1,216 @@
+[[rob-ch04-rt-sched]]
+== 실시간 우선순위 스케줄러와 마감시간 보존
+
+제2권(``sw/``)의 라운드 로빈 스케줄러는 모든 사용자 태스크에 공평한 틱을 나눠 주며 기아(starvation)를 막았습니다. 그러나 2륜 차동구동 로버에서는 **50 Hz(20 ms 주기) 제어 루프**와 **수십~수백 ms가 걸리는 GPU/NPU 인지 추론**을 같은 줄에 세울 수 없습니다. 인지 태스크가 한 번 지연될 때마다 PID 출력이 늦어지면 로버가 장애물을 들이받거나 발산하기 때문입니다. 이 장에서는 제2권 스케줄러를 **고정 우선순위 선점형 스케줄러**로 확장하고, ``controlTask``의 즉시 선점(``control_task_preempts_ai``)과 마감시간 보존(``deadline_bounded``)을 Lean 4로 증명합니다.
+
+=== 로버 태스크 계층과 MPU 격리 배치
+
+네 태스크는 중요도와 주기에 따라 고정 우선순위 등급으로 나뉩니다. 랭크가 작을수록 우선순위가 높으며, 제2권 PMP 스타일 경량 MPU로 **고장 가능성이 큰 ``aiTask``를 제어 커널 메모리와 물리적으로 격리**합니다.
+
+[cols="1.3,1.0,1.0,1.1,2.2",options="header"]
+|===
+| 태스크 | 우선순위 | 주기 / WCET | 특권·MPU | 역할
+| ``controlTask`` | ``control`` (0) | 20 ms / 4 ms | M-mode 커널 | Anti-windup PID, ``PWM`` 갱신, Fail-safe 판정
+| ``sensorTask`` | ``sensor`` (1) | 20 ms / 3 ms | M-mode 커널 | IMU·엔코더 샘플링, ``WDT`` ``kick`` 검사
+| ``hudTask`` | ``hud`` (2) | 33 ms / 6 ms | U-mode 격리 | HDMI 더블 버퍼 로봇 HUD 합성
+| ``aiTask`` | ``ai`` (3) | 100 ms / 40 ms | U-mode 격리 | GPU 에지·NPU INT8 장애물 회피 추론
+|===
+
+[source,text]
+----
+틱 인터럽트 (1 ms Quantum)
+  controlQ [controlTask] ──► 최우선 선점 (비제어 태스크 즉시 중단)
+  normalQ  [sensor, hud] ──► controlQ가 빌 때 라운드 로빈 실행
+  aiQ      [aiTask]      ──► controlQ·normalQ 모두 빌 때 실행
+----
+
+[IMPORTANT]
+====
+**왜 ``aiTask``를 최저 우선순위 + MPU 격리로 두는가**: ``aiTask``가 무한 루프나 잘못된 포인터 접근을 일으켜도 ``controlTask``가 20 ms 주기마다 선점해 브레이크·``PWM`` 제어를 이어 가고, 커널이 워치독으로 고장을 탐지해 정지시킬 수 있습니다.
+====
+
+=== Lean 4 명세: 계층형 우선순위 스케줄러
+
+``RtTask``는 제2권 ``TCB``의 주기·최악 실행 시간(WCET)을 추상화해 ``periodMs > 0``과 ``wcetMs ≤ periodMs``를 타입에 내장합니다. ``RtScheduler``는 ``controlQ`` · ``normalQ`` · ``aiQ`` 세 큐를 유지해 최우선 태스크를 ``O(1)``으로 고릅니다.
+
+[source,lean]
+----
+-- Robotics/RtScheduler.lean
+namespace Nand2AI.Robotics
+
+abbrev TaskId := Nat
+
+inductive Priority where
+  | control  -- 50 Hz (20 ms) 모터 제어 루프
+  | sensor   -- IMU · 엔코더 · WDT 갱신
+  | hud      -- HDMI 로봇 HUD 합성
+  | ai       -- MPU 격리된 GPU/NPU 인지 추론
+  deriving DecidableEq, Repr
+
+def Priority.rank : Priority → Nat
+  | .control => 0 | .sensor => 1 | .hud => 2 | .ai => 3
+
+structure RtTask where
+  pid      : TaskId
+  prio     : Priority
+  periodMs : Nat
+  wcetMs   : Nat
+  hPeriod  : periodMs > 0
+  hWcet    : wcetMs ≤ periodMs
+
+structure RtScheduler where
+  current   : Option RtTask
+  controlQ  : List RtTask
+  normalQ   : List RtTask
+  aiQ       : List RtTask
+  tickCount : Nat
+
+/-- 1 ms 타이머 틱마다 한 번 수행되는 우선순위 선점 전이 -/
+def RtScheduler.step (s : RtScheduler) : RtScheduler :=
+  let next := s.tickCount + 1
+  match s.current with
+  | none =>
+    match s.controlQ, s.normalQ, s.aiQ with
+    | c :: cs, _, _ => { s with current := some c, controlQ := cs, tickCount := next }
+    | [], n :: ns, _ => { s with current := some n, normalQ := ns, tickCount := next }
+    | [], [], a :: as => { s with current := some a, aiQ := as, tickCount := next }
+    | [], [], [] => { s with tickCount := next }
+  | some cur =>
+    match cur.prio with
+    | .control => { s with tickCount := next }
+    | .sensor | .hud =>
+      match s.controlQ, s.normalQ with
+      | c :: cs, _ =>
+        { s with current := some c, controlQ := cs
+        , normalQ := s.normalQ ++ [cur], tickCount := next }
+      | [], n :: ns =>
+        { s with current := some n, normalQ := ns ++ [cur], tickCount := next }
+      | [], [] => { s with tickCount := next }
+    | .ai =>
+      match s.controlQ, s.normalQ, s.aiQ with
+      | c :: cs, _, _ =>
+        { s with current := some c, controlQ := cs
+        , aiQ := s.aiQ ++ [cur], tickCount := next }
+      | [], n :: ns, _ =>
+        { s with current := some n, normalQ := ns
+        , aiQ := s.aiQ ++ [cur], tickCount := next }
+      | [], [], a :: as =>
+        { s with current := some a, aiQ := as ++ [cur], tickCount := next }
+      | [], [], [] => { s with tickCount := next }
+
+def RtScheduler.stepN : Nat → RtScheduler → RtScheduler
+  | 0, s     => s
+  | n + 1, s => RtScheduler.stepN n s.step
+
+end Nand2AI.Robotics
+----
+
+=== 선점 보장 증명: ``control_task_preempts_ai``
+
+``aiTask``가 실행 중이더라도 ``controlQ``에 ``controlTask``가 들어오면 **다음 틱에 즉시 선점**되며, 밀려난 ``aiTask``는 사라지지 않고 ``aiQ`` 꼬리로 복귀합니다. 반대로 실행 중인 ``controlTask``는 어떤 하위 태스크에도 선점되지 않습니다.
+
+[source,lean]
+----
+namespace Nand2AI.Robotics
+
+theorem control_outranks_ai : Priority.control.rank < Priority.ai.rank := by decide
+
+/-- 핵심 정리 1: aiTask 실행 중 controlTask 도착 시 다음 틱에 즉시 선점 -/
+theorem control_task_preempts_ai (s : RtScheduler)
+    (aiT ctrlT : RtTask) (cs : List RtTask)
+    (hcur : s.current = some aiT) (hai : aiT.prio = .ai)
+    (hctrlQ : s.controlQ = ctrlT :: cs) :
+    s.step.current = some ctrlT := by
+  simp [RtScheduler.step, hcur, hai, hctrlQ]
+
+/-- 선점당한 aiTask는 유실되지 않고 aiQ 꼬리로 복귀 -/
+theorem preempted_ai_requeued (s : RtScheduler)
+    (aiT ctrlT : RtTask) (cs : List RtTask)
+    (hcur : s.current = some aiT) (hai : aiT.prio = .ai)
+    (hctrlQ : s.controlQ = ctrlT :: cs) :
+    aiT ∈ s.step.aiQ := by
+  simp [RtScheduler.step, hcur, hai, hctrlQ]
+
+/-- 모든 비제어 태스크(sensor/hud/ai)는 controlTask에 즉시 양보 -/
+theorem control_preempts_any_noncontrol (s : RtScheduler)
+    (t ctrlT : RtTask) (cs : List RtTask)
+    (hcur : s.current = some t) (hne : t.prio ≠ .control)
+    (hctrlQ : s.controlQ = ctrlT :: cs) :
+    s.step.current = some ctrlT := by
+  cases hp : t.prio <;> simp [RtScheduler.step, hcur, hp, hctrlQ] at hne ⊢
+
+/-- 실행 중인 controlTask는 n틱 동안 하위 태스크에 선점되지 않음 -/
+theorem control_never_preempted (s : RtScheduler) (ctrlT : RtTask)
+    (hcur : s.current = some ctrlT) (hctrl : ctrlT.prio = .control) :
+    s.step.current = some ctrlT := by
+  simp [RtScheduler.step, hcur, hctrl]
+
+theorem stepN_control_never_preempted (n : Nat) (s : RtScheduler) (ctrlT : RtTask)
+    (hcur : s.current = some ctrlT) (hctrl : ctrlT.prio = .control) :
+    (RtScheduler.stepN n s).current = some ctrlT := by
+  induction n generalizing s with
+  | zero => exact hcur
+  | succ k ih => exact ih s.step (control_never_preempted s ctrlT hcur hctrl)
+
+end Nand2AI.Robotics
+----
+
+=== 마감시간 보존 증명: ``deadline_bounded``
+
+제어 태스크가 유휴 상태나 비제어 태스크 실행 중에 ``controlQ`` 머리에 도착하면 **최대 1틱(1 ms)** 안에 디스패치됩니다. 따라서 **``1 + wcetMs ≤ periodMs``**이면 어떤 백그라운드 ``aiTask`` 부하에서도 마감시간을 지킵니다.
+
+[source,lean]
+----
+namespace Nand2AI.Robotics
+
+theorem step_tickCount (s : RtScheduler) : s.step.tickCount = s.tickCount + 1 := by
+  unfold RtScheduler.step
+  cases s.current with
+  | none => cases s.controlQ <;> cases s.normalQ <;> cases s.aiQ <;> rfl
+  | some cur =>
+    cases cur.prio with
+    | control => rfl
+    | sensor | hud => cases s.controlQ <;> cases s.normalQ <;> rfl
+    | ai => cases s.controlQ <;> cases s.normalQ <;> cases s.aiQ <;> rfl
+
+theorem control_dispatch_in_one_tick (s : RtScheduler)
+    (ctrlT : RtTask) (cs : List RtTask) (hctrlQ : s.controlQ = ctrlT :: cs)
+    (hnoCtrl : ∀ cur, s.current = some cur → cur.prio ≠ .control) :
+    s.step.current = some ctrlT := by
+  cases hc : s.current with
+  | none => simp [RtScheduler.step, hc, hctrlQ]
+  | some cur =>
+    exact control_preempts_any_noncontrol s cur ctrlT cs hc (hnoCtrl cur hc) hctrlQ
+
+/-- 핵심 정리 2: 제어 태스크는 1틱 내 선점되고 WCET를 합해도 주기를 넘지 않음 -/
+theorem deadline_bounded (s : RtScheduler) (ctrlT : RtTask) (cs : List RtTask)
+    (hctrlQ : s.controlQ = ctrlT :: cs)
+    (hnoCtrl : ∀ cur, s.current = some cur → cur.prio ≠ .control)
+    (hbudget : 1 + ctrlT.wcetMs ≤ ctrlT.periodMs) :
+    s.step.current = some ctrlT ∧
+    (s.step.tickCount - s.tickCount) + ctrlT.wcetMs ≤ ctrlT.periodMs := by
+  refine ⟨control_dispatch_in_one_tick s ctrlT cs hctrlQ hnoCtrl, ?_⟩
+  rw [step_tickCount]; omega
+
+def roverControlTask : RtTask :=
+  { pid := 1, prio := .control, periodMs := 20, wcetMs := 4
+  , hPeriod := by omega, hWcet := by omega }
+
+theorem rover_50hz_slack : 1 + roverControlTask.wcetMs ≤ roverControlTask.periodMs := by
+  simp [roverControlTask]
+
+end Nand2AI.Robotics
+----
+
+[TIP]
+====
+**다음 장과의 연결**: 매 20 ms마다 최우선으로 실행되는 ``controlTask``의 핵심 로직이 <<rob-ch05-pid>>의 **고정소수점 Anti-windup PID**입니다. WCET ``4 ms`` 안에 묶여야 나머지 ``15 ms`` 여유 시간에 ``sensorTask`` · ``hudTask`` · ``aiTask``가 함께 돕니다.
+====
+
+=== 이 장에서 확정한 것
+
+* 제2권 라운드 로빈 스케줄러를 ``control`` · ``sensor`` · ``hud`` · ``ai`` 네 등급의 선점형 스케줄러(``RtScheduler``)로 확장하고 ``aiTask``를 U-mode MPU 격리 영역에 배치했습니다.
+* ``control_task_preempts_ai``, ``preempted_ai_requeued``, ``control_never_preempted``와 **마감시간 보존(``deadline_bounded``)**을 공리 없이 증명했습니다(``axiom`` 0, ``sorry`` 0).
+* 50 Hz 로버 제어 루프 구체 인스턴스(``roverControlTask``)에서 ``1 + 4 = 5 ms ≤ 20 ms`` 여유 시간을 확인했습니다.
+
+**연습 문제**: ``RtScheduler.stepN``이 임의의 ``n``틱 뒤 ``tickCount``를 정확히 ``n`` 증가시킴을 귀납법으로 증명하고, ``aiTask``가 ``sensorTask``를 선점하지 못함을 보이는 정리를 추가해 보십시오.

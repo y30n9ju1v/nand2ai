@@ -1,13 +1,14 @@
 # NAND에서 AI까지 (`nand2ai`)
 
-Lean 4 형식 검증으로 **하드웨어 편(`hw/`)**과 **OS · 소프트웨어 편(`sw/`)** 두 권을 하나의 하드웨어 계약으로 잇는 시리즈 저장소입니다.
+Lean 4 형식 검증으로 **하드웨어 편(`hw/`)**, **OS · 소프트웨어 편(`sw/`)**, **자율 로봇 제어 편(`robotics/`)** 세 권을 하나의 하드웨어 계약으로 잇는 시리즈 저장소입니다.
 
-## 두 권의 구성
+## 세 권의 구성
 
 | 폴더 | 도서 | 내용 | 빌드 타깃 |
 | --- | --- | --- | --- |
 | **`hw/`** | **제1권: NAND에서 AI까지 — 하드웨어 편** | NAND → RV32I CPU → GPU(+DVI/HDMI) → NPU → Transformer 추론 (4부 46장 + 부록) | `make render-one BOOK=nand2ai_hw` |
 | **`sw/`** | **제2권: NAND에서 AI까지 — OS · 소프트웨어 편** | 트랩/CSR/특권 모드 → 증명된 미니 커널 → GPU/HDMI/NPU 드라이버 → 시스템 SW·셸·이종 가속기 통합 데모 (4부 12장) | `make render-one BOOK=nand2ai_sw` |
+| **`robotics/`** | **제3권: NAND에서 AI까지 — 자율 로봇 제어 편** | PWM/WDT/센서 → 실시간 제어·Fail-safe → SE(2) 오도메트리·인지·마진 → HDMI HUD·Python/`viser` SIL 캡스톤 (4부 12장 + `examples/`) | `make render-one BOOK=nand2ai_robotics` |
 
 ## 공통 하드웨어 계약
 

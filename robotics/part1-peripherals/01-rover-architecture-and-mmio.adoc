@@ -1,0 +1,187 @@
+[[rob-ch01-arch]]
+== 2륜 로버 아키텍처와 로봇 MMIO 메모리 맵
+
+제1권의 ``RV32I`` CPU·GPU(+HDMI)·NPU와 제2권의 미니 커널·드라이버 위에서 **탁상용 2륜 차동구동 자율 주행 로버**를 움직이려면, 소프트웨어와 물리 세계(모터·엔코더·IMU·비상정지)를 잇는 **하드웨어 주변장치 계층**이 필요합니다. 이 장에서는 로버 하드웨어 블록 사양을 ``Nand2AI.Robotics`` 네임스페이스의 Lean 4 구조체로 명세하고, 기존 7개 메모리 영역에 **로봇 전용 MMIO 3개 영역**을 겹침 없이 추가해 **총 10개 통합 메모리 맵**을 확정합니다.
+
+=== 2륜 차동구동 로버 하드웨어 블록 구성
+
+우리가 제어하는 로버는 좌·우 독립 구동 바퀴 2개와 보조 캐스터 1개로 균형을 잡는 차동구동(differential-drive) 구조입니다. 기존 실리콘 블록(CPU·GPU·NPU·HDMI)을 그대로 유지한 채, **주변장치 버스(``0x00054200``–``0x000542BF``)** 아래에 세 개의 순수 디지털 로봇 IP를 부착합니다.
+
+[cols="1.3,1.5,3.2",options="header"]
+|===
+| 블록 | 물리 주소 범위 | 역할 및 핵심 안전 계약
+
+| **PWM**
+| ``0x00054200``–``0x0005423F``
+| 좌/우 구동 모터 2채널 + 보조 서보 1채널 펄스폭 변조 생성기. 하드 **E-stop 게이트**가 출력 핀 직전에 직렬 연결됨.
+
+| **Encoder & IMU**
+| ``0x00054240``–``0x0005427F``
+| 좌/우 바퀴 누적 틱 엔코더, 6축 IMU(자이로 ``z``, 가속도 ``x``·``y``), 단조 증가 타임스탬프를 링 버퍼로 제공.
+
+| **WDT**
+| ``0x00054280``–``0x000542BF``
+| 워치독 타이머. 제한 틱(``limit``) 안에 ``kick``이 없으면 ``expired``가 래치되어 PWM E-stop 게이트를 강제 구동.
+|===
+
+=== 제1·2권에서 상속받는 로버 고정 사양
+
+``examples/robot_sim.py``의 기본 시뮬레이션 파라미터와 제1·2권 하드웨어 계약을 **``RoverHwSpec``** 구조체로 일치시킵니다. 이후 장의 PWM·WDT·오도메트리·PID 코드는 모두 이 사양을 기준으로 동작합니다.
+
+[source,lean]
+----
+-- Robotics/MemoryMap.lean
+namespace Nand2AI.Robotics
+
+abbrev Addr := BitVec 32
+abbrev Word := BitVec 32
+
+/-- 2륜 차동구동 로버의 하드웨어 고정 사양 계약. -/
+structure RoverHwSpec where
+  xlen            : Nat
+  wheelBaseMm     : Nat
+  pwmPeriod       : Nat
+  wdtLimit        : Nat
+  controlPeriodMs : Nat
+  camWidth        : Nat
+  camHeight       : Nat
+  hdmiBufferBytes : Nat
+  deriving DecidableEq, Repr
+
+def defaultRover : RoverHwSpec :=
+  { xlen := 32, wheelBaseMm := 200, pwmPeriod := 1000
+  , wdtLimit := 10, controlPeriodMs := 20
+  , camWidth := 160, camHeight := 120, hdmiBufferBytes := 128 * 1024 }
+
+/-- 32비트 워드 접근의 4바이트 정렬 조건 (addr % 4 == 0). -/
+def isAligned4 (addr : Addr) : Bool :=
+  (addr.extractLsb' 0 2) == 0#2
+
+/-- 160x120 RGBA 카메라 프레임(76,800 B)이 128 KB 버퍼 안에 수용됨. -/
+theorem defaultRover_cam_fits_fb :
+    defaultRover.camWidth * defaultRover.camHeight * 4 ≤ defaultRover.hdmiBufferBytes := by
+  decide
+
+theorem defaultRover_timing_sane :
+    0 < defaultRover.pwmPeriod ∧ 0 < defaultRover.wdtLimit ∧
+    0 < defaultRover.controlPeriodMs ∧ defaultRover.xlen = 32 := by
+  decide
+----
+
+바퀴 간격 **``200 mm``**(``0.20 m``), 제어 주기 **``20 ms``**(``50 Hz``), PWM 주기 카운트 **``1000``**, 워치독 한계 **``10``틱**(``200 ms`` 타임아웃)이 기본값입니다. 제어 루프가 ``200 ms`` 이상 멈추면 물리 관성으로 장애물을 들이받기 전에 하드웨어 워치독이 모터 전력을 차단합니다.
+
+=== 통합 10개 영역 메모리 맵
+
+제2권 커널이 사용하던 7개 물리 영역을 단 1바이트도 옮기지 않고, 과거 미매핑 가드 갭(``0x00054200``–``0x000FFFFF``)의 **선두 192 B**에 로봇 주변장치 3개 영역을 각각 **64 B(16워드)** 크기로 연속 배치합니다.
+
+[cols="2.2,0.9,1.1,3.2",options="header"]
+|===
+| 주소 범위 (포함) | 크기 | 권한 | 용도
+
+| ``0x00000000``–``0x0000FFFF`` | 64 KB | ``M-mode`` | 커널 코드, 전역 데이터, 트랩 스택
+| ``0x00010000``–``0x0002FFFF`` | 128 KB | ``M-mode`` | HDMI ``Buffer A`` (``160×120`` RGBA)
+| ``0x00030000``–``0x0004FFFF`` | 128 KB | ``M-mode`` | HDMI ``Buffer B`` (더블 버퍼)
+| ``0x00050000``–``0x00053FFF`` | 16 KB | ``M-mode`` | 키보드 및 타이머(``mtime``/``mtimecmp``) MMIO
+| ``0x00054000``–``0x000540FF`` | 256 B | ``M-mode`` | GPU / DISP 커맨드·상태 MMIO
+| ``0x00054100``–``0x000541FF`` | 256 B | ``M-mode`` | NPU 제어·데이터 MMIO
+| ``0x00054200``–``0x0005423F`` | 64 B | ``M-mode`` | **PWM** (좌/우 모터·서보, E-stop 게이트)
+| ``0x00054240``–``0x0005427F`` | 64 B | ``M-mode`` | **Encoder & IMU** (엔코더·자이로/가속도·시간)
+| ``0x00054280``–``0x000542BF`` | 64 B | ``M-mode`` | **WDT** (워치독 카운터·kick·만료→E-stop)
+| ``0x00100000``–``0x001FFFFF`` | 1 MB | ``U``/``M-mode`` | 사용자 프로세스 코드, 데이터, 힙
+|===
+
+[NOTE]
+====
+*가드 갭과 특권 경계*: ``0x000542C0``–``0x000FFFFF`` 구간(**703,808 B**)은 여전히 미매핑 가드 갭으로 남겨 둡니다. 또한 로봇 주변장치 3개 영역은 모두 **``M-mode`` 전용**으로 잠가, 사용자(``U-mode``) AI 추론 태스크가 실수나 오작동으로 모터 PWM 레지스터를 직접 덮어쓰거나 워치독을 끄지 못하게 차단합니다.
+====
+
+=== 영역 비중첩과 4바이트 정렬 증명
+
+각 영역을 반열림 구간 ``[base, base + size)``로 표현하고, 실행 가능한 불리언 검사기의 건전성(soundness) 보조정리를 통해 **10개 영역 쌍별 비중첩(``no_robotics_region_overlap``)**과 **4바이트 워드 정렬(``robotics_regions_aligned4``)**을 공리와 미완 증명 없이 닫습니다.
+
+[source,lean]
+----
+-- Robotics/MemoryMap.lean (계속)
+structure MemRegion where
+  name : String
+  base : Nat
+  size : Nat
+  deriving DecidableEq, Repr
+
+def MemRegion.disjoint (a b : MemRegion) : Prop :=
+  a.base + a.size ≤ b.base ∨ b.base + b.size ≤ a.base
+
+def MemRegion.disjointB (a b : MemRegion) : Bool :=
+  (a.base + a.size ≤ b.base) || (b.base + b.size ≤ a.base)
+
+def allDisjointFrom (r : MemRegion) : List MemRegion → Prop
+  | [] => True | x :: xs => r.disjoint x ∧ allDisjointFrom r xs
+
+def allDisjointFromB (r : MemRegion) : List MemRegion → Bool
+  | [] => true | x :: xs => r.disjointB x && allDisjointFromB r xs
+
+def pairwiseDisjoint : List MemRegion → Prop
+  | [] => True | x :: xs => allDisjointFrom x xs ∧ pairwiseDisjoint xs
+
+def pairwiseDisjointB : List MemRegion → Bool
+  | [] => true | x :: xs => allDisjointFromB x xs && pairwiseDisjointB xs
+
+theorem disjointB_sound {a b : MemRegion} (h : a.disjointB b = true) :
+    a.disjoint b := by
+  unfold MemRegion.disjointB MemRegion.disjoint at *
+  simp only [Bool.or_eq_true, decide_eq_true_eq] at h
+  exact h
+
+theorem allDisjointFromB_sound (r : MemRegion) : ∀ xs,
+    allDisjointFromB r xs = true → allDisjointFrom r xs
+  | [], _ => trivial
+  | x :: xs, h => by
+      simp only [allDisjointFromB, Bool.and_eq_true] at h
+      exact ⟨disjointB_sound h.1, allDisjointFromB_sound r xs h.2⟩
+
+theorem pairwiseDisjointB_sound : ∀ xs,
+    pairwiseDisjointB xs = true → pairwiseDisjoint xs
+  | [], _ => trivial
+  | x :: xs, h => by
+      simp only [pairwiseDisjointB, Bool.and_eq_true] at h
+      exact ⟨allDisjointFromB_sound x xs h.1, pairwiseDisjointB_sound xs h.2⟩
+
+/-- 제3권 통합 메모리 맵: 제2권 7개 + 로봇 전용 MMIO 3개 = 총 10개 영역. -/
+def roboticsMemoryMap : List MemRegion :=
+  [ { name := "kernel",   base := 0x00000000, size := 0x00010000 }
+  , { name := "hdmi_a",   base := 0x00010000, size := 0x00020000 }
+  , { name := "hdmi_b",   base := 0x00030000, size := 0x00020000 }
+  , { name := "kbd_tim",  base := 0x00050000, size := 0x00004000 }
+  , { name := "gpu_mmio", base := 0x00054000, size := 0x00000100 }
+  , { name := "npu_mmio", base := 0x00054100, size := 0x00000100 }
+  , { name := "pwm_mmio", base := 0x00054200, size := 0x00000040 }
+  , { name := "sns_mmio", base := 0x00054240, size := 0x00000040 }
+  , { name := "wdt_mmio", base := 0x00054280, size := 0x00000040 }
+  , { name := "user_ram", base := 0x00100000, size := 0x00100000 } ]
+
+/-- 핵심 정리: 10개 영역은 단 한 바이트도 겹치지 않는다. -/
+theorem no_robotics_region_overlap : pairwiseDisjoint roboticsMemoryMap :=
+  pairwiseDisjointB_sound roboticsMemoryMap (by decide)
+
+def allAligned4 : List MemRegion → Prop
+  | [] => True | r :: rs => (r.base % 4 = 0 ∧ r.size % 4 = 0) ∧ allAligned4 rs
+
+def allAligned4B : List MemRegion → Bool
+  | [] => true | r :: rs => (r.base % 4 == 0) && (r.size % 4 == 0) && allAligned4B rs
+
+theorem allAligned4B_sound : ∀ rs, allAligned4B rs = true → allAligned4 rs
+  | [], _ => trivial
+  | r :: rs, h => by
+      simp only [allAligned4B, Bool.and_eq_true, beq_iff_eq] at h
+      exact ⟨⟨h.1.1, h.1.2⟩, allAligned4B_sound rs h.2⟩
+
+theorem robotics_regions_aligned4 : allAligned4 roboticsMemoryMap :=
+  allAligned4B_sound roboticsMemoryMap (by decide)
+
+/-- 로봇 MMIO 영역 끝(0x000542C0)이 사용자 RAM 시작보다 작다(가드 갭 보존). -/
+theorem robotics_mmio_below_user_ram : 0x00054280 + 0x00000040 < 0x00100000 := by decide
+
+end Nand2AI.Robotics
+----
+
+이제 주소 디코더를 구현할 때 누군가 새 센서 블록 주소를 ``0x00054260``으로 잘못 적으면 ``no_robotics_region_overlap``의 ``by decide``가 즉시 타입 검사를 실패시킵니다. 다음 <<rob-ch02-pwm,2장>>에서는 첫 번째 로봇 주변장치인 ``0x00054200`` **PWM 생성기와 하드 E-stop 게이트**를 설계하고 증명합니다.

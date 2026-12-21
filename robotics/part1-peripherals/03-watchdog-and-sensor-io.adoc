@@ -1,0 +1,199 @@
+[[rob-ch03-wdt-sensor]]
+== 워치독 타이머와 센서 I/O (엔코더·IMU)
+
+<<rob-ch02-pwm,2장>>의 하드 E-stop 게이트는 ``estop = true``가 입력되기만 하면 모터를 즉시 세웁니다. 하지만 AI 태스크가 무한 루프에 빠지거나 커널 타이머가 멈추면, 아무도 E-stop 비트를 세워 주지 않습니다. 이 장에서는 **``kick`` 누락을 물리적으로 감지해 E-stop을 강제 래치하는 워치독 타이머(``0x00054280``)**를 Lean 4로 증명하고, **바퀴 엔코더·6축 IMU 샘플 링 버퍼(``0x00054240``)** 인터페이스와 C 드라이버 스케치를 완성합니다.
+
+=== 센서·워치독 MMIO 레지스터 맵
+
+두 영역은 각각 64 B(16워드)이며 ``M-mode`` 전용입니다. 센서 블록은 CPU가 제어 주기마다 폴링하거나 인터럽트로 꺼내 읽을 수 있도록 **고정 용량 링 버퍼 헤드**를 노출합니다.
+
+[cols="1.4,1.6,0.7,3.3",options="header"]
+|===
+| 주소 | 이름 | 속성 | 설명
+
+| ``0x00054240`` | ``SNS_STATUS`` | RO | ``[0]`` ``data_ready``, ``[1]`` ``overflow``, ``[15:8]`` 큐 적재 수
+| ``0x00054244`` | ``SNS_TIMESTAMP`` | RO | 단조 증가 샘플 타임스탬프 (32비트 틱)
+| ``0x00054248`` | ``ENC_LEFT`` | RO | 좌측 바퀴 누적 틱 (부호 있는 32비트)
+| ``0x0005424C`` | ``ENC_RIGHT`` | RO | 우측 바퀴 누적 틱 (부호 있는 32비트)
+| ``0x00054250`` | ``IMU_GYRO_Z`` | RO | 요 각속도 ``ω_z`` (고정소수점 ``Q16.16 rad/s``)
+| ``0x00054254`` | ``IMU_ACCEL_X`` | RO | 전방 가속도 ``a_x`` (``Q16.16 m/s²``)
+| ``0x00054258`` | ``IMU_ACCEL_Y`` | RO | 횡방향 가속도 ``a_y`` (``Q16.16 m/s²``)
+| ``0x0005425C`` | ``SNS_POP`` | WO | ``1`` 쓰기 시 링 버퍼 선두 샘플 1건 제거
+| ``0x00054280`` | ``WDT_CTRL`` | R/W | ``[0]`` 활성, ``[1]`` ``expired`` 래치(RO), ``[2]`` 트랩 IRQ 활성
+| ``0x00054284`` | ``WDT_LIMIT`` | R/W | 만료 임계 틱 수 (기본 ``10``, ``0`` 쓰기는 무시)
+| ``0x00054288`` | ``WDT_COUNTER`` | RO | 현재 누적 경과 틱 수
+| ``0x0005428C`` | ``WDT_KICK`` | WO | 매직값 ``0x5744544B`` 쓰기 시 카운터 초기화 (만료 후 무시)
+| ``0x00054290`` | ``WDT_RESET`` | WO | ``M-mode``에서 ``0x52535431`` 쓰기 시에만 만료 래치 해제
+|===
+
+[NOTE]
+====
+*매직값을 쓰는 이유*: 포인터가 망가진 코드가 우연히 ``WDT_KICK`` 주소에 ``0``이나 ``1``을 덮어쓰는 것만으로 워치독이 리셋되면 안전 장치가 무력화됩니다. ``0x5744544B``(ASCII ``"WDTK"``)를 요구해 우발적 쓰기를 걸러 내고, 만료 후에는 ``kick``을 무시해 반드시 명시적 ``reset`` 절차를 밟게 합니다.
+====
+
+=== 워치독 타이머 모델과 만료·리셋 증명
+
+``examples/robot_sim.py``의 ``Watchdog`` 클래스와 정확히 같은 의미론으로 ``tick``, ``kick``, ``reset``을 Lean 4로 정의하고, 다음 네 가지 핵심 안전 정리를 증명합니다.
+
+. **``tick_expired_sticky`` / ``kick_expired_sticky``**: 한 번 만료(``expired = true``)되면 ``tick``이나 ``kick``만으로는 해제되지 않습니다.
+. **``wdt_expires_after_limit``**: ``counter = 0``에서 시작해 ``limit``틱 동안 ``kick``이 없으면 반드시 ``expired = true``가 됩니다.
+. **``wdt_kick_resets_before_expiry``**: 만료 전 ``kick``은 ``counter``를 ``0``으로 되돌리고 미만료 상태를 유지합니다.
+. **``wdt_expired_forces_estop``**: 워치독 만료 신호를 <<rob-ch02-pwm,2장>>의 ``pwmOut`` E-stop 입력과 OR 결합하면 즉시 모터 출력이 ``0``이 됩니다.
+
+[source,lean]
+----
+-- Robotics/Watchdog.lean (Nand2AI.Robotics, 앞 장의 PwmChannel/pwmOut 가정)
+namespace Nand2AI.Robotics
+
+/-- 워치독 상태: limit > 0, 만료(expired)는 reset 전까지 래치된다. -/
+structure Watchdog where
+  limit   : Nat
+  counter : Nat
+  expired : Bool
+  hPos    : 0 < limit
+
+/-- 만료 전일 때만 카운터를 0으로 초기화한다. -/
+def Watchdog.kick (w : Watchdog) : Watchdog :=
+  if w.expired then w else { w with counter := 0 }
+
+/-- 1틱 진행: 이미 만료면 유지, 아니면 counter+1 후 limit 이상이면 만료. -/
+def Watchdog.tick (w : Watchdog) : Watchdog :=
+  if w.expired then w else
+    { w with counter := w.counter + 1, expired := decide (w.limit ≤ w.counter + 1) }
+
+/-- 안전 복구 확인 뒤에만 호출하는 명시적 리셋. -/
+def Watchdog.reset (w : Watchdog) : Watchdog :=
+  { w with counter := 0, expired := false }
+
+def Watchdog.tickN : Nat → Watchdog → Watchdog
+  | 0, w => w | n + 1, w => Watchdog.tickN n w.tick
+
+theorem tick_expired_sticky (w : Watchdog) (h : w.expired = true) : w.tick = w := by
+  simp [Watchdog.tick, h]
+
+theorem kick_expired_sticky (w : Watchdog) (h : w.expired = true) : w.kick = w := by
+  simp [Watchdog.kick, h]
+
+theorem tickN_expired_sticky : ∀ (n : Nat) (w : Watchdog),
+    w.expired = true → (Watchdog.tickN n w).expired = true
+  | 0,     w, h => h
+  | n + 1, w, h => by
+      simp only [Watchdog.tickN, tick_expired_sticky w h]
+      exact tickN_expired_sticky n w h
+
+theorem tickN_expires_aux : ∀ (n : Nat) (w : Watchdog),
+    w.expired = false →
+    w.limit ≤ w.counter + n →
+    0 < n →
+    (Watchdog.tickN n w).expired = true
+  | 0, _, _, _, hn => absurd hn (Nat.lt_irrefl 0)
+  | n + 1, w, hexp, hle, _ => by
+      simp only [Watchdog.tickN, Watchdog.tick, hexp, Bool.false_eq_true, if_false]
+      by_cases hge : w.limit ≤ w.counter + 1
+      · exact tickN_expired_sticky n _ (by simp [hge])
+      · have hle' : w.limit ≤ (w.counter + 1) + n := by omega
+        have hn'  : 0 < n := by omega
+        exact tickN_expires_aux n _ (by simp [hge]) hle' hn'
+
+/-- 핵심 정리: limit 틱 동안 kick이 없으면 워치독은 반드시 만료된다. -/
+theorem wdt_expires_after_limit (limit : Nat) (hPos : 0 < limit) :
+    let w0 : Watchdog := { limit := limit, counter := 0, expired := false, hPos := hPos }
+    (Watchdog.tickN limit w0).expired = true :=
+  tickN_expires_aux limit { limit := limit, counter := 0, expired := false, hPos := hPos }
+    rfl (by omega) hPos
+
+/-- 핵심 정리: 만료 전 kick은 카운터를 0으로 되돌리고 정상 상태를 유지한다. -/
+theorem wdt_kick_resets_before_expiry (w : Watchdog) (h : w.expired = false) :
+    w.kick.counter = 0 ∧ w.kick.expired = false := by
+  simp [Watchdog.kick, h]
+
+/-- limit ≥ 2일 때 정상 kick 직후의 1틱은 만료되지 않는다. -/
+theorem wdt_kick_then_tick_safe (w : Watchdog)
+    (h : w.expired = false) (hl : 2 ≤ w.limit) :
+    w.kick.tick.expired = false := by
+  simp [Watchdog.kick, Watchdog.tick, h]
+  omega
+
+/-- 워치독 만료를 E-stop 게이트에 OR 결합하면 즉시 PWM 출력이 0이 된다. -/
+theorem wdt_expired_forces_estop (ch : PwmChannel) (w : Watchdog) (hwEstop : Bool)
+    (h : w.expired = true) :
+    pwmOut ch (hwEstop || w.expired) = false := by
+  simp [pwmOut, h]
+
+end Nand2AI.Robotics
+----
+
+=== 엔코더·IMU 샘플 구조와 링 버퍼
+
+센서 샘플은 고정 용량 링 버퍼에 쌓이며, 소비자가 제때 읽지 못해 버퍼가 가득 차면 **가장 오래된 샘플을 덮어쓰고** ``SNS_STATUS[1]``(``overflow``) 비트를 올립니다. 제어기는 항상 최신 자세·속도 데이터를 쓰면서도 버퍼 인덱스 범위 초과가 절대 일어나지 않습니다.
+
+[source,lean]
+----
+-- Robotics/SensorRing.lean
+namespace Nand2AI.Robotics
+
+/-- 바퀴 엔코더 샘플 (좌/우 누적 틱 + 타임스탬프). -/
+structure EncoderSample where
+  leftTicks  : Int
+  rightTicks : Int
+  timestamp  : Nat
+  deriving DecidableEq, Repr
+
+/-- 6축 IMU 요약 샘플 (Q16.16 각속도·가속도 + 타임스탬프). -/
+structure ImuSample where
+  gyroZ     : Int
+  accelX    : Int
+  accelY    : Int
+  timestamp : Nat
+  deriving DecidableEq, Repr
+
+/-- 고정 용량 센서 링 버퍼 인덱스 상태. -/
+structure RingState where
+  cap   : Nat
+  head  : Nat
+  count : Nat
+  hPos  : 0 < cap
+  hHead : head < cap
+  hCnt  : count ≤ cap
+
+def RingState.push (r : RingState) : RingState :=
+  { cap := r.cap, head := (r.head + 1) % r.cap, count := min (r.count + 1) r.cap
+  , hPos := r.hPos, hHead := Nat.mod_lt (r.head + 1) r.hPos
+  , hCnt := Nat.min_le_right (r.count + 1) r.cap }
+
+/-- 새 샘플 기록 후에도 head < cap 과 count ≤ cap 불변식이 유지된다. -/
+theorem ring_push_bounds (r : RingState) :
+    r.push.head < r.cap ∧ r.push.count ≤ r.cap :=
+  ⟨r.push.hHead, r.push.hCnt⟩
+
+end Nand2AI.Robotics
+----
+
+=== 커널 MMIO 드라이버 스케치 (``0x00054240`` / ``0x00054280``)
+
+실제 ``M-mode`` 커널 제어 루프는 아래와 같이 센서 링 버퍼를 한 건 꺼내 오도메트리를 갱신하고, 계산이 정상 종료된 직후에만 워치독 ``kick`` 매직값을 씁니다.
+
+[source,c]
+----
+#include <stdint.h>
+
+#define SNS_BASE      0x00054240u
+#define SNS_REG(off)  (*(volatile uint32_t *)(SNS_BASE + (off)))
+#define SNS_SREG(off) (*(volatile int32_t  *)(SNS_BASE + (off)))
+#define WDT_KICK      (*(volatile uint32_t *)0x0005428Cu)
+#define WDT_KICK_KEY  0x5744544Bu
+
+int read_sensor_sample(int32_t *el, int32_t *er, int32_t *gz, uint32_t *ts) {
+    if ((SNS_REG(0x00u) & 1u) == 0u) return 0; /* data_ready == 0 */
+    *ts = SNS_REG(0x04u);
+    *el = SNS_SREG(0x08u);
+    *er = SNS_SREG(0x0Cu);
+    *gz = SNS_SREG(0x10u);
+    SNS_REG(0x1Cu) = 1u; /* SNS_POP */
+    return 1;
+}
+
+void wdt_kick(void) { WDT_KICK = WDT_KICK_KEY; }
+----
+
+이로써 **1부: 로봇 주변장치와 안전 계약**이 마무리되었습니다. 10개 메모리 영역은 겹치지 않고(<<rob-ch01-arch,1장>>), E-stop이 켜지면 PWM 핀은 무조건 ``0``이며(<<rob-ch02-pwm,2장>>), 제어 루프가 ``limit``틱 동안 응답하지 않으면 워치독이 스스로 E-stop을 래치합니다(3장). 이제 <<part-control,2부>>에서 실시간 우선순위 스케줄러, Anti-windup PID, Fail-safe 상태 기계를 이 하드웨어 계약 위에 올립니다.

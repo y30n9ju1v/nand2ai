@@ -1,0 +1,199 @@
+[[rob-ch12-capstone]]
+== 캡스톤: 2륜 자율 주행 로버 통합과 3부작 검증 매트릭스
+
+드디어 NAND 게이트에서 시작한 3부작의 종착역입니다. 제1권(``hw/``)의 ``RV32I``·GPU(HDMI)·NPU와 제2권(``sw/``)의 트랩·스케줄러·MPU·더블 버퍼·NPU 취소 위에, 제3권(``robotics/``)의 로봇 주변장치·PID·Fail-safe 상태 기계·``SE(2)`` 오도메트리·실시간 HUD·SIL 브리지를 한 덩어리로 묶습니다.
+
+=== 세 단계 통합 데모 시나리오
+
+캡스톤 데모는 **정상 자율 주행 → 실시간 관측 → 고장 주입 및 안전 정지**의 세 단계로 구성합니다.
+
+[source,text]
+----
+[Phase 1: 정상 장애물 회피 주행]  (300 ticks, dt=0.02s, 총 6.0초)
+   목표 (2.5, 0.0), 장애물 (1.2, 0.08, r=0.25)
+   boot_to_running(): INIT -> ARMED -> RUNNING (WDT 정상 kick)
+   결과: pose=(2.43, -0.02, 0.31), dist_to_goal=0.08, state=RUNNING
+
+[Phase 2: HUD 및 viser 실시간 텔레메트리]
+   backBuf(0x00030000): edge ROI + steering arrow + WDT/PWM/PID (8x8)
+   vsync 블랭킹에서만 frontBuf(0x00010000)와 교체 (720p, scaleShift=3)
+   PC 측 viser: 3D 격자 위 로버 자세(wxyz 쿼터니언)와 이동 궤적 실시간 갱신
+
+[Phase 3: AI 크래시 + 센서 단절 고장 주입]
+   (a) inject_ai_fault(): RUNNING -> DEGRADED (감속 0.15, npu_in_doubt=True)
+       wdt_limit + 2 ticks 경과 -> WDT 만료 -> ESTOP (PWM=0, npu_in_doubt=False)
+   (b) sensor_ok = False: 단 1틱 만에 즉시 ESTOP (PWM=0) + HUD 적색 ESTOP 배너
+----
+
+=== 전권 통합 안전 불변식 증명
+
+캡스톤의 핵심 정리는 단순합니다. **어떤 고장 경로를 밟아도 버퍼 이중화 분리(``frontBuf ≠ backBuf``)가 깨지지 않으며, ``ESTOP``에 진입한 순간 ``PWM = (0, 0)``과 ``npuInDoubt = false``가 동시에 성립하고, 어떤 후속 제어 명령도 이를 뒤집지 못한다**는 것입니다.
+
+[source,lean]
+----
+-- Robotics/Capstone.lean
+namespace Nand2AI.Robotics
+
+inductive RoverMode where
+  | init | armed | running | degraded | estop
+  deriving DecidableEq, Repr
+
+structure CapstoneRover where
+  mode       : RoverMode
+  pwmL       : Nat
+  pwmR       : Nat
+  wdtCount   : Nat
+  wdtLimit   : Nat
+  aiAlive    : Bool
+  sensorOk   : Bool
+  npuInDoubt : Bool
+  frontBuf   : Fin 2
+  backBuf    : Fin 2
+  deriving DecidableEq, Repr
+
+/-- 통합 안전 불변식: 버퍼 분리 + ESTOP 시 PWM=0 및 NPU 미확정 작업 0건. -/
+def CapstoneRover.safe (r : CapstoneRover) : Prop :=
+  r.frontBuf ≠ r.backBuf ∧
+  (r.mode = .estop → r.pwmL = 0 ∧ r.pwmR = 0 ∧ r.npuInDoubt = false)
+
+def triggerEstop (r : CapstoneRover) : CapstoneRover :=
+  { r with mode := .estop, pwmL := 0, pwmR := 0, npuInDoubt := false }
+
+def injectAiFault (r : CapstoneRover) : CapstoneRover :=
+  if r.mode = .running then
+    { r with mode := .degraded, aiAlive := false, npuInDoubt := true }
+  else
+    { r with aiAlive := false }
+
+def stepRover (r : CapstoneRover) (cmdL cmdR : Nat) : CapstoneRover :=
+  if !r.sensorOk then
+    triggerEstop r
+  else if r.mode = .estop then
+    triggerEstop r
+  else
+    let nextCnt := if r.aiAlive then 0 else r.wdtCount + 1
+    if nextCnt ≥ r.wdtLimit then
+      triggerEstop { r with wdtCount := nextCnt }
+    else if r.mode = .degraded then
+      { r with wdtCount := nextCnt, pwmL := 150, pwmR := 150 }
+    else
+      { r with wdtCount := nextCnt, pwmL := cmdL, pwmR := cmdR }
+
+theorem triggerEstop_preserves_safe (r : CapstoneRover)
+    (hbuf : r.frontBuf ≠ r.backBuf) :
+    (triggerEstop r).safe := by
+  exact ⟨hbuf, fun _ => ⟨rfl, rfl, rfl⟩⟩
+
+/-- 센서 단절은 단 한 틱 만에 ESTOP, PWM=0, npuInDoubt=false로 강제 정지한다. -/
+theorem sensor_loss_immediate_estop (r : CapstoneRover) (cmdL cmdR : Nat)
+    (hs : r.sensorOk = false) :
+    let r' := stepRover r cmdL cmdR
+    r'.mode = .estop ∧ r'.pwmL = 0 ∧ r'.pwmR = 0 ∧ r'.npuInDoubt = false := by
+  simp [stepRover, triggerEstop, hs]
+
+/-- ESTOP은 흡수 상태이다: 이후 어떤 제어 명령도 PWM을 다시 켤 수 없다. -/
+theorem estop_absorbs_commands (r : CapstoneRover) (cmdL cmdR : Nat)
+    (he : r.mode = .estop) :
+    let r' := stepRover r cmdL cmdR
+    r'.mode = .estop ∧ r'.pwmL = 0 ∧ r'.pwmR = 0 ∧ r'.npuInDoubt = false := by
+  cases hs : r.sensorOk <;> simp [stepRover, triggerEstop, he, hs]
+
+/-- AI 고장 후 WDT가 한계에 도달하면 DEGRADED에서 ESTOP으로 안전 수렴한다. -/
+theorem wdt_expiry_forces_estop (r : CapstoneRover) (cmdL cmdR : Nat)
+    (hai : r.aiAlive = false) (hlim : r.wdtCount + 1 ≥ r.wdtLimit) :
+    let r' := stepRover r cmdL cmdR
+    r'.mode = .estop ∧ r'.pwmL = 0 ∧ r'.pwmR = 0 ∧ r'.npuInDoubt = false := by
+  unfold stepRover
+  cases hs : r.sensorOk
+  · simp [triggerEstop]
+  · by_cases he : r.mode = .estop
+    · simp [triggerEstop, he]
+    · simp [triggerEstop, he, hai, hlim]
+
+/-- 모든 제어 틱은 통합 안전 불변식을 보존한다. -/
+theorem stepRover_preserves_safe (r : CapstoneRover) (cmdL cmdR : Nat)
+    (h : r.safe) :
+    (stepRover r cmdL cmdR).safe := by
+  rcases h with ⟨hbuf, _⟩
+  unfold stepRover
+  cases hs : r.sensorOk
+  · simp only [Bool.not_false, ite_true]
+    exact triggerEstop_preserves_safe r hbuf
+  · simp only [Bool.not_true, Bool.false_eq_true, ite_false]
+    by_cases he : r.mode = .estop
+    · simp only [he, ite_true]
+      exact triggerEstop_preserves_safe r hbuf
+    · simp only [he, ite_false]
+      dsimp only
+      split
+      · exact triggerEstop_preserves_safe _ hbuf
+      · split
+        · exact ⟨hbuf, fun hm => by cases hm⟩
+        · exact ⟨hbuf, fun hm => absurd hm he⟩
+
+end Nand2AI.Robotics
+----
+
+=== 실측 검증 결과 (``robot_sim.py`` · ``test_robot_sim.py``)
+
+``books/nand2ai/robotics/``에서 직접 실행해 얻은 실제 테스트·데모 출력입니다(95열 제한에 맞춰 긴 클래스 경로만 다음 줄에 접었습니다).
+
+[source,text]
+----
+$ python3 examples/test_robot_sim.py -v
+test_ai_fault_triggers_degraded_then_estop
+  (__main__.TestRoverContracts.test_ai_fault_triggers_degraded_then_estop) ... ok
+test_estop_always_forces_zero_pwm
+  (__main__.TestRoverContracts.test_estop_always_forces_zero_pwm) ... ok
+test_normal_navigation_approaches_goal_and_avoids_obstacle
+  (__main__.TestRoverContracts
+   .test_normal_navigation_approaches_goal_and_avoids_obstacle) ... ok
+test_pid_output_and_integral_stay_bounded
+  (__main__.TestRoverContracts.test_pid_output_and_integral_stay_bounded) ... ok
+test_sensor_loss_stops_immediately
+  (__main__.TestRoverContracts.test_sensor_loss_stops_immediately) ... ok
+test_watchdog_expires_without_kick
+  (__main__.TestRoverContracts.test_watchdog_expires_without_kick) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.001s
+
+OK
+
+$ python3 examples/robot_sim.py
+Normal run: pose=(2.43, -0.02, 0.31), dist_to_goal=0.08, state=RUNNING
+Fault run:  state=ESTOP, pwm=(0, 0), npu_in_doubt=False
+----
+
+=== 3부작(``hw/`` + ``sw/`` + ``robotics/``) 전권 통합 검증 매트릭스
+
+NAND 게이트에서 자율 주행 로버까지 세 권 전체가 무엇을 증명했고 무엇을 교차검증·TCB·범위 밖으로 남겼는지 한 표로 마감합니다.
+
+[cols="18,24,28,30",options="header"]
+|===
+| 권 · 부 | 핵심 모듈 | Lean 4 증명 보장 | 검증 · TCB · 한계
+| **1권 1부** CPU | ``RV32I``, ALU, VM, 컴파일러 | ``x0=0``, 비트 폭, 인코딩 왕복 | 디코딩 연습 문제, CIRCT/Verilator TCB
+| **1권 2부** GPU | SIMT 워프, 에지, TMDS · HDMI | 마스크 무간섭, ``de``-동기 배타 | 워프 연습 문제, FPGA PHY 범위 밖
+| **1권 3부** NPU | MAC, ``3×3`` 어레이, INT8 | 비트 폭·포화, 행동 순서 보존 | 시스톨릭 연습 문제, 모델 훈련 제외
+| **1권 4부** LLM | ``matmul``, Softmax, KV 캐시 | 오차 결합, 문자 안전성, 명세 | KV 연습 문제, 위치 인코딩·배치 제외
+| **2권 1~2부** 커널 | CSR·트랩, 스케줄러, 힙, ``Region`` | 문맥 보존, 기아 없음, 무충돌 | 중첩 트랩, 동적 MMU · SMP 미지원
+| **2권 3~4부** 시스템 | GPU 큐, 더블 버퍼, NPU 취소 | ``front ≠ back``, 스왑·취소 격리 | DMA · 버스 경합 시뮬레이션 보완
+| **3권 1부** 주변장치 | PWM · E-stop, WDT, IMU, 엔코더 | MMIO 비겹침, ``estop ⇒ pwm=0`` | 순수 디지털 RTL 모델 기준
+| **3권 2부** 제어 | 우선순위 RT, PID, Fail-safe FSM | 마감 보존, PID 유계, ``ESTOP`` 종착 | 고정 주기 ``dt=0.02s`` 가정
+| **3권 3부** 인지 | ``SE(2)`` 오도메트리, GPU, NPU | 고정소수점 경계, ``2·ε < Δ`` | 단순 반발 포텐셜 · 2D 평면 모델
+| **3권 4부** 캡스톤 | HDMI HUD, SIL 브리지, 데모 | HUD 유계, 배너 차단, ``ESTOP`` 흡수 | Python/``viser`` 실측, HIL 체크리스트
+|===
+
+=== 정직하게 남기는 범위 밖 항목
+
+학습용 수직 스택의 명료함을 지키기 위해 아래 항목은 **의도적으로 범위 밖**에 두었습니다.
+
+* **모터 드라이버 PCB · 전원/EMC 회로**: H-브리지 게이트 드라이버, 플라이백 보호, 브라운아웃 억제, 하드웨어 E-stop 릴레이.
+* **물리 센서 노이즈 캘리브레이션**: 바퀴 슬립, IMU 드리프트·온도 보상, 카메라 렌즈 왜곡 보정 및 노이즈 필터.
+* **3D 전체 ``SE(3)`` LiDAR SLAM**: 본 권은 2D 평면 ``SE(2)`` 차동구동 오도메트리와 단순 전방 장애물 회피만 다룹니다.
+* **ROS 2 / DDS 풀 스택**: 토픽 발견(discovery), QoS 협상, 멀티 호스트 미들웨어는 다루지 않습니다.
+* **선행 권 TCB 계승**: CIRCT/Verilator 번역기·시뮬레이터 자체, 벤더 FPGA 고속 PHY(``OSERDES``·``OBUFDS``·PLL), 오프라인 모델 훈련.
+
+=== 세 권을 닫으며
+
+제1권 첫 장에서 NAND 게이트 네 개의 진리표로 세웠던 원칙은 제3권 마지막 장까지 한 번도 흔들리지 않았습니다. **작은 부품의 계약을 타입과 증명으로 고정하고, 그 계약을 딛고 다음 층을 쌓으며, 증명이 닿지 않는 물리 경계는 정직하게 적는다.** 이제 여러분은 게이트 하나에서 CPU·GPU·NPU·HDMI 실리콘을 빚고, 트랩과 미니 OS로 안전하게 나눈 뒤, 고장이 나도 스스로 ``PWM=0``에 멈춰 서는 자율 주행 로버까지 한 줄의 마법 없이 끝까지 관통했습니다.

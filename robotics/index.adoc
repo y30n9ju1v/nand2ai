@@ -1,0 +1,86 @@
+= NAND에서 AI까지: 자율 로봇 제어 편
+증명된 RV32I · GPU · NPU · OS로 짓는 2륜 자율 주행 로버
+:doctype: book
+:encoding: utf-8
+:lang: ko
+:stem: latexmath
+:imagesdir: images
+:icons: font
+:toc: left
+:toclevels: 3
+:toc-title: 목차
+:sectnums:
+:sectnumlevels: 3
+:sectanchors:
+:sectlinks:
+:chapter-signifier!:
+:appendix-caption: 부록
+:figure-caption: 그림
+:table-caption: 표
+:listing-caption: 코드
+:example-caption: 예제
+:note-caption: 참고
+:tip-caption: 팁
+:important-caption: 중요
+:warning-caption: 주의
+:caution-caption: 경고
+:xrefstyle: short
+:source-highlighter: rouge
+
+// ============================================================================
+// 앞부분 (Front Matter)
+// ============================================================================
+
+include::00-preface.adoc[]
+
+// ============================================================================
+// 1부: 로봇 주변장치와 안전 계약
+// ============================================================================
+
+[[part-peripherals]]
+= 1부: 로봇 주변장치와 안전 계약
+
+include::part1-peripherals/01-rover-architecture-and-mmio.adoc[]
+
+include::part1-peripherals/02-pwm-generator-and-estop.adoc[]
+
+include::part1-peripherals/03-watchdog-and-sensor-io.adoc[]
+
+// ============================================================================
+// 2부: 실시간 제어와 Fail-safe 커널
+// ============================================================================
+
+[[part-control]]
+= 2부: 실시간 제어와 Fail-safe 커널
+
+include::part2-control/04-realtime-priority-scheduler.adoc[]
+
+include::part2-control/05-antiwindup-pid-controller.adoc[]
+
+include::part2-control/06-failsafe-state-machine.adoc[]
+
+// ============================================================================
+// 3부: 인지 · 오도메트리 · 플래닝
+// ============================================================================
+
+[[part-perception]]
+= 3부: 인지 · 오도메트리 · 플래닝
+
+include::part3-perception/07-differential-drive-odometry.adoc[]
+
+include::part3-perception/08-gpu-vision-lane-obstacle.adoc[]
+
+include::part3-perception/09-npu-policy-control-margin.adoc[]
+
+// ============================================================================
+// 4부: SIL/HIL 시뮬레이션과 캡스톤
+// ============================================================================
+
+[[part-capstone]]
+= 4부: SIL/HIL 시뮬레이션과 캡스톤
+
+include::part4-capstone/10-hdmi-robot-hud.adoc[]
+
+include::part4-capstone/11-verilator-viser-sil.adoc[]
+
+include::part4-capstone/12-capstone-autonomous-rover.adoc[]

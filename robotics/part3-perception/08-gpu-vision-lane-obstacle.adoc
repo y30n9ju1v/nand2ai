@@ -1,0 +1,196 @@
+[[rob-ch08-vision]]
+== GPU 비전 파이프라인: 차선 중심과 장애물 마스크
+
+7장의 바퀴 오도메트리는 내부 엔코더만으로 위치를 추적하므로, 바퀴가 미끄러지거나 장애물이 나타날 때는 **전방 카메라 영상**이 필요합니다. 이 장에서는 제1권 2부 8b장·제2권 3부 8장의 HDMI 더블 버퍼와 **동일한 ``160×120`` 해상도**를 입력으로 받아, 제1권 2부 8장의 **에지 검출(``gradX``/``gradY``/``edgeMask``)**과 제2권 3부 7장의 **GPU 커널 제출 큐(``GpuQueue``)**를 재사용해 **장애물 마스크**와 **횡방향 차선 오차 ``e_lat``**를 계산합니다.
+
+=== ``160×120`` 입력 프레임과 관심 영역(ROI)
+
+``160×120`` 흑백(8비트) 입력 프레임은 ``19,200 B``이고, RGB24 출력 버퍼도 ``57,600 B``로 제2권 ``128 KB`` 프레임버퍼(``0x00010000`` / ``0x00030000``) 안에 여유 있게 들어갑니다. 전체 화면을 모두 정책망에 넘기기 전에 **관심 영역(ROI, Region of Interest)**을 두 구역으로 잘라 계산량을 줄입니다.
+
+[cols="1.3,1.4,1.3,2.0",options="header"]
+|===
+| 영역 | 행 범위 ``[rowStart, rowEnd)`` | 열 범위 ``[colStart, colEnd)`` | 용도
+| 전체 프레임 | ``[0, 120)`` | ``[0, 160)`` | ``19,200`` 픽셀, HDMI 프리뷰 공유
+| **장애물 ROI** (``obsROI``) | ``[40, 90)`` | ``[40, 120)`` | 전방 주행 경로 내 장애물 유무 판정 (``4,000`` 픽셀)
+| **차선 ROI** (``laneROI``) | ``[80, 120)`` | ``[0, 160)`` | 하단 바닥면 차선 에지 중심 추정 (``6,400`` 픽셀)
+|===
+
+=== 제2권 GPU 제출 큐와 에지 검출 커널 재사용
+
+CPU 제어 태스크는 GPU 레지스터를 직접 두드리지 않고, 제2권 3부 7장의 **``GpuQueue`` 링 버퍼**를 통해 ``KernelKind.edgeDetect`` 작업을 제출합니다. 작업 완료는 ``GPU_FENCE_DONE`` 펜스 레지스터로 확인하므로, 커널이 에지 버퍼를 다 채우기 전에 인지 태스크가 반쪽 프레임을 읽는 사고를 막습니다.
+
+[cols="1.4,1.2,2.4",options="header"]
+|===
+| 단계 | 사용 부품 / MMIO | 동작
+| 1. 프레임 DMA | 카메라 → ``srcAddr`` | ``160×120`` 8비트 흑백 영상을 RAM에 저장
+| 2. 커널 제출 | ``GPU_CMD_TAIL`` (``0x00054008``) | ``GpuCmd``(``kind := .edgeDetect``, ``width := 160``, ``height := 120``) 추가
+| 3. 실행 트리거 | ``GPU_DOORBELL`` (``0x00054018``) | 제1권 ``gradX``/``gradY``/``gradMagnitude`` → ``edgeMask`` 실행
+| 4. 완료 대기 | ``GPU_FENCE_DONE`` (``0x00054014``) | 반환된 ``fenceId`` 이상이 기록될 때까지 대기 후 ROI 집계
+|===
+
+제1권 2부 8장의 그래디언트 근사(맨해튼 거리 latexmath:[|g_x| + |g_y|])와 임계값 분기 ``edgeDecision``을 그대로 사용하면 제곱근 회로 없이도 픽셀별 에지 마스크를 얻을 수 있습니다. 다만 ``gradX``는 오른쪽 이웃(``col + 1``), ``gradY``는 아래쪽 이웃(``row + 1``)을 읽으므로 마지막 행·열은 경계 밖 접근이 생기지 않도록 반드시 제외합니다.
+
+=== Lean 4 명세: ROI 경계 안전성과 횡방향 차선 오차
+
+[source,lean]
+----
+-- Robotics/Vision.lean
+namespace Nand2AI.Robotics
+
+def imgWidth : Nat := 160
+def imgHeight : Nat := 120
+def imgPixels : Nat := imgWidth * imgHeight  -- 19200
+def imgCenterX : Int := 80                   -- imgWidth / 2
+
+/-- 160×120 프레임버퍼 안의 직사각형 관심 영역(ROI).
+    상한 증명(hRow, hCol)을 타입 안에 넣어 잘못된 ROI 구성을 컴파일 시점에 막는다. -/
+structure RectROI where
+  rowStart : Nat
+  rowEnd   : Nat
+  colStart : Nat
+  colEnd   : Nat
+  hRow     : rowEnd ≤ imgHeight
+  hCol     : colEnd ≤ imgWidth
+  deriving DecidableEq, Repr
+
+/-- 전방 장애물 감지 ROI: 행 [40, 90), 열 [40, 120). -/
+def obsROI : RectROI :=
+  { rowStart := 40, rowEnd := 90, colStart := 40, colEnd := 120
+  , hRow := by decide, hCol := by decide }
+
+/-- 하단 차선 검출 ROI: 행 [80, 120), 열 [0, 160). -/
+def laneROI : RectROI :=
+  { rowStart := 80, rowEnd := 120, colStart := 0, colEnd := 160
+  , hRow := by decide, hCol := by decide }
+
+/-- 2차원 좌표 (row, col)의 1차원 선형 프레임버퍼 인덱스. -/
+def pixelIdx (row col : Nat) : Nat := row * imgWidth + col
+
+/-- 제1권 2부 8장의 맨해튼 그래디언트 크기와 임계값 판정 재사용. -/
+def gradMag (gx gy : Int) : Int := gx.natAbs + gy.natAbs
+def isEdgePixel (gx gy threshold : Int) : Bool := gradMag gx gy > threshold
+
+end Nand2AI.Robotics
+----
+
+이제 ROI에서 생성된 에지 마스크를 바탕으로 **장애물 유무**와 **횡방향 차선 오차 ``e_lat``**를 계산합니다. ``e_lat``는 화면 중앙(``x = 80``) 대비 검출된 에지 픽셀들의 평균 부호 오프셋입니다. 왼쪽에 차선이 몰리면 음수(``e_lat < 0``), 오른쪽이면 양수(``e_lat > 0``)가 되며, 검출된 에지가 하나도 없을 때는 **0으로 나누지 않고 정확히 ``0``**을 돌려줍니다.
+
+[latexmath]
+++++
+e_{\mathrm{lat}} =
+\begin{cases}
+0, & N_{\mathrm{edge}} = 0 \\
+\left\lfloor \dfrac{1}{N_{\mathrm{edge}}} \sum_{i \in M_{\mathrm{lane}}} (c_i - 80) \right\rfloor, & N_{\mathrm{edge}} > 0
+\end{cases}
+++++
+
+[source,lean]
+----
+namespace Nand2AI.Robotics
+
+/-- 장애물 ROI 마스크에서 true(에지 픽셀) 개수를 센다. -/
+def countTrue : List Bool → Nat
+  | [] => 0
+  | true :: rest => countTrue rest + 1
+  | false :: rest => countTrue rest
+
+/-- 에지 픽셀 수가 minPixels 이상이면 전방 장애물로 판정한다. -/
+def obstacleDetected (obsMask : List Bool) (minPixels : Nat) : Bool :=
+  decide (minPixels ≤ countTrue obsMask)
+
+/-- 차선 ROI 마스크 (col, isEdge) 목록에서 활성 픽셀의 부호 오프셋 합. -/
+def sumSignedOffset : List (Nat × Bool) → Int
+  | [] => 0
+  | (c, true) :: rest => ((c : Int) - imgCenterX) + sumSignedOffset rest
+  | (_, false) :: rest => sumSignedOffset rest
+
+/-- 차선 ROI 마스크에서 활성 에지 픽셀 수. -/
+def countActive : List (Nat × Bool) → Nat
+  | [] => 0
+  | (_, true) :: rest => countActive rest + 1
+  | (_, false) :: rest => countActive rest
+
+/-- 횡방향 차선 오차 e_lat [px]. 빈 마스크에서는 안전하게 0을 반환한다. -/
+def laneLateralError (mask : List (Nat × Bool)) : Int :=
+  let n := countActive mask
+  if n = 0 then 0 else sumSignedOffset mask / (n : Int)
+
+end Nand2AI.Robotics
+----
+
+=== 핵심 불변식 증명: 메모리 안전성과 빈 마스크 무편향
+
+[source,lean]
+----
+namespace Nand2AI.Robotics
+
+/-- 정리 1: 어떤 RectROI라도 내부 좌표 (row, col)의 선형 인덱스는
+    항상 160×120 프레임버퍼 범위(0..19199) 안이다. -/
+theorem roi_index_in_bounds (roi : RectROI) (row col : Nat)
+    (hr : roi.rowStart ≤ row ∧ row < roi.rowEnd)
+    (hc : roi.colStart ≤ col ∧ col < roi.colEnd) :
+    pixelIdx row col < imgPixels := by
+  have hrLt : row < imgHeight := Nat.lt_of_lt_of_le hr.2 roi.hRow
+  have hcLt : col < imgWidth := Nat.lt_of_lt_of_le hc.2 roi.hCol
+  unfold pixelIdx imgPixels imgWidth imgHeight at hrLt hcLt ⊢
+  omega
+
+/-- 정리 2: 마지막 행·열을 제외한 픽셀은 gradX/gradY의 이웃도 프레임버퍼 안이다. -/
+theorem edge_neighbor_in_bounds (row col : Nat)
+    (hr : row + 1 < imgHeight) (hc : col + 1 < imgWidth) :
+    pixelIdx row (col + 1) < imgPixels ∧ pixelIdx (row + 1) col < imgPixels := by
+  unfold pixelIdx imgPixels imgWidth imgHeight at hr hc ⊢
+  omega
+
+/-- 정리 3: 빈 차선 마스크에서는 횡방향 오차(조향 편향)가 정확히 0이다. -/
+theorem empty_mask_zero_bias : laneLateralError [] = 0 := by
+  rfl
+
+/-- 정리 4: 모든 픽셀이 false(배경)인 마스크에서도 편향이 정확히 0이다. -/
+theorem all_false_zero_bias (mask : List (Nat × Bool))
+    (h : ∀ p ∈ mask, p.2 = false) :
+    laneLateralError mask = 0 := by
+  have hzero : countActive mask = 0 := by
+    induction mask with
+    | nil => rfl
+    | cons p rest ih =>
+      cases p with
+      | mk c b =>
+        have hb : b = false := h (c, b) (by simp)
+        subst hb
+        simp [countActive]
+        exact ih (fun q hq => h q (by simp [hq]))
+  simp [laneLateralError, hzero]
+
+/-- 정리 5: 빈 장애물 마스크는 임계값이 양수인 한 절대 오탐하지 않는다. -/
+theorem empty_mask_no_obstacle (minPixels : Nat) (hpos : 0 < minPixels) :
+    obstacleDetected [] minPixels = false := by
+  unfold obstacleDetected countTrue
+  simp
+  omega
+
+end Nand2AI.Robotics
+----
+
+=== 간단한 수치 추적 예제
+
+4픽셀짜리 차선 마스크 샘플로 ``laneLateralError``의 동작을 확인합니다(중심 열 ``imgCenterX = 80``).
+
+[cols="2.6,1.2,1.2,1.4",options="header"]
+|===
+| 입력 마스크 ``[(col, isEdge), ...]`` | ``countActive`` | ``sumSignedOffset`` | 결과 ``e_lat``
+| ``[]`` (빈 마스크) | ``0`` | ``0`` | ``0 px`` (편향 없음)
+| ``[(60, true), (70, true), (100, false), (110, true)]`` | ``3`` | ``-20 - 10 + 30 = 0`` | ``0 px`` (중앙 정렬)
+| ``[(84, true), (96, true), (108, true)]`` | ``3`` | ``+4 + 16 + 28 = +48`` | ``+16 px`` (우측 편향)
+|===
+
+[WARNING]
+====
+**실제 주행에서의 한계**: 단순 에지 밀도만으로 장애물을 판정하면 **바닥의 진한 그림자나 젖은 반사면**을 장애물로 오인할 수 있고, 빈 차선 마스크가 반환하는 ``e_lat = 0``은 "차선 정중앙"과 "차선을 잃어버림"을 구분하지 못합니다. 따라서 다음 장에서는 추출된 특징을 **NPU INT8 회피 정책**의 입력으로 넘기고, 불확실할 때 **안전하게 제동(``brake``)으로 넘어가는 제어 마진 계약**을 세웁니다.
+====
+
+=== 이 장에서 확정한 것
+
+* 제1권·제2권 HDMI 더블 버퍼와 동일한 **``160×120``** 프레임에서 ``obsROI``와 ``laneROI``를 정의하고, **``roi_index_in_bounds``** 및 **``edge_neighbor_in_bounds``**로 메모리 경계 안전성을 증명했습니다.
+* 제1권 2부 8장의 맨해튼 에지 검출(``gradMag``, ``isEdgePixel``)과 제2권 3부 7장의 ``GpuQueue`` 제출·펜스 대기 프로토콜을 수정 없이 재사용했습니다.
+* **``empty_mask_zero_bias``**, **``all_false_zero_bias``**, **``empty_mask_no_obstacle``**로 빈 프레임이나 배경뿐인 마스크에서 0 나눗셈·가짜 조향 편향·오탐이 생기지 않음을 증명했습니다.

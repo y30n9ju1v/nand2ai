@@ -1,0 +1,208 @@
+[[rob-ch07-odometry]]
+== 차동구동 운동학과 고정소수점 ``SE(2)`` 오도메트리
+
+2부까지 실시간 제어 태스크와 Anti-windup PID, Fail-safe 상태 기계가 완성되었습니다. 이제 로버가 **자기 위치와 방향을 스스로 추정**할 차례입니다. 2륜 차동구동(differential-drive) 로버는 조향 서보 없이 좌·우 바퀴의 속도 차이만으로 직진과 회전을 모두 만들어 냅니다. 이 장에서는 바퀴 엔코더 속도로부터 로봇의 평면 자세 ``(x, y, θ)``를 갱신하는 **고정소수점 ``SE(2)`` 오도메트리**를 설계하고, **``wrapAngle_in_bounds``**와 **``straight_motion_zero_omega``**를 Lean 4로 증명합니다.
+
+=== 차동구동 운동학 방정식
+
+두 바퀴 사이의 간격(윤거, wheel base)을 latexmath:[L > 0], 왼쪽·오른쪽 바퀴의 선속도를 각각 latexmath:[v_l], latexmath:[v_r]라 하면 로봇 중심점의 병진 속도 latexmath:[v]와 각속도 latexmath:[\omega]는 다음과 같습니다.
+
+[latexmath]
+++++
+v = \frac{v_r + v_l}{2}, \qquad \omega = \frac{v_r - v_l}{L}
+++++
+
+전역 좌표계에서 로버의 평면 자세(pose)는 2차원 강체 변환군 latexmath:[SE(2)]의 원소로, 위치 latexmath:[(x, y)]와 헤딩 각도 latexmath:[\theta \in [-\pi, \pi)] 세 숫자로 표현됩니다. 비홀로노믹(non-holonomic, 바퀴가 옆으로 미끄러지지 않음) 제약 아래 미분 운동학은 다음과 같습니다.
+
+[latexmath]
+++++
+\dot{x} = v \cos\theta, \qquad \dot{y} = v \sin\theta, \qquad \dot{\theta} = \omega
+++++
+
+이산 제어 주기 latexmath:[\Delta t]마다 오일러 적분(Euler integration)으로 자세를 갱신하면, 실행 가능한 파이썬 시뮬레이터 ``examples/robot_sim.py``의 오도메트리 단계와 정확히 같은 식을 얻습니다.
+
+[latexmath]
+++++
+x_{k+1} = x_k + v \cos(\theta_k)\,\Delta t, \quad
+y_{k+1} = y_k + v \sin(\theta_k)\,\Delta t, \quad
+\theta_{k+1} = \mathrm{wrap}\!\left(\theta_k + \omega\,\Delta t\right)
+++++
+
+[NOTE]
+====
+**리 군(Lie Group) 시각으로 확장하기**: 여기서는 평면 자세 ``(x, y, θ)``의 1차 오일러 적분을 고정소수점 정수로 구현합니다. latexmath:[SE(2)]의 지수 사상(exponential map)과 접공간 증분을 이용한 정밀한 자세 적분·공분산 전파는 **``micro_lie_theory_for_slam``**에서, 여기에 IMU·라이다 관측을 결합해 누적 드리프트를 보정하는 오차 상태 칼만 필터(ESKF)와 루프 클로저는 **``slam_in_autonomous_driving``**에서 이어서 살펴볼 수 있습니다.
+====
+
+=== 고정소수점 단위계와 ``sin``/``cos`` 룩업 테이블
+
+``RV32I`` 코어에는 부동소수점 유닛(FPU)과 삼각함수 회로가 없습니다. 제1권 4부 2장의 ``approxExp``가 지수 함수를 **구간별 상수 룩업 테이블(LUT)**로 근사했던 패턴을 그대로 재사용해, ``sin``과 ``cos``를 정수 테이블 ``TrigLUT``로 계산합니다. 각도를 **0.1° 단위 정수**로 잡으면 latexmath:[\pi]는 ``1800``, latexmath:[2\pi]는 ``3600``이 됩니다.
+
+[cols="1.3,1.2,1.2,2.3",options="header"]
+|===
+| 물리량 | 정수 단위 | 대표 값 | ``examples/robot_sim.py`` 대응
+| 위치 ``x, y`` | ``mm`` | ``1000`` = ``1.0 m`` | ``float`` [m]
+| 각도 ``θ`` | ``0.1°`` | ``[-1800, 1800)`` | ``[-π, π)`` [rad]
+| 바퀴 간격 ``L`` | ``mm`` | ``200`` | ``wheel_base = 0.20`` [m]
+| 제어 주기 ``Δt`` | ``ms`` | ``20`` | ``dt = 0.02`` [s]
+| ``sin``/``cos`` 출력 | ``1/1000`` | ``[-1000, 1000]`` | ``math.sin`` / ``math.cos``
+| 라디안 변환 상수 | ``0.1°/rad`` | ``573`` | ``1800 / π ≈ 572.96``
+|===
+
+[source,lean]
+----
+-- Robotics/Odometry.lean
+namespace Nand2AI.Robotics
+
+/-- 각도 스케일: 0.1도 단위 정수. [-piScaled, piScaled) = [-1800, 1800). -/
+def piScaled : Int := 1800
+def twoPiScaled : Int := 3600
+
+/-- 제1권 4부 2장의 ExpLUT 패턴을 재사용한 삼각함수 LUT.
+    각도 경계(0.1도 단위, 오름차순)와 스케일된 값([-1000, 1000])의 쌍 목록. -/
+def TrigLUT := List (Int × Int)
+
+/-- approxExp와 동일한 우선순위 비교 LUT 탐색: theta 이상인 첫 경계의 값을 반환. -/
+def approxTrig (lut : TrigLUT) (thetaDeg10 : Int) : Int :=
+  match lut.find? (fun p => thetaDeg10 ≤ p.1) with
+  | some (_, v) => v
+  | none => (lut.getLast?.map Prod.snd).getD 0
+
+/-- 15° 간격 7엔트리 cos 근사 샘플 (제1사분면 0°~90°, 대칭성으로 전 구간 확장). -/
+def cosQuadLUT : TrigLUT :=
+  [(0, 1000), (150, 966), (300, 866), (450, 707), (600, 500), (750, 259), (900, 0)]
+
+/-- 15° 간격 7엔트리 sin 근사 샘플 (제1사분면 0°~90°). -/
+def sinQuadLUT : TrigLUT :=
+  [(0, 0), (150, 259), (300, 500), (450, 707), (600, 866), (750, 966), (900, 1000)]
+
+end Nand2AI.Robotics
+----
+
+[TIP]
+====
+표에 담긴 ``cosQuadLUT``와 ``sinQuadLUT``는 ``15°``(``150``) 간격 예시입니다. 실제 ROM에서는 사분면 대칭(예: ``cos(180°-θ) = -cos(θ)``)을 적용해 **90° 구간 하나만 저장**하고도 전체 ``[-1800, 1800)`` 각도를 덮을 수 있으며, ``1°`` 간격 91개 엔트리만 두어도 LUT 크기가 ``182 B``(``Int16`` 기준)에 불과합니다.
+====
+
+=== 각도 정규화와 ``SE(2)`` 자세 갱신
+
+각도를 계속 누적하면 정수 오버플로나 LUT 범위 이탈이 발생합니다. 매 스텝 ``theta``를 반열린 구간 **``[-1800, 1800)``**으로 감싸는 ``wrapAngle`` 함수를 정의하고, Lean 4의 유클리드 나머지(``Int.emod``) 성질로 범위 불변식을 증명합니다.
+
+[source,lean]
+----
+namespace Nand2AI.Robotics
+
+/-- 각도를 [-1800, 1800) 범위로 정규화한다.
+    Lean 4의 Int 나머지 연산(%)은 유클리드 나머지(항상 0 ≤ a % b < b)다. -/
+def wrapAngle (theta : Int) : Int :=
+  (theta + piScaled) % twoPiScaled - piScaled
+
+/-- 직진 선속도 v = (v_r + v_l) / 2 [mm/s]. -/
+def linearVel (vl vr : Int) : Int := (vr + vl) / 2
+
+/-- 각속도 ω = (v_r - v_l) / L [0.1°/s, 1 rad ≈ 573 (0.1°)]. -/
+def angularVelDeg10 (vl vr wheelBaseMm : Int) : Int :=
+  ((vr - vl) * 573) / wheelBaseMm
+
+/-- 평면 SE(2) 자세 상태. -/
+structure RoverPose where
+  x     : Int   -- mm
+  y     : Int   -- mm
+  theta : Int   -- 0.1 deg
+  deriving DecidableEq, Repr
+
+/-- 고정소수점 오일러 적분 1스텝.
+    v[mm/s] * c[1/1000] * dtMs[ms] / 1_000_000 = 변위[mm]. -/
+def stepPose (sinLut cosLut : TrigLUT) (pose : RoverPose)
+    (vl vr wheelBaseMm dtMs : Int) : RoverPose :=
+  let v := linearVel vl vr
+  let omega := angularVelDeg10 vl vr wheelBaseMm
+  let c := approxTrig cosLut pose.theta
+  let s := approxTrig sinLut pose.theta
+  { x := pose.x + (v * c * dtMs) / (1000 * 1000)
+  , y := pose.y + (v * s * dtMs) / (1000 * 1000)
+  , theta := wrapAngle (pose.theta + (omega * dtMs) / 1000) }
+
+end Nand2AI.Robotics
+----
+
+=== 핵심 불변식 증명
+
+이제 오도메트리 모듈이 만족해야 할 핵심 성질 네 가지를 ``axiom``이나 ``sorry`` 없이 짧게 증명합니다.
+
+[source,lean]
+----
+namespace Nand2AI.Robotics
+
+/-- 정리 1: 어떤 입력 각도를 넘겨도 wrapAngle 결과는 항상 [-1800, 1800) 안이다. -/
+theorem wrapAngle_in_bounds (theta : Int) :
+    -piScaled ≤ wrapAngle theta ∧ wrapAngle theta < piScaled := by
+  unfold wrapAngle piScaled twoPiScaled
+  have h0 : 0 ≤ (theta + 1800) % 3600 :=
+    Int.emod_nonneg (theta + 1800) (by omega)
+  have h1 : (theta + 1800) % 3600 < 3600 :=
+    Int.emod_lt_of_pos (theta + 1800) (by omega)
+  omega
+
+/-- 보조 정리: 이미 범위 안에 있는 각도는 wrapAngle 적용 후에도 변하지 않는다. -/
+theorem wrapAngle_of_in_bounds (theta : Int)
+    (hlo : -piScaled ≤ theta) (hhi : theta < piScaled) :
+    wrapAngle theta = theta := by
+  unfold wrapAngle piScaled twoPiScaled at hlo hhi ⊢
+  rw [Int.emod_eq_of_lt (by omega) (by omega)]
+  omega
+
+/-- 정리 2: wrapAngle은 멱등(idempotent)이므로 중복 호출해도 안전하다. -/
+theorem wrapAngle_idempotent (theta : Int) :
+    wrapAngle (wrapAngle theta) = wrapAngle theta := by
+  have ⟨hlo, hhi⟩ := wrapAngle_in_bounds theta
+  exact wrapAngle_of_in_bounds (wrapAngle theta) hlo hhi
+
+/-- 정리 3: 좌·우 바퀴 속도가 같으면(직진) 각속도 ω는 정확히 0이다. -/
+theorem straight_motion_zero_omega (v wheelBaseMm : Int) :
+    angularVelDeg10 v v wheelBaseMm = 0 := by
+  unfold angularVelDeg10
+  simp
+
+/-- 정리 4: 제자리 회전(v_l = -w, v_r = w)이면 병진 속도 v는 정확히 0이다. -/
+theorem pure_rotation_zero_v (w : Int) :
+    linearVel (-w) w = 0 := by
+  unfold linearVel
+  simp
+
+/-- 정리 5: 직진 스텝 후에도 정규화된 헤딩 각도는 그대로 보존된다. -/
+theorem straight_step_preserves_theta (sinLut cosLut : TrigLUT)
+    (pose : RoverPose) (v wheelBaseMm dtMs : Int)
+    (hlo : -piScaled ≤ pose.theta) (hhi : pose.theta < piScaled) :
+    (stepPose sinLut cosLut pose v v wheelBaseMm dtMs).theta = pose.theta := by
+  simp [stepPose, straight_motion_zero_omega,
+    wrapAngle_of_in_bounds pose.theta hlo hhi]
+
+/-- 정리 6: 매 오도메트리 갱신 후 자세의 theta는 항상 [-1800, 1800) 안이다. -/
+theorem stepPose_theta_in_bounds (sinLut cosLut : TrigLUT) (pose : RoverPose)
+    (vl vr wheelBaseMm dtMs : Int) :
+    let p' := stepPose sinLut cosLut pose vl vr wheelBaseMm dtMs
+    -piScaled ≤ p'.theta ∧ p'.theta < piScaled := by
+  dsimp [stepPose]
+  exact wrapAngle_in_bounds _
+
+end Nand2AI.Robotics
+----
+
+=== 수치 추적 예제와 정수 절삭 오차
+
+``pose = (0, 0, 0)``, ``wheelBaseMm = 200``, ``dtMs = 20`` 조건에서 두 가지 주행 명령을 추적해 보면 고정소수점 근사와 실수 기준의 차이를 바로 확인할 수 있습니다.
+
+[cols="1.2,1.1,1.1,1.1,1.5,1.6",options="header"]
+|===
+| 주행 시나리오 | ``v_l, v_r`` [mm/s] | ``v`` [mm/s] | ``ω`` [0.1°/s] | 정수 ``(Δx, Δy, Δθ)`` | 실수 기준값
+| 직진 | ``500, 500`` | ``500`` | ``0`` | ``(10 mm, 0 mm, 0.0°)`` | ``(10.0 mm, 0.0 mm, 0.00°)``
+| 좌선회 | ``400, 600`` | ``500`` | ``573`` | ``(10 mm, 0 mm, 1.1°)`` | ``(10.0 mm, 0.0 mm, 1.15°)``
+| 제자리 회전 | ``-300, 300`` | ``0`` | ``1719`` | ``(0 mm, 0 mm, 3.4°)`` | ``(0.0 mm, 0.0 mm, 3.44°)``
+|===
+
+=== 이 장에서 확정한 것
+
+* 좌·우 엔코더 속도에서 ``(v, ω)``와 ``SE(2)`` 자세를 갱신하는 고정소수점 오도메트리를 제1권 4부 2장의 ``approxExp`` LUT 패턴으로 구현했습니다.
+* **``wrapAngle_in_bounds``**와 **``wrapAngle_idempotent``**로 각도가 항상 ``[-1800, 1800)`` 안에 머무름을 증명했습니다.
+* **``straight_motion_zero_omega``**, **``pure_rotation_zero_v``**, **``straight_step_preserves_theta``**로 대칭 구동 조건에서의 물리적 성질을 보장했습니다.
+* 매 ``Δt``마다 발생하는 작은 정수 절삭 오차는 시간이 지날수록 누적되므로, 다음 장에서는 **GPU 비전 파이프라인**으로 외부 카메라에서 차선과 장애물을 직접 관측해 보정 단서를 얻습니다.

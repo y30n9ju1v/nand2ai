@@ -1,0 +1,190 @@
+[[rob-ch11-sil]]
+== Verilator와 Python/``viser`` 폐루프 SIL 브리지
+
+실리콘 RTL을 보드에 올리기 전에 가장 싸고 안전한 검증 수단은 **소프트웨어 인 더 루프(SIL)**입니다. 디지털 제어기(``RV32I`` + ``PWM`` + ``WDT`` + ``Fail-safe FSM``)는 Verilator가 사이클 단위로 돌리고, 2륜 차동구동 물리·장애물·센서 피드백은 Python이 계산하며, 브라우저는 ``viser``로 3D 궤적을 보여 줍니다. 이 장에서는 저장소에 포함된 실행 가능한 시뮬레이터를 먼저 돌리고, Verilator와 Python 사이의 **락스텝 파이프 프로토콜**과 HIL 전환 체크리스트를 고정합니다.
+
+=== 실행 가능한 시뮬레이터와 빠른 확인
+
+``books/nand2ai/robotics/examples/``에는 Lean 4 계약을 순수 Python으로 그대로 옮긴 세 파일이 준비되어 있습니다.
+
+[cols="1.5,2.5",options="header"]
+|===
+| 파일 | 역할
+| ``examples/robot_sim.py`` | ``Watchdog``, ``AntiWindupPID``, ``PwmOutput``, ``RoverSim`` 폐루프 시뮬레이터
+| ``examples/test_robot_sim.py`` | ``estop``, PID 유계, ``WDT``, 고장 주입, 센서 단절, 장애물 회피 6개 단위 테스트
+| ``examples/viser_rover_demo.py`` | ``viser`` 웹 뷰어에 장애물·목표·로버 자세와 이동 궤적을 3D로 렌더링
+|===
+
+아래 세 명령으로 단위 테스트, 콘솔 데모, 3D 시각화를 차례로 실행할 수 있습니다.
+
+[source,bash]
+----
+python3 examples/test_robot_sim.py -v
+python3 examples/robot_sim.py
+uv run --with viser python examples/viser_rover_demo.py
+----
+
+첫 두 명령의 실제 실행 결과는 다음과 같습니다(장시간 ``viser`` 서버는 브라우저 확인 뒤 ``Ctrl+C``로 종료합니다).
+
+[source,text]
+----
+Ran 6 tests in 0.001s
+
+OK
+Normal run: pose=(2.43, -0.02, 0.31), dist_to_goal=0.08, state=RUNNING
+Fault run:  state=ESTOP, pwm=(0, 0), npu_in_doubt=False
+----
+
+=== Verilator ↔ Python 파이프 프로토콜
+
+Verilator 테스트벤치와 Python 물리 엔진은 **한 제어 틱(``dt = 0.02 s``)마다 정확히 한 번씩 왕복**하는 락스텝(lockstep) 파이프로 연결합니다. 시뮬레이션 속도가 느려져도 벽시계 타이머에 끌려 ``WDT``가 가짜로 만료되지 않도록 시퀀스 번호(``seq``)로 동기화합니다.
+
+[source,text]
+----
++------------------------+    cmd pipe (stdout -> stdin)    +-----------------------+
+| Verilator DUT (SoC)    | -- {seq, pwm_l, pwm_r, estop} -> | Python Physics/viser  |
+|  RV32I + GPU + NPU     |                                  |  SE(2) odom / obs     |
+|  PWM gate + WDT + FSM  | <- {seq, enc_l, enc_r, imu_gz} - |  encoder / IMU / ROI  |
++------------------------+    fb pipe  (stdout -> stdin)    +-----------------------+
+----
+
+프로토콜은 디버깅이 쉬운 **JSON Lines**를 기본으로 두고, 카메라 프레임(``160×120``)을 고속으로 실을 때만 고정 길이 **바이너리 프레임**으로 확장합니다.
+
+[cols="1.2,1.6,1.2,2.0",options="header"]
+|===
+| 방향 | 필드 | 형 / 범위 | 의미
+| DUT → Phys | ``seq`` | ``u32`` | 현재 제어 틱 시퀀스 번호
+| DUT → Phys | ``pwm_l``, ``pwm_r`` | ``i16`` (``-1000..1000``) | 좌·우 모터 듀티 명령
+| DUT → Phys | ``estop`` | ``bool`` / ``u8`` | 하드 E-stop 게이트 상태
+| Phys → DUT | ``seq`` | ``u32`` | 응답 대상 틱 번호(불일치 시 거부)
+| Phys → DUT | ``enc_l``, ``enc_r`` | ``i32`` | 누적 바퀴 엔코더 틱
+| Phys → DUT | ``imu_gz`` | ``i16`` | 자이로 각속도(Q8.8 rad/s)
+| Phys → DUT | ``frame`` | ``160×120`` (옵션) | 바이너리 모드 시 1bpp/RGB ROI
+|===
+
+JSON Lines 한 왕복의 실제 payload는 한 줄에 깔끔하게 들어갑니다.
+
+[source,json]
+----
+{"seq":42,"pwm_l":620,"pwm_r":680,"estop":false}
+{"seq":42,"enc_l":1184,"enc_r":1241,"imu_gz":31,"sensor_ok":true,"frame":null}
+----
+
+[NOTE]
+====
+**바이너리 모드 레이아웃**: 매 프레임 전체 ``160×120`` RGB 이미지를 JSON base64로 넘기면 파싱 비용이 지배적이 됩니다. 영상 파이프라인을 함께 돌릴 때는 12바이트 헤더(``magic=0x524F5631``, ``seq``, ``flags``) 뒤에 ``pwm``/``enc``/``imu`` 스칼라와 원시 픽셀 바이트를 ``struct.pack``으로 직렬화해 제로 카피에 가깝게 전달합니다.
+====
+
+=== 락스텝 브리지 계약 증명
+
+파이프 통신에서 생길 수 있는 가장 위험한 버그는 **밀린 패킷(stale packet)**을 현재 틱 센서값으로 착각하거나, ``estop = true`` 명령이 왔는데도 범위 클램프 누락으로 토크가 나가는 일입니다. 두 계약을 ``Nand2AI.Robotics``에서 증명합니다.
+
+[source,lean]
+----
+-- Robotics/SilBridge.lean
+namespace Nand2AI.Robotics
+
+structure DutToPhys where
+  seq   : Nat
+  pwmL  : Int
+  pwmR  : Int
+  estop : Bool
+  deriving DecidableEq, Repr
+
+structure PhysToDut where
+  seq      : Nat
+  encL     : Int
+  encR     : Int
+  imuGz    : Int
+  sensorOk : Bool
+  deriving DecidableEq, Repr
+
+def clampInt (x lo hi : Int) : Int :=
+  if x < lo then lo
+  else if x > hi then hi
+  else x
+
+theorem clampInt_bounds (x lo hi : Int) (h : lo ≤ hi) :
+    lo ≤ clampInt x lo hi ∧ clampInt x lo hi ≤ hi := by
+  unfold clampInt
+  split <;> try split
+  all_goals constructor <;> omega
+
+/-- 물리 엔진 입력 게이트: estop이면 파이프 수치와 무관하게 (0, 0)을 반환. -/
+def safeWheelCmd (cmd : DutToPhys) (period : Int) : Int × Int :=
+  if cmd.estop then (0, 0)
+  else (clampInt cmd.pwmL (-period) period,
+        clampInt cmd.pwmR (-period) period)
+
+/-- 핵심 정리 1: estop=true 패킷은 항상 휠 토크 명령을 (0, 0)으로 강제한다. -/
+theorem bridge_estop_forces_zero (cmd : DutToPhys) (period : Int)
+    (he : cmd.estop = true) :
+    safeWheelCmd cmd period = (0, 0) := by
+  simp [safeWheelCmd, he]
+
+/-- 핵심 정리 2: 정상 패킷에서도 휠 명령은 [-period, period] 안에 유계이다. -/
+theorem bridge_cmd_bounded (cmd : DutToPhys) (period : Int)
+    (hp : 0 ≤ period) :
+    -period ≤ (safeWheelCmd cmd period).1 ∧
+    (safeWheelCmd cmd period).1 ≤ period ∧
+    -period ≤ (safeWheelCmd cmd period).2 ∧
+    (safeWheelCmd cmd period).2 ≤ period := by
+  unfold safeWheelCmd
+  split
+  · refine ⟨by omega, hp, by omega, hp⟩
+  · have hl := clampInt_bounds cmd.pwmL (-period) period (by omega)
+    have hr := clampInt_bounds cmd.pwmR (-period) period (by omega)
+    exact ⟨hl.1, hl.2, hr.1, hr.2⟩
+
+def advanceSeq (s : Nat) : Nat := s + 1
+
+theorem lockstep_seq_strict_mono (s : Nat) : s < advanceSeq s := by
+  unfold advanceSeq
+  omega
+
+/-- 시퀀스 번호가 어긋난 지연·중복 센서 패킷은 즉시 폐기한다. -/
+def acceptFeedback (expect : Nat) (fb : PhysToDut) : Option PhysToDut :=
+  if fb.seq == expect then some fb else none
+
+theorem stale_packet_rejected (expect : Nat) (fb : PhysToDut)
+    (hne : fb.seq ≠ expect) :
+    acceptFeedback expect fb = none := by
+  simp [acceptFeedback, hne]
+
+end Nand2AI.Robotics
+----
+
+=== Verilator 브리지 실행 스케치
+
+실제 SoC RTL과 결합할 때는 Python 부모 프로세스가 ``Vsoc_top``을 서브프로세스로 띄우고 ``stdin``/``stdout`` 파이프를 ``robot_sim.py``의 ``RoverSim``에 물립니다.
+
+[source,bash]
+----
+# 설계 스케치: Verilator 테스트벤치 빌드 후 Python/viser 브리지에 연결
+verilator --cc --exe --build rtl/soc_rover_top.sv sim/tb_sil_bridge.cpp \
+  -CFLAGS "-O2" --top-module soc_rover_top
+python3 examples/sil_bridge.py --dut ./obj_dir/Vsoc_rover_top --mode json
+----
+
+=== 정직한 HIL 전환 체크리스트
+
+SIL이 통과했다고 곧바로 바퀴에 전원을 넣으면 안 됩니다. 실물 탁상용 로버(HIL)로 넘어가기 전에 반드시 확인해야 할 항목은 다음과 같습니다.
+
+[cols="1.3,2.7",options="header"]
+|===
+| 점검 영역 | 실물 전환 전 필수 확인 사항
+| 독립 E-stop 릴레이 | FPGA/MCU가 멈춰도 전원을 물리적으로 끊는 하드웨어 스위치·릴레이 배선
+| PWM 데드타임·역기전력 | H-브리지 상하단 단락(shoot-through) 방지 데드타임 및 플라이백 다이오드
+| 센서 노이즈·바이어스 | 바퀴 슬립, IMU 영점 드리프트, 엔코더 채터링 디바운싱·캘리브레이션
+| 실시간 지연·지터 | 파이프 락스텝이 사라진 뒤 실제 ``20 ms`` 제어 주기와 최악 실행 시간(WCET) 측정
+| 전원 강하·EMC | 모터 기동 전류에 의한 보드 브라운아웃 차단 및 접지 분리(논리/동력)
+| 첫 주행 안전 장치 | **바퀴를 공중에 띄운 상태(잭업)**에서 ``PWM`` 극성과 ``ESTOP`` 차단을 먼저 확인
+|===
+
+=== 이 장에서 확정한 것
+
+* 저장소의 실행 가능한 ``robot_sim.py``, ``test_robot_sim.py``, ``viser_rover_demo.py``를 직접 실행하고 검증된 수치를 확인했습니다.
+* Verilator(``pwm_l``, ``pwm_r``, ``estop``)와 Python 물리(``enc_l``, ``enc_r``, ``imu_gz``, ``frame``) 사이의 JSON/바이너리 락스텝 프로토콜을 설계했습니다.
+* ``bridge_estop_forces_zero``, ``bridge_cmd_bounded``, ``lockstep_seq_strict_mono``, ``stale_packet_rejected``를 증명하고(``axiom=0, sorry=0``), HIL 전환 체크리스트를 정직하게 남겼습니다.
+
+**연습 문제**: ``acceptFeedback``을 확장해 ``fb.sensorOk = false``일 때도 정상 피드백 대신 비상정지 신호를 반환하도록 수정하고, 해당 정리를 ``simp``로 증명해 보십시오.

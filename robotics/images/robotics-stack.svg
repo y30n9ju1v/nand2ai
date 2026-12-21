@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 330" font-family="KoPubWorldDotum, sans-serif">
+  <rect width="820" height="330" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="410" y="28" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0f172a">제3권 (robotics/): 2륜 차동구동 자율 주행 로버 통합 스택</text>
+
+  <!-- Part 4: SIL / HUD / Capstone -->
+  <rect x="44" y="48" width="732" height="48" rx="8" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.5"/>
+  <text x="64" y="76" font-size="11.5" font-weight="700" fill="#4c1d95">4부: 시뮬레이션 · HUD · 캡스톤</text>
+  <rect x="330" y="57" width="136" height="30" rx="5" fill="#ffffff" stroke="#7c3aed" stroke-width="1.2"/>
+  <text x="398" y="76" text-anchor="middle" font-size="9.8" font-weight="700" fill="#4c1d95">HDMI 실시간 HUD</text>
+  <rect x="480" y="57" width="136" height="30" rx="5" fill="#ffffff" stroke="#7c3aed" stroke-width="1.2"/>
+  <text x="548" y="76" text-anchor="middle" font-size="9.8" font-weight="700" fill="#4c1d95">Verilator ↔ viser SIL</text>
+  <rect x="630" y="57" width="130" height="30" rx="5" fill="#ffffff" stroke="#7c3aed" stroke-width="1.2"/>
+  <text x="695" y="76" text-anchor="middle" font-size="9.8" font-weight="700" fill="#4c1d95">고장 주입 캡스톤</text>
+
+  <!-- Part 3: Perception / Odometry / Planning -->
+  <rect x="44" y="108" width="732" height="50" rx="8" fill="#ccfbf1" stroke="#0f766e" stroke-width="1.5"/>
+  <text x="64" y="137" font-size="11.5" font-weight="700" fill="#115e59">3부: 인지 · 오도메트리 · 판단</text>
+  <rect x="330" y="118" width="136" height="30" rx="5" fill="#ffffff" stroke="#0f766e" stroke-width="1.2"/>
+  <text x="398" y="137" text-anchor="middle" font-size="9.8" font-weight="700" fill="#115e59">SE(2) 오도메트리</text>
+  <rect x="480" y="118" width="136" height="30" rx="5" fill="#ffffff" stroke="#0f766e" stroke-width="1.2"/>
+  <text x="548" y="137" text-anchor="middle" font-size="9.8" font-weight="700" fill="#115e59">GPU 장애물·차선 검출</text>
+  <rect x="630" y="118" width="130" height="30" rx="5" fill="#ffffff" stroke="#0f766e" stroke-width="1.2"/>
+  <text x="695" y="137" text-anchor="middle" font-size="9.8" font-weight="700" fill="#115e59">NPU 회피(2·ε &lt; Δ)</text>
+
+  <!-- Part 2: Realtime Control & Fail-safe -->
+  <rect x="44" y="170" width="732" height="48" rx="8" fill="#e0f2fe" stroke="#0369a1" stroke-width="1.5"/>
+  <text x="64" y="198" font-size="11.5" font-weight="700" fill="#0c4a6e">2부: 실시간 제어 · Fail-safe</text>
+  <text x="292" y="198" font-size="10.2" fill="#075985">우선순위 스케줄러(제어 마감시간) · Anti-windup PID(유계) · Fail-safe FSM(ESTOP→PWM=0)</text>
+
+  <!-- Part 1: Robotics Peripherals -->
+  <rect x="44" y="230" width="732" height="44" rx="8" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
+  <text x="410" y="256" text-anchor="middle" font-size="10.6" font-weight="700" fill="#78350f">1부: 로봇 주변장치 MMIO (0x00054200~0x000542BF) — PWM(+E-stop 게이트) · 엔코더 · IMU · 워치독(WDT)</text>
+
+  <!-- Foundation: Vol 1 + Vol 2 -->
+  <rect x="44" y="284" width="358" height="30" rx="6" fill="#0f172a"/>
+  <text x="223" y="303" text-anchor="middle" font-size="10" font-weight="700" fill="#f8fafc">제1권(hw/): RV32I · GPU(+HDMI) · NPU · TMDS</text>
+  <rect x="418" y="284" width="358" height="30" rx="6" fill="#1e293b"/>
+  <text x="597" y="303" text-anchor="middle" font-size="10" font-weight="700" fill="#f8fafc">제2권(sw/): 트랩/CSR · MPU · 더블버퍼 · NPU 취소</text>
+</svg>

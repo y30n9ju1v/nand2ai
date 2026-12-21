@@ -1,0 +1,178 @@
+[[rob-ch06-failsafe]]
+== Fail-safe 상태 기계와 단일 안전 종착지
+
+<<rob-ch04-rt-sched>>의 우선순위 선점과 <<rob-ch05-pid>>의 유계 PID가 정상 주행을 책임진다면, 이 장의 **Fail-safe 상태 기계(FSM)**는 **어떤 고장이 터져도 반드시 안전한 정지 상태로 수렴**시키는 2부의 최후 방어선입니다. AI 충돌, 워치독 만료, 센서 단절, 물리 E-stop 중 어느 고장도 결국 **``ESTOP``(``PWM = (0, 0)``, NPU ``inDoubt`` 드레인)**이라는 단일 종착지로 모이며, 수동 리셋 없이는 절대 재시작하지 않습니다.
+
+[[fig-robotics-failsafe-fsm]]
+.자율 로버 Fail-safe 상태 기계와 단일 안전 종착지(ESTOP → PWM = 0)
+image::robotics-failsafe-fsm.svg[INIT, ARMED, RUNNING, DEGRADED 상태에서 고장 시 ESTOP(PWM=0, NPU inDoubt 드레인)으로 수렴하는 Fail-safe 상태 기계,width=94%,align=center]
+
+=== 다섯 상태와 고장 전이 정책
+
+``SafetyState``는 ``examples/robot_sim.py``와 동일하게 ``init`` · ``armed`` · ``running`` · ``degraded`` · ``estop`` 다섯 상태를 갖습니다. 제2권 NPU 스케줄러의 **``inDoubt`` 배출 의미론**을 그대로 계승해, AI 고장 시 감속 주행(``degraded``) 동안 실행 중 작업을 ``inDoubt = true``로 격리하고 ``estop`` 진입 시 드레인(``inDoubt = false``)합니다.
+
+[cols="1.2,1.2,1.0,2.4",options="header"]
+|===
+| 현재 상태 | 이벤트 | 다음 상태 | ``PWM`` 및 ``npuInDoubt`` 동작
+| ``init`` | ``selftest`` (정상) | ``armed`` | ``PWM = (0, 0)`` 유지, 자가진단 통과
+| ``armed`` | ``start`` (정상) | ``running`` | ``PID`` + GPU/NPU 활성, ``WDT`` 감시 시작
+| ``running`` | ``aiFault`` | ``degraded`` | 감속(``150, 150``), ``npuInDoubt = true``
+| 임의 상태 | ``sensorLost`` | ``estop`` | 즉시 ``(0, 0)``, ``sensorOk = false``, 드레인
+| 임의 상태 | ``wdtExpired`` / ``estopBtn`` | ``estop`` | 즉시 ``(0, 0)``, ``npuInDoubt = false``
+| ``estop`` | ``reset`` (정상) | ``init`` | 자동 ``running`` 복귀 금지, 재진단 개시
+|===
+
+[WARNING]
+====
+**자동 재시작 금지**: ``estop``에서 타이머나 AI 복구 신호만으로 ``running``/``armed``로 돌아가면 운영자 확인 없이 로버가 갑자기 재가속합니다. 오직 **센서 정상 상태의 명시적 ``reset``**만 ``init``으로 되돌립니다.
+====
+
+=== Lean 4 명세: ``SafetyState`` · ``stepSafety`` · ``pwmGate``
+
+[source,lean]
+----
+-- Robotics/Failsafe.lean
+namespace Nand2AI.Robotics
+
+inductive SafetyState where
+  | init | armed | running | degraded | estop
+  deriving DecidableEq, Repr
+
+inductive SafetyEvent where
+  | selftest    -- INIT 자가진단 통과
+  | start       -- ARMED → RUNNING 주행 개시
+  | aiFault     -- AI 태스크 오류(MPU 격리)
+  | wdtExpired  -- 워치독 타임아웃 만료
+  | sensorLost  -- IMU·엔코더·카메라 신호 단절
+  | estopBtn    -- 물리 E-stop 또는 Ctrl+C 정지
+  | reset       -- 원인 해소 후 명시적 리셋
+  deriving DecidableEq, Repr
+
+def SafetyEvent.isFault : SafetyEvent → Bool
+  | .aiFault | .wdtExpired | .sensorLost | .estopBtn => true
+  | _ => false
+
+structure RoverSafety where
+  state      : SafetyState
+  npuInDoubt : Bool
+  sensorOk   : Bool
+  deriving DecidableEq, Repr
+
+def stepSafety (s : RoverSafety) (ev : SafetyEvent) : RoverSafety :=
+  match ev with
+  | .sensorLost => { state := .estop, npuInDoubt := false, sensorOk := false }
+  | .wdtExpired => { s with state := .estop, npuInDoubt := false }
+  | .estopBtn   => { s with state := .estop, npuInDoubt := false }
+  | .aiFault =>
+    match s.state with
+    | .running | .degraded => { s with state := .degraded, npuInDoubt := true }
+    | _                    => { s with state := .estop, npuInDoubt := false }
+  | .selftest =>
+    match s.state with
+    | .init => if s.sensorOk then { s with state := .armed } else { s with state := .estop }
+    | _     => s
+  | .start =>
+    match s.state with
+    | .armed =>
+      if s.sensorOk then { s with state := .running } else { s with state := .estop }
+    | _ => s
+  | .reset =>
+    match s.state with
+    | .estop =>
+      if s.sensorOk then { state := .init, npuInDoubt := false, sensorOk := true } else s
+    | _ => s
+
+/-- PWM 게이트: estop/init/armed에서는 명령값과 무관하게 (0, 0) 강제 -/
+def pwmGate (s : RoverSafety) (leftCmd rightCmd : Int) : Int × Int :=
+  match s.state with
+  | .estop | .init | .armed => (0, 0)
+  | .degraded               => (150, 150)  -- robot_sim.py 감속 (0.15 * 1000)
+  | .running                => (leftCmd, rightCmd)
+
+end Nand2AI.Robotics
+----
+
+=== 네 가지 핵심 안전 정리 증명
+
+[source,lean]
+----
+namespace Nand2AI.Robotics
+
+/-- 핵심 정리 1: ESTOP 상태에서는 어떤 명령이 와도 PWM = (0, 0) 강제 -/
+theorem estop_forces_zero_pwm (s : RoverSafety) (leftCmd rightCmd : Int)
+    (h : s.state = .estop) : pwmGate s leftCmd rightCmd = (0, 0) := by
+  simp [pwmGate, h]
+
+/-- 핵심 정리 2: 명시적 reset 외에는 ESTOP에서 절대 이탈(재시작) 불가 -/
+theorem no_auto_restart_from_estop (s : RoverSafety) (ev : SafetyEvent)
+    (h : s.state = .estop) (hne : ev ≠ .reset) :
+    (stepSafety s ev).state = .estop := by
+  cases ev <;> simp [stepSafety, h] at hne ⊢
+
+/-- 핵심 정리 3: 어떤 고장 이벤트도 estop 또는 degraded로만 전이 -/
+theorem fault_always_enters_estop_or_degraded (s : RoverSafety) (ev : SafetyEvent)
+    (hf : ev.isFault = true) :
+    (stepSafety s ev).state = .estop ∨ (stepSafety s ev).state = .degraded := by
+  cases ev <;> simp [SafetyEvent.isFault] at hf
+  · cases hs : s.state <;> simp [stepSafety, hs]
+  · simp [stepSafety]
+  · simp [stepSafety]
+  · simp [stepSafety]
+
+/-- 핵심 정리 4: 센서 단절은 어떤 상태에서도 즉시 estop + inDoubt 드레인 -/
+theorem sensor_loss_always_estops (s : RoverSafety) :
+    (stepSafety s .sensorLost).state = .estop ∧
+    (stepSafety s .sensorLost).npuInDoubt = false := by
+  simp [stepSafety]
+
+end Nand2AI.Robotics
+----
+
+=== NPU ``inDoubt`` 드레인과 복합 고장 시나리오 검증
+
+``examples/test_robot_sim.py``의 ``test_ai_fault_triggers_degraded_then_estop``(``running`` → ``aiFault`` → ``degraded`` → ``wdtExpired`` → ``estop``)와 수동 ``reset`` 제한을 함께 증명합니다.
+
+[source,lean]
+----
+namespace Nand2AI.Robotics
+
+/-- reset은 estop을 init(또는 유지)으로만 되돌리며 즉시 running 금지 -/
+theorem reset_never_jumps_to_running (s : RoverSafety) (h : s.state = .estop) :
+    (stepSafety s .reset).state ≠ .running := by
+  cases hok : s.sensorOk <;> simp [stepSafety, h, hok]
+
+/-- 즉각 정지 계열 고장은 항상 실행 중 NPU 작업을 드레인(inDoubt = false) -/
+theorem estop_drains_inDoubt (s : RoverSafety) :
+    (stepSafety s .estopBtn).npuInDoubt = false ∧
+    (stepSafety s .wdtExpired).npuInDoubt = false ∧
+    (stepSafety s .sensorLost).npuInDoubt = false := by
+  simp [stepSafety]
+
+/-- 복합 시나리오: running → aiFault(degraded) → wdtExpired(estop, PWM=0) -/
+theorem degraded_wdt_converges_to_estop (s : RoverSafety) (l r : Int)
+    (h : s.state = .running) :
+    let s1 := stepSafety s .aiFault
+    let s2 := stepSafety s1 .wdtExpired
+    s1.state = .degraded ∧ s1.npuInDoubt = true ∧
+    s2.state = .estop ∧ s2.npuInDoubt = false ∧ pwmGate s2 l r = (0, 0) := by
+  simp [stepSafety, pwmGate, h]
+
+theorem wdt_expiry_forces_zero_pwm (s : RoverSafety) (l r : Int) :
+    pwmGate (stepSafety s .wdtExpired) l r = (0, 0) := by
+  simp [stepSafety, pwmGate]
+
+end Nand2AI.Robotics
+----
+
+[IMPORTANT]
+====
+**<<part-control,2부>> 통합**: ``RtScheduler``가 50 Hz 제어 루프를 보호하고(<<rob-ch04-rt-sched>>), ``pidStep``이 출력·적분을 유계로 묶으며(<<rob-ch05-pid>>), ``stepSafety`` · ``pwmGate``가 어떤 고장에도 ``ESTOP``(``PWM = 0``)으로 수렴시킵니다. 3부에서는 이 위에 ``SE(2)`` 오도메트리·GPU 비전·NPU 제어 마진을 올립니다.
+====
+
+=== 이 장에서 확정한 것
+
+* ``init`` · ``armed`` · ``running`` · ``degraded`` · ``estop`` 5상태와 ``selftest``/``start``/``aiFault``/``wdtExpired``/``sensorLost``/``estopBtn``/``reset`` 전이를 ``Nand2AI.Robotics``에 명세하고 <<fig-robotics-failsafe-fsm>>으로 정리했습니다.
+* ``estop_forces_zero_pwm``, ``no_auto_restart_from_estop``, ``fault_always_enters_estop_or_degraded``, ``sensor_loss_always_estops``를 증명했습니다(``axiom`` 0, ``sorry`` 0).
+* ``degraded_wdt_converges_to_estop`` · ``estop_drains_inDoubt``로 ``examples/robot_sim.py`` · ``test_robot_sim.py`` 시나리오와 NPU ``inDoubt`` 드레인을 1:1 고정했습니다.
+
+**연습 문제**: ``init``에서 ``sensorOk = false``일 때 ``selftest`` · ``start`` 중 어느 이벤트도 ``running``으로 진입시키지 못함을 증명하고, 센서 복구 이벤트가 ``estop``을 자동 해제하지 않도록 확장해 보십시오.
