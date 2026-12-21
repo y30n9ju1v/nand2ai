@@ -82,6 +82,8 @@ include::part3-drivers/09-npu-scheduler-and-cancellation.adoc[]
 
 include::part3-drivers/09b-common-async-accelerator-protocol.adoc[]
 
+include::part3-drivers/09c-accel-firmware-and-bringup.adoc[]
+
 // ============================================================================
 // 4부: 시스템 소프트웨어와 통합 데모
 // ============================================================================

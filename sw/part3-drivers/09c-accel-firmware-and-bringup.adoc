@@ -1,0 +1,157 @@
+[[sw-ch09c-accel-fw]]
+== 호스트 측 가속기 런타임·브링업 펌웨어: ``accel_fw.h``
+
+앞선 네 장(7~9b장)에서 GPU 커맨드 링, HDMI 더블 버퍼, NPU 취소 안전성, 공통 비동기 상태 기계를 설계했습니다. 그런데 한 가지 의문이 남습니다. **“제2권 ``hw-accel/``에도 별도 마이크로코드 펌웨어를 올려야 하는가?”**
+
+결론은 **아니오**입니다. 상용 GPU/TPU는 내부에 별도 MCU(GSP 등)를 숨겨 두고 마이크로코드를 실행하지만, 본 시리즈의 GPU·HDMI·NPU는 **MMIO(``0x00054000``~)와 ``custom-0``으로 직접 제어하는 고정 상태 기계(FSM)**입니다. 따라서 별도 내부 펌웨어 CPU는 필요 없지만, **호스트(``M-mode``) 측 브링업·제출·취소·복구 런타임 코드**는 반드시 실물로 있어야 합니다. 이 장에서는 mock MMIO로 호스트에서도 즉시 검증 가능한 순수 C99 라이브러리 **``examples/accel_fw.h``**를 완성합니다.
+
+=== MMIO 버스 추상화 (``accel_bus_t``)
+
+드라이버가 물리 주소를 직접 역참조하면 실물 보드나 ``Verilator``가 없을 때 단 한 줄도 테스트할 수 없습니다. ``accel_fw.h``는 ``read32``/``write32`` 함수 포인터 구조체로 버스 접근을 추상화합니다.
+
+[source,c]
+----
+typedef struct {
+    uint32_t (*read32)(void *ctx, uint32_t addr);
+    void     (*write32)(void *ctx, uint32_t addr, uint32_t val);
+    void     *ctx;
+} accel_bus_t;
+----
+
+* **호스트 단위 테스트**: ``test_accel_host.c``의 ``mock_mmio_t`` 배열을 주입해 경계·취소·ABA 세대 번호를 검증합니다.
+* **``RV32IM`` 실물/``Verilator``**: 동일한 ``accel_fw.h``에 ``*(volatile uint32_t *)addr`` 백엔드만 끼우면 그대로 베어메탈 ``M-mode`` 펌웨어로 동작합니다.
+
+=== 3개 가속기 레지스터 맵 요약 (7~9장 통합)
+
+[cols="16,30,54",options="header"]
+|===
+| 블록 | 물리 주소 | 핵심 레지스터
+
+| **GPU**
+| ``0x00054000``–``0x00054018``
+| ``CMD_BASE``, ``CMD_HEAD``, ``CMD_TAIL``, ``CMD_CAP``, ``STATUS``, ``FENCE_DONE``, ``DOORBELL``
+
+| **HDMI**
+| ``0x00054080``–``0x0005408C``
+| ``FRONT_ADDR``, ``BACK_ADDR``, ``SWAP_REQ``, ``STATUS``(``bit0=pending``, ``bit1=vsync``, ``bit2=de``)
+
+| **NPU**
+| ``0x00054100``–``0x00054174``
+| ``A[0..8]``, ``B[0..8]``, ``START``, ``STAT``, ``C[0..8]``, 그리고 예약 슬롯 ``SOFT_RESET``(``0x00054174``)
+|===
+
+[NOTE]
+====
+``NPU_REG_SOFT_RESET``(``0x00054174``)은 9장 표의 예약 영역(``0x00054174``–``0x000541FF``) 맨 앞 슬롯을 행(hang) 복구용으로 할당한 확장 레지스터입니다.
+====
+
+=== 브링업 시퀀스: ``accel_bringup()``
+
+부팅 직후 사용자 태스크를 띄우기 전에 ``M-mode`` 커널이 반드시 한 번 호출해야 하는 4단계 초기화입니다.
+
+. **GPU 링 검증·설정**: ``ring_phys_addr``가 4바이트 정렬되고 ``USER_RAM``(``0x00100000``–``0x001FFFFF``) 안에 오버플로 없이 들어가는지 검사한 뒤 ``CMD_BASE``, ``CMD_TAIL = 0``, ``CMD_CAP = 8``을 씁니다.
+. **HDMI 불변식 확인**: ``DISP_FRONT_ADDR != DISP_BACK_ADDR``가 깨져 있으면 즉시 ``ACCEL_ERR_INVALID``를 반환해 화면 찢어짐 상태로 부팅되는 일을 막습니다.
+. **NPU 리셋·스크럽**: ``SOFT_RESET = 1``을 써 이전 잔여 상태를 비우고 ``A[0..8]``, ``B[0..8]`` 입력 레지스터를 모두 ``0``으로 지웁니다.
+. **세대 번호 초기화**: ``npu_slot.state = IDLE``, ``gen = 1``, ``pinned = 0``으로 맞춥니다.
+
+=== Lean 4 핵심 불변식 요약 (``Nand2AI.Os.AccelFw``)
+
+``accel_fw.h``의 뺄셈 기반 오버플로 방지 범위 검사, ``frontBuf`` 쓰기 차단, 세대 번호 ABA 방어를 핵심 정리로 연결합니다.
+
+[source,lean]
+----
+namespace Nand2AI.Os.AccelFw
+
+def rangeValid (addr len base endAddr : Nat) : Bool :=
+  (addr % 4 == 0) && (0 < len) && (base ≤ addr) &&
+  (addr < endAddr) && (len ≤ endAddr - addr)
+
+theorem rangeValid_no_overflow (addr len base endAddr : Nat)
+    (h : rangeValid addr len base endAddr = true) :
+    addr + len ≤ endAddr ∧ base ≤ addr := by
+  unfold rangeValid at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  have hle : len ≤ endAddr - addr := h.2
+  have hlt : addr < endAddr := h.1.2
+  have hbase : base ≤ addr := h.1.1.2
+  exact ⟨by omega, hbase⟩
+
+def npuIrqAccepted (slotGen irqGen : Nat) : Bool :=
+  slotGen == irqGen
+
+theorem stale_irq_rejected (slotGen irqGen : Nat)
+    (h : slotGen ≠ irqGen) : npuIrqAccepted slotGen irqGen = false := by
+  simp [npuIrqAccepted, h]
+
+def canReap (isRunning isInDoubt : Bool) : Bool :=
+  !isRunning && !isInDoubt
+
+theorem cannot_reap_active (r d : Bool)
+    (h : r = true ∨ d = true) : canReap r d = false := by
+  cases h with
+  | inl hr => simp [canReap, hr]
+  | inr hd => simp [canReap, hd]
+
+end Nand2AI.Os.AccelFw
+----
+
+=== 핵심 C99 구현 발췌: NPU 취소·``InDoubt``·ABA 방어
+
+[source,c]
+----
+static inline int accel_npu_on_irq(accel_fw_t *fw, uint32_t irq_gen) {
+    if (!fw) return ACCEL_ERR_INVALID;
+    if (irq_gen != fw->npu_slot.gen) return ACCEL_ERR_STALE_GEN;
+    if (fw->npu_slot.state == ACCEL_S_RUNNING) {
+        for (int i = 0; i < 9; i++) {
+            fw->npu_out[i] =
+                (int32_t)fw->bus.read32(fw->bus.ctx, NPU_REG_C(i));
+        }
+        fw->npu_slot.state = ACCEL_S_DONE;
+        return ACCEL_OK;
+    }
+    if (fw->npu_slot.state == ACCEL_S_IN_DOUBT) {
+        /* Drain complete: discard output, mark Cancelled so reap can scrub */
+        fw->npu_slot.state = ACCEL_S_CANCELLED;
+        return ACCEL_OK;
+    }
+    return ACCEL_ERR_STALE_GEN;
+}
+----
+
+``accel_npu_cancel()``은 ``RUNNING`` 상태의 하드웨어 작업을 강제로 버리지 않고 ``IN_DOUBT``로 전이해 ``pinned = 1``을 유지합니다. 이후 늦게 도착한 완료 IRQ가 ``IN_DOUBT → CANCELLED``로 드레인하거나, 응답 없음(hang) 시 ``accel_npu_soft_reset()``이 하드웨어를 초기화하고 ``gen``을 ``1`` 증가시켜 옛 IRQ를 영구 차단합니다.
+
+=== 호스트 단위 테스트 검증 (``test_accel_host.c``)
+
+``test_bringup_and_contract``::
+``GPU_CMD_BASE``/``CAP`` 초기화, ``front == back`` 거부, ``USER_RAM`` 밖 링 버퍼 거부
+
+``test_gpu_ring_full_and_front_protection``::
+``frontBuf`` 덮어쓰기 거부, 링 7슬롯 채움 후 8번째 ``ACCEL_ERR_FULL``, 펜스 타임아웃/통과
+
+``test_hdmi_vsync_guard``::
+``de = 1``(Active) 및 ``vsync = 0`` 블랭킹에서 ``ACCEL_ERR_BUSY``, ``pending && !de && vsync``에서만 ``ACCEL_OK``
+
+``test_npu_normal_and_stale_gen_aba``::
+``RUNNING`` 중 ``reap`` 거부, 잘못된 세대 번호 IRQ 거부(``STALE_GEN``), 정상 완료 후 입력 레지스터 ``0`` 스크럽 및 ``gen`` 증가
+
+``test_npu_cancel_indoubt_and_soft_reset``::
+``RUNNING`` 취소 → ``IN_DOUBT``(핀 유지) → 완료 드레인 시 출력 폐기, 소프트 리셋 후 이전 세대 IRQ 차단
+
+``test_range_overflow_guard``::
+끝 경계(``0x001FFFFC + 4`` vs ``+ 8``), 비정렬 주소, ``0xFFFFFFFC + 16`` 래핑 오버플로 차단
+
+[source,bash]
+----
+$ make -C books/nand2ai/sw/examples test-accel
+cc -std=c99 -O2 -Wall -Wextra -Werror test_accel_host.c -o /tmp/test_accel_host
+/tmp/test_accel_host
+ALL 6 ACCEL FIRMWARE HOST TESTS PASSED
+rm -f /tmp/test_accel_host
+----
+
+=== 연습 문제
+
+. **베어메탈 MMIO 백엔드**: ``accel_bus_t``에 실제 ``*(volatile uint32_t *)(uintptr_t)addr`` 읽기/쓰기 함수를 연결하고, ``app_npu_dot.c``의 시스템 콜 핸들러가 ``accel_npu_submit``/``on_irq``/``reap``을 호출하도록 배선해 보십시오.
+. **타임아웃 감시**: ``accel_npu_submit`` 호출 시점의 ``mtime``을 기록하고, 일정 틱 이상 ``RUNNING``/``IN_DOUBT``에 머물면 자동으로 ``accel_npu_soft_reset()``을 부르는 감시 함수를 추가해 보십시오.
+. **다중 슬롯 확장**: 현재 1개인 ``npu_slot``을 4슬롯 배열로 늘리고, 각 슬롯이 독립된 ``gen`` 카운터를 가져 서로 다른 프로세스의 완료 IRQ가 섞이지 않도록 확장해 보십시오.

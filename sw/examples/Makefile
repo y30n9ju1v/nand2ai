@@ -7,7 +7,7 @@ LDFLAGS := -T linker.ld -nostdlib
 
 APPS := app_hello app_bounce app_npu_dot app_tetris
 
-.PHONY: all clean test-host test-initfs
+.PHONY: all clean test-host test-initfs test-accel
 all: $(addsuffix .hex,$(APPS))
 
 %.elf: crt0.s %.c libn2ai.h linker.ld
@@ -30,5 +30,10 @@ test-initfs: test_initfs_host.c initfs_core.h
 	cc -O2 -Wall -Wextra -Werror test_initfs_host.c -o test_initfs_host
 	./test_initfs_host
 
+test-accel: test_accel_host.c accel_fw.h
+	cc -std=c99 -O2 -Wall -Wextra -Werror test_accel_host.c -o /tmp/test_accel_host
+	/tmp/test_accel_host
+	rm -f /tmp/test_accel_host
+
 clean:
-	rm -f *.elf *.bin *.hex test_tetris_host test_initfs_host
+	rm -f *.elf *.bin *.hex test_tetris_host test_initfs_host /tmp/test_accel_host
