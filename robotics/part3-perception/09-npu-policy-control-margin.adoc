@@ -1,11 +1,11 @@
 [[rob-ch09-npu-margin]]
 == NPU 회피 정책 추론과 제어 마진 증명
 
-8장의 GPU 비전 파이프라인이 **장애물 마스크**와 **횡방향 차선 오차 ``e_lat``**를 만들어 냈습니다. 이제 그 특징과 오도메트리 상태를 제1권 3부의 **INT8 시스톨릭 NPU**에 넣어 **``left | straight | right | brake``** 네 행동 중 하나를 고를 차례입니다. 하지만 제1권 3부 7~8장에서 확인했듯 양자화(INT8)에는 반올림 오차 latexmath:[\varepsilon]가 따라옵니다. 게임(마리오)에서는 한 프레임 실수가 재시작으로 끝나지만, **로봇에서 ``brake``가 ``straight``로 뒤집히면 물리 충돌**로 이어집니다. 이 장에서는 제1권 3부·4부의 **latexmath:[2\varepsilon < \Delta] 마진 정리**를 로버의 안전 핵심 결정에 직접 확장해 증명합니다.
+8장의 GPU 비전 파이프라인이 **장애물 마스크**와 **횡방향 차선 오차 ``e_lat``**를 만들어 냈습니다. 이제 그 특징과 오도메트리 상태를 제2권 3부의 **INT8 시스톨릭 NPU**에 넣어 **``left | straight | right | brake``** 네 행동 중 하나를 고를 차례입니다. 하지만 제2권 3부 7~8장에서 확인했듯 양자화(INT8)에는 반올림 오차 latexmath:[\varepsilon]가 따라옵니다. 게임(마리오)에서는 한 프레임 실수가 재시작으로 끝나지만, **로봇에서 ``brake``가 ``straight``로 뒤집히면 물리 충돌**로 이어집니다. 이 장에서는 제2권 3부·4부의 **latexmath:[2\varepsilon < \Delta] 마진 정리**를 로버의 안전 핵심 결정에 직접 확장해 증명합니다.
 
 === 4-행동 회피 정책과 제어 목표 매핑
 
-NPU 정책망은 제1권 3부 7장의 마리오 정책망과 동일한 구조(``conv2d``/``matmul`` + 32비트 누산 + INT8 재양자화)를 쓰되, 출력 계층이 로버의 **4개 이산 행동 점수** ``ActionScores``를 산출합니다. 선택된 행동은 2부 Anti-windup PID 제어기의 목표 ``(v, ω)``로 변환됩니다.
+NPU 정책망은 제2권 3부 7장의 마리오 정책망과 동일한 구조(``conv2d``/``matmul`` + 32비트 누산 + INT8 재양자화)를 쓰되, 출력 계층이 로버의 **4개 이산 행동 점수** ``ActionScores``를 산출합니다. 선택된 행동은 2부 Anti-windup PID 제어기의 목표 ``(v, ω)``로 변환됩니다.
 
 [cols="1.2,1.3,1.3,2.2",options="header"]
 |===
@@ -18,7 +18,7 @@ NPU 정책망은 제1권 3부 7장의 마리오 정책망과 동일한 구조(``
 
 === Lean 4 명세: 행동 점수, 오차 한계, 제어 마진
 
-제1권 3부 7장의 ``action_order_preserved``는 두 점수 ``A``와 ``B`` 사이에서 ``|A - A'| ≤ ε``, ``|B - B'| ≤ ε``, ``A > B + 2·ε``이면 ``A' > B'``임을 보였습니다. 여기서는 이를 4개 행동 전체에 대한 술어 ``IsStrictWinner``, ``WithinError``, ``HasControlMargin``으로 일반화합니다.
+제2권 3부 7장의 ``action_order_preserved``는 두 점수 ``A``와 ``B`` 사이에서 ``|A - A'| ≤ ε``, ``|B - B'| ≤ ε``, ``A > B + 2·ε``이면 ``A' > B'``임을 보였습니다. 여기서는 이를 4개 행동 전체에 대한 술어 ``IsStrictWinner``, ``WithinError``, ``HasControlMargin``으로 일반화합니다.
 
 [source,lean]
 ----
@@ -58,7 +58,7 @@ def IsStrictWinner (s : ActionScores) (a : RoverAction) : Prop :=
   ∀ b : RoverAction, b ≠ a → s.get a > s.get b
 
 /-- 모든 행동에서 참값과 NPU INT8 점수 차이가 eps 이하라는 가정.
-    eps는 제1권 3부 8장의 mac_mul_error_bound 누적 결과로 얻는다. -/
+    eps는 제3권 3부 8장의 mac_mul_error_bound 누적 결과로 얻는다. -/
 def WithinError (trueS quantS : ActionScores) (eps : Nat) : Prop :=
   ∀ a : RoverAction, (trueS.get a - quantS.get a).natAbs ≤ eps
 
@@ -209,7 +209,7 @@ end Nand2AI.Robotics
 
 === 이 장에서 확정한 것
 
-* 제1권 3부 7~8장의 ``action_order_preserved``와 ``2·ε < Δ`` 조건을 4-행동 로버 정책으로 일반화해 **``steering_decision_preserved``**, **``brake_preserved_under_quant_error``**, **``brake_prevents_forward_steer``**를 증명했습니다.
+* 제2권 3부 7~8장의 ``action_order_preserved``와 ``2·ε < Δ`` 조건을 4-행동 로버 정책으로 일반화해 **``steering_decision_preserved``**, **``brake_preserved_under_quant_error``**, **``brake_prevents_forward_steer``**를 증명했습니다.
 * 구체적인 4-행동 수치 예제 두 건(마진 충분 ``Δ = 54 > 20`` 보존 vs 마진 부족 ``Δ = 6 ≤ 20`` 역전)을 ``decide``로 검증해, 조건이 깨졌을 때 실제로 역전이 일어남을 확인했습니다.
 * 마진이 얇은 프레임에서 제동을 우선시하는 ``safePolicySelect`` 모니터를 설계하고, ``WDT``/``E-stop``/``inDoubt`` 드레인과의 다층 안전 연결을 정리했습니다.
 * 이제 4부에서는 오도메트리·비전·NPU 추론 결과를 **HDMI 실시간 HUD**와 **Verilator ↔ Python/``viser`` 폐루프 시뮬레이터(SIL)**에 올려 전체 자율 주행 시스템을 실증합니다.

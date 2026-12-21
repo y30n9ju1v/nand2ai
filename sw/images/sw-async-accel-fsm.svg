@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 350" font-family="KoPubWorldDotum, sans-serif">
+  <defs>
+    <marker id="aaf" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
+    </marker>
+    <marker id="aaf-g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#047857"/>
+    </marker>
+    <marker id="aaf-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b45309"/>
+    </marker>
+    <marker id="aaf-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#be123c"/>
+    </marker>
+  </defs>
+
+  <rect width="820" height="350" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="410" y="28" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0f172a">GPU · HDMI · NPU 공통 비동기 가속기 프로토콜 상태 기계</text>
+
+  <!-- Row 1: Idle -> Submitted -> Running -> Done -->
+  <rect x="30" y="64" width="132" height="66" rx="9" fill="#f1f5f9" stroke="#475569" stroke-width="1.5"/>
+  <text x="96" y="92" text-anchor="middle" font-size="12" font-weight="700" fill="#1e293b">Idle</text>
+  <text x="96" y="112" text-anchor="middle" font-size="9" fill="#475569">슬롯 비어 있음</text>
+
+  <line x1="162" y1="97" x2="210" y2="97" stroke="#334155" stroke-width="1.6" marker-end="url(#aaf)"/>
+  <text x="186" y="88" text-anchor="middle" font-size="8.2" font-weight="700" fill="#334155">submit</text>
+  <text x="186" y="111" text-anchor="middle" font-size="7.8" font-family="D2Coding, monospace" fill="#475569">pin</text>
+
+  <rect x="212" y="64" width="150" height="66" rx="9" fill="#e0f2fe" stroke="#0369a1" stroke-width="1.6"/>
+  <text x="287" y="92" text-anchor="middle" font-size="12" font-weight="700" fill="#0c4a6e">Submitted</text>
+  <text x="287" y="112" text-anchor="middle" font-size="9" fill="#075985">유계 큐 대기 (START 전)</text>
+
+  <line x1="362" y1="97" x2="414" y2="97" stroke="#047857" stroke-width="1.6" marker-end="url(#aaf-g)"/>
+  <text x="388" y="88" text-anchor="middle" font-size="8.2" font-weight="700" fill="#065f46">start</text>
+  <text x="388" y="111" text-anchor="middle" font-size="7.8" fill="#065f46">소유권</text>
+
+  <rect x="416" y="64" width="158" height="66" rx="9" fill="#ccfbf1" stroke="#0f766e" stroke-width="1.8"/>
+  <text x="495" y="92" text-anchor="middle" font-size="12" font-weight="700" fill="#115e59">Running</text>
+  <text x="495" y="112" text-anchor="middle" font-size="9" fill="#134e4a">HW 실행 중 · 버퍼 고정</text>
+
+  <line x1="574" y1="97" x2="634" y2="97" stroke="#047857" stroke-width="1.6" marker-end="url(#aaf-g)"/>
+  <text x="604" y="88" text-anchor="middle" font-size="8.2" font-weight="700" fill="#065f46">hw done</text>
+  <text x="604" y="111" text-anchor="middle" font-size="7.8" fill="#065f46">gen 일치</text>
+
+  <rect x="636" y="64" width="154" height="66" rx="9" fill="#ecfdf5" stroke="#047857" stroke-width="1.6"/>
+  <text x="713" y="92" text-anchor="middle" font-size="12" font-weight="700" fill="#065f46">Done</text>
+  <text x="713" y="112" text-anchor="middle" font-size="9" fill="#047857">결과 유효 · 회수 가능</text>
+
+  <!-- Row 2: Cancelled and InDoubt -->
+  <rect x="212" y="176" width="160" height="66" rx="9" fill="#ffe4e6" stroke="#be123c" stroke-width="1.6"/>
+  <text x="292" y="204" text-anchor="middle" font-size="12" font-weight="700" fill="#9f1239">Cancelled</text>
+  <text x="292" y="224" text-anchor="middle" font-size="9" fill="#881337">배출 완료 · 회수 가능</text>
+
+  <rect x="416" y="176" width="184" height="66" rx="9" fill="#fef3c7" stroke="#b45309" stroke-width="1.8"/>
+  <text x="508" y="204" text-anchor="middle" font-size="12" font-weight="700" fill="#78350f">InDoubt</text>
+  <text x="508" y="224" text-anchor="middle" font-size="9" fill="#92400e">취소 요청 · 배출 대기 (pin 유지)</text>
+
+  <!-- Submitted -> Cancelled -->
+  <line x1="287" y1="130" x2="287" y2="174" stroke="#be123c" stroke-width="1.6" marker-end="url(#aaf-r)"/>
+  <text x="242" y="156" text-anchor="middle" font-size="8.2" font-weight="700" fill="#9f1239">cancel (즉시)</text>
+
+  <!-- Running -> InDoubt -->
+  <line x1="495" y1="130" x2="495" y2="174" stroke="#b45309" stroke-width="1.6" marker-end="url(#aaf-a)"/>
+  <text x="546" y="156" text-anchor="middle" font-size="8.2" font-weight="700" fill="#78350f">cancel (HW 불가)</text>
+
+  <!-- InDoubt -> Cancelled -->
+  <line x1="416" y1="209" x2="374" y2="209" stroke="#be123c" stroke-width="1.6" marker-end="url(#aaf-r)"/>
+  <text x="395" y="198" text-anchor="middle" font-size="8" font-weight="700" fill="#9f1239">drain</text>
+
+  <!-- Reap return paths to Idle -->
+  <path d="M 212 209 L 96 209 L 96 132" stroke="#334155" stroke-width="1.4" stroke-dasharray="5 3" fill="none" marker-end="url(#aaf)"/>
+  <text x="148" y="201" text-anchor="middle" font-size="8.2" fill="#334155">reap · unpin</text>
+
+  <path d="M 713 130 L 713 260 L 66 260 L 66 132" stroke="#334155" stroke-width="1.4" stroke-dasharray="5 3" fill="none" marker-end="url(#aaf)"/>
+  <text x="640" y="254" text-anchor="middle" font-size="8.2" fill="#334155">reap · scrub · unpin → Idle (gen + 1)</text>
+
+  <!-- Footer invariants -->
+  <rect x="30" y="278" width="760" height="54" rx="8" fill="#0f172a"/>
+  <text x="410" y="300" text-anchor="middle" font-size="9.8" font-weight="700" fill="#f8fafc">핵심 불변식:  장치 소유(holdsDevice) = {Running, InDoubt}    |    회수 가능(canReap) = {Done, Cancelled}</text>
+  <text x="410" y="319" text-anchor="middle" font-size="9.2" fill="#cbd5e1">ABA 방어: 완료 IRQ는 (slot, generation) 쌍이 일치할 때만 수용하며, stale 태그는 즉시 무시 · DMA 버퍼는 Done/Cancelled 전 unpin 금지</text>
+</svg>

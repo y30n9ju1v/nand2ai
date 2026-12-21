@@ -1,7 +1,7 @@
 [[sw-ch06b-user-memory]]
 == 사용자 포인터와 DMA 범위 검증
 
-메모리 보호가 CPU의 잘못된 접근을 막더라도, 시스템 콜이 받은 포인터를 커널이 역참조하거나 GPU/NPU DMA에 넘기면 보호 경계가 다시 열립니다. 이 장은 ``base + length`` 오버플로, 권한, 정렬, DMA 수명을 하나의 검증 계약으로 묶습니다.
+메모리 보호가 CPU의 잘못된 접근을 막더라도, 시스템 콜이 받은 포인터를 커널이 역참조하거나 GPU/NPU DMA에 넘기면 보호 경계가 다시 열립니다. 이 장은 ``base + length`` 오버플로, 권한, 정렬, DMA 수명을 하나의 검증 계약으로 묶고, 32비트 산술 동치성 정리와 C99 검증 함수·TOCTOU 방어 pinning 상태 기계까지 완성합니다.
 
 === 덧셈 전에 길이를 비교한다
 
@@ -9,19 +9,55 @@
 
 [source,lean]
 ----
+-- Os/UserPtr.lean
 namespace Nand2AI.Os
 
+def u32Max : Nat := 0x100000000
+
 structure UserRegion where
-  base : Nat
-  size : Nat
+  base     : Nat
+  size     : Nat
   readable : Bool
   writable : Bool
+  hNoWrap  : base + size ≤ u32Max
+
+def UserRegion.endAddr (r : UserRegion) : Nat := r.base + r.size
 
 def containsRange (r : UserRegion) (ptr len : Nat) : Prop :=
-  r.base ≤ ptr ∧ ptr ≤ r.base + r.size ∧ len ≤ (r.base + r.size) - ptr
+  r.base ≤ ptr ∧ ptr ≤ r.endAddr ∧ len ≤ r.endAddr - ptr
 
 def validDmaRange (r : UserRegion) (ptr len align : Nat) : Prop :=
-  containsRange r ptr len ∧ align > 0 ∧ ptr % align = 0
+  containsRange r ptr len ∧ align > 0 ∧ ptr % align = 0 ∧ len % align = 0
+
+/-- 오버플로 없는 뺄셈형 검사는 수학적 [ptr, ptr+len) ⊆ [base, base+size)와 동치. -/
+theorem containsRange_iff_subset {r : UserRegion} {ptr len : Nat} :
+    containsRange r ptr len ↔ r.base ≤ ptr ∧ ptr + len ≤ r.endAddr := by
+  unfold containsRange
+  constructor
+  · intro ⟨h1, h2, h3⟩; exact ⟨h1, by omega⟩
+  · intro ⟨h1, h2⟩; exact ⟨h1, by omega, by omega⟩
+
+/-- 검증을 통과한 구간은 32비트 주소 공간을 절대 넘지 않는다. -/
+theorem containsRange_no_u32_wrap {r : UserRegion} {ptr len : Nat}
+    (h : containsRange r ptr len) : ptr + len ≤ u32Max := by
+  have hsub := (containsRange_iff_subset.mp h).2
+  have hnw := r.hNoWrap
+  unfold UserRegion.endAddr at hsub
+  omega
+
+/-- 빈 구간(len = 0)은 유효 영역의 끝 경계(ptr = endAddr)에서도 안전하다. -/
+theorem containsRange_zero_at_end (r : UserRegion) :
+    containsRange r r.endAddr 0 := by
+  unfold containsRange UserRegion.endAddr
+  have h : r.base ≤ r.base + r.size := Nat.le_add_right _ _
+  exact ⟨h, Nat.le_refl _, Nat.zero_le _⟩
+
+/-- 정렬된 두 연속 구간은 부분 구간 검사도 항상 통과한다. -/
+theorem containsRange_subrange {r : UserRegion} {ptr len off sub : Nat}
+    (h : containsRange r ptr len) (hsub : off + sub ≤ len) :
+    containsRange r (ptr + off) sub := by
+  rw [containsRange_iff_subset] at h ⊢
+  omega
 
 theorem range_start_inside {r : UserRegion} {ptr len : Nat}
     (h : containsRange r ptr len) : r.base ≤ ptr := h.1
@@ -29,20 +65,75 @@ theorem range_start_inside {r : UserRegion} {ptr len : Nat}
 end Nand2AI.Os
 ----
 
-실제 RV32 구현에서는 ``r.base + r.size`` 자체도 32비트를 넘지 않는다는 영역 생성 불변식이 필요합니다. Lean의 ``Nat``에는 wraparound가 없으므로 이 전제를 빼면 하드웨어 의미론과 달라집니다.
+실제 RV32 구현에서는 ``r.base + r.size`` 자체도 32비트를 넘지 않는다는 ``hNoWrap`` 영역 생성 불변식이 필요합니다. Lean의 ``Nat``에는 wraparound가 없으므로 이 전제를 빼면 하드웨어 의미론과 달라집니다.
+
+=== 32비트 wraparound 반례 추적표
+
+사용자 영역이 ``[0x00100000, 0x00200000)``(1 MB)이라고 할 때, 잘못된 ``ptr + len ≤ end`` 검사는 아래 공격 입력을 통과시킵니다.
+
+[cols="1.4,1.3,1.5,1.8",options="header"]
+|===
+| 입력 ``(ptr, len)`` | ``(ptr + len) mod 2^32`` | 잘못된 덧셈 검사 | 안전한 뺄셈 검사
+| ``(0x001F0000, 0x00020000)`` | ``0x00210000`` | 거부 | 거부 (``0x20000 > 0x10000``)
+| ``(0x001FFFF0, 0xFFE00020)`` | ``0x00000010`` | **통과 (취약점)** | 거부 (``0xFFE00020 > 0x10``)
+| ``(0x00100000, 0x00100000)`` | ``0x00200000`` | 통과 | 통과 (전체 영역)
+| ``(0x00200001, 0x00000000)`` | ``0x00200001`` | 거부 | 거부 (``ptr > end``)
+| ``(0x00100002, 0x00000010)`` | ``0x00100012`` | 통과 | DMA 정렬 실패 (``% 4 ≠ 0``)
+|===
 
 === 읽기와 쓰기는 다른 권한이다
 
-[cols="1,1,1,2",options="header"]
+[cols="1.3,1.2,1.6,1.5",options="header"]
 |===
 | 시스템 콜 | CPU/장치 방향 | 필요한 권한 | 검사 시점
 | ``write(buf,len)`` | 사용자 → 커널 | readable | 복사 직전
 | ``read(buf,len)`` | 커널 → 사용자 | writable | 복사 직전
-| ``gpu_submit(src,dst)`` | 양방향 DMA | src readable, dst writable | 큐 삽입 전
-| ``npu_matmul(A,B,C)`` | A/B 읽기, C 쓰기 | 분리 검사 | 소유권 획득 전
+| ``gpu_submit(src,dst)`` | 양방향 DMA | ``src`` readable, ``dst`` writable | 큐 삽입 전
+| ``npu_matmul(A,B,C)`` | ``A``/``B`` 읽기, ``C`` 쓰기 | 분리 검사 + 4B 정렬 | 소유권 획득 전
 |===
 
-=== TOCTOU와 pinning
+=== C99 커널 검증 헬퍼(freestanding)
+
+아래 함수는 ``containsRange``와 ``validDmaRange``를 32비트 무부호 산술로 그대로 옮깁니다. 뺄셈 전에 반드시 ``ptr <= end``를 확인하므로 언더플로도 일어나지 않습니다.
+
+[source,c]
+----
+#include <stdint.h>
+#include <stdbool.h>
+
+typedef struct {
+    uint32_t base;      /* 포함 시작 주소 */
+    uint32_t size;      /* base + size <= 2^32 생성 불변식 */
+    uint8_t  readable;
+    uint8_t  writable;
+} user_region_t;
+
+static inline bool region_contains(const user_region_t *r,
+                                   uint32_t ptr, uint32_t len,
+                                   bool need_write) {
+    if (need_write ? !r->writable : !r->readable) return false;
+    if (ptr < r->base) return false;
+    uint32_t off = ptr - r->base;         /* 언더플로 불가능 */
+    if (off > r->size) return false;      /* base+size == 2^32에서도 안전 */
+    return len <= (r->size - off);        /* 덧셈 없는 범위 검사 */
+}
+
+static inline bool region_valid_dma(const user_region_t *r,
+                                    uint32_t ptr, uint32_t len,
+                                    uint32_t align, bool need_write) {
+    if (align == 0u || (align & (align - 1u)) != 0u) return false;
+    if ((ptr & (align - 1u)) != 0u) return false;
+    if ((len & (align - 1u)) != 0u) return false;
+    return region_contains(r, ptr, len, need_write);
+}
+----
+
+[IMPORTANT]
+====
+*읽기 전용 문자열과 ``write`` 버퍼의 분리*: 사용자 프로그램의 ``.rodata`` 영역은 ``readable = 1, writable = 0``으로 등록합니다. 덕분에 ``sys_write("hello", 5)``는 성공하지만, ``sys_read("hello", 5)``나 ``sys_npu_matmul3x3(A, B, rodata_ptr)``는 커널 진입 직후 ``EFAULT``로 차단됩니다.
+====
+
+=== TOCTOU와 pinning 수명 모델
 
 검사 후 실행 사이에 태스크가 메모리를 해제하거나 다른 용도로 재사용하면 주소 범위는 같아도 객체 의미가 달라집니다. 비동기 DMA에는 다음 수명이 필요합니다.
 
@@ -51,10 +142,71 @@ end Nand2AI.Os
 validate -> pin(region generation) -> submit -> complete/cancel-drain -> unpin
 ----
 
-``cancel`` 요청은 ``unpin`` 허가가 아닙니다. 하드웨어 완료 또는 reset 확인이 실제 수명 종료점입니다.
+``cancel`` 요청은 ``unpin`` 허가가 아닙니다. 하드웨어 완료 또는 reset 확인이 실제 수명 종료점입니다. 이를 참조 카운트(``pinCount``)와 세대 번호(``gen``)로 모델링하면 "DMA 진행 중에는 절대 해제할 수 없다"는 정리가 성립합니다.
+
+[source,lean]
+----
+namespace Nand2AI.Os
+
+structure PinnedRegion where
+  region   : UserRegion
+  gen      : Nat
+  pinCount : Nat
+  freed    : Bool
+
+def PinnedRegion.safe (p : PinnedRegion) : Prop :=
+  p.freed = true → p.pinCount = 0
+
+def pinRegion (p : PinnedRegion) : Option PinnedRegion :=
+  if p.freed then none
+  else some { p with pinCount := p.pinCount + 1 }
+
+def unpinRegion (p : PinnedRegion) : PinnedRegion :=
+  { p with pinCount := p.pinCount - 1 }
+
+def freeRegion (p : PinnedRegion) : Option PinnedRegion :=
+  if p.freed = false ∧ p.pinCount = 0 then
+    some { p with freed := true, gen := p.gen + 1 }
+  else none
+
+theorem free_blocked_while_pinned (p : PinnedRegion) (h : p.pinCount > 0) :
+    freeRegion p = none := by
+  unfold freeRegion
+  have hne : p.pinCount ≠ 0 := Nat.ne_of_gt h
+  simp [hne]
+
+theorem freeRegion_preserves_safe {p p' : PinnedRegion}
+    (h : freeRegion p = some p') : p'.safe := by
+  unfold freeRegion at h
+  split at h
+  · rename_i hc
+    injection h with hp'
+    subst hp'
+    intro _
+    exact hc.2
+  · cases h
+
+theorem unpin_preserves_safe {p : PinnedRegion} (hs : p.safe) :
+    (unpinRegion p).safe := by
+  intro hf
+  have h0 := hs hf
+  simp [unpinRegion, h0]
+
+end Nand2AI.Os
+----
+
+=== 겹치는 버퍼(Aliasing)와 NPU 출력 보호
+
+``sys_npu_matmul3x3(A, B, C)``에서 ``C``가 ``A``나 ``B``와 겹치면, 시스톨릭 어레이가 행렬 곱을 쓰는 도중 입력 원소를 덮어쓸 수 있습니다. 커널은 개별 ``containsRange`` 통과 후 추가로 ``C``가 ``A``·``B``와 서로소(``disjoint``)인지 확인하거나, 커널 내부 스크래치 버퍼에 먼저 쓴 뒤 한꺼번에 복사해야 합니다.
+
+=== 연습 문제
+
+. 두 구간 ``[aPtr, aPtr + aLen)``과 ``[bPtr, bPtr + bLen)``이 겹치지 않음을 32비트 오버플로 없이 판정하는 C99 함수 ``ranges_disjoint``를 작성하고, ``aLen = 0``일 때의 동작을 확인하세요.
+. ``region_valid_dma``에서 ``align = 16``을 요구하는 GPU 텍스처 버퍼에 대해 ``ptr``만 정렬되고 ``len``이 비정렬(예: 12바이트)일 때 어떤 위험이 생기는지 설명하세요.
+. ``sys_write``가 큰 버퍼를 커널로 한 번에 복사하는 대신 64바이트 청크 단위로 복사할 때, ``pinRegion`` 없이 청크 사이에서 선점(preemption)이 일어나면 어떤 TOCTOU 버그가 생길 수 있는지 단계별로 서술하세요.
 
 === 이 장에서 확정한 것
 
-* wraparound를 피하는 범위 검사 형태를 정의했습니다.
-* 읽기·쓰기·정렬 권한을 시스템 콜별로 분리했습니다.
-* 비동기 DMA 버퍼의 pin/unpin 수명을 NPU ``inDoubt`` 의미론과 연결했습니다.
+* wraparound를 피하는 뺄셈형 범위 검사(``containsRange``)가 수학적 포함 관계와 동치이며 32비트 경계를 넘지 않음을 증명했습니다.
+* 읽기·쓰기·정렬 권한을 시스템 콜별로 분리하고 C99 ``region_valid_dma`` 헬퍼로 내렸습니다.
+* ``PinnedRegion``의 ``pinCount = 0`` 해제 조건을 증명해 비동기 DMA 수명과 NPU ``inDoubt`` 의미론을 연결했습니다.

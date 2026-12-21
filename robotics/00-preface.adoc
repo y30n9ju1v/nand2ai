@@ -1,17 +1,17 @@
 [[rob-preface]]
 == 책 머리에: 증명된 실리콘과 OS로 굴리는 자율 로버
 
-제1권(``hw/``)에서 NAND 게이트부터 ``RV32I`` CPU·GPU(+DVI/HDMI)·NPU·트랜스포머까지 실리콘을 지었고, 제2권(``sw/``)에서 그 실리콘을 안전하게 나누어 쓰는 트랩·커널·드라이버·셸을 올렸습니다. 이제 **제3권(``robotics/``)**은 그 두 권의 결과물을 합쳐 **탁상용 2륜 차동구동 소형 자율 주행 로버**를 실제로 제어하고 고장 주입(fail-safe)까지 실증합니다.
+제1·2권(``hw-cpu/``·``hw-accel/``)에서 NAND 게이트부터 ``RV32I`` CPU·GPU(+DVI/HDMI)·NPU·트랜스포머까지 실리콘을 지었고, 제3권(``sw/``)에서 그 실리콘을 안전하게 나누어 쓰는 트랩·커널·드라이버·셸을 올렸습니다. 이제 **제4권(``robotics/``)**은 그 두 권의 결과물을 합쳐 **탁상용 2륜 차동구동 소형 자율 주행 로버**를 실제로 제어하고 고장 주입(fail-safe)까지 실증합니다.
 
 [[fig-robotics-stack]]
-.nand2ai 3부작 최종 시스템: 2륜 자율 주행 로버 HW · SW · 제어 통합 스택
-image::robotics-stack.svg[제1권 HW, 제2권 OS/드라이버 위에 로봇 주변장치(PWM/WDT/IMU/엔코더), 실시간 제어·Fail-safe, 인지·오도메트리, HDMI HUD 및 viser SIL을 쌓은 전체 스택,width=94%,align=center]
+.nand2ai 4부작 최종 시스템: 2륜 자율 주행 로버 HW · SW · 제어 통합 스택
+image::robotics-stack.svg[제1·2권 HW, 제3권 OS/드라이버 위에 로봇 주변장치(PWM/WDT/IMU/엔코더), 실시간 제어·Fail-safe, 인지·오도메트리, HDMI HUD 및 viser SIL을 쌓은 전체 스택,width=94%,align=center]
 
 === 우리가 만드는 로봇 사양
 
 * **구동계**: 좌·우 독립 바퀴 2개(**PWM 모터 + 바퀴 엔코더**) + 보조 캐스터 1개 (차동구동 운동학 ``(x, y, θ)``)
-* **센서**: 전방 카메라(``160×120``, 제2권 HDMI 더블 버퍼와 동일 해상도), 6축 IMU(자이로·가속도), 바퀴 엔코더
-* **두뇌**: 제1권 ``RV32I`` CPU + GPU(에지·HUD) + NPU(INT8 회피 정책 추론) + 제2권 미니 OS(MPU 격리·``WDT``·``inDoubt`` 드레인)
+* **센서**: 전방 카메라(``160×120``, 제3권 HDMI 더블 버퍼와 동일 해상도), 6축 IMU(자이로·가속도), 바퀴 엔코더
+* **두뇌**: 제1·2권 ``RV32I`` CPU + GPU(에지·HUD) + NPU(INT8 회피 정책 추론) + 제3권 미니 OS(MPU 격리·``WDT``·``inDoubt`` 드레인)
 * **출력**: 보드 직결 **HDMI 실시간 로봇 HUD** + PC 측 **Python/``viser`` 3D 폐루프 시뮬레이터(SIL)**
 
 === 네 부의 구성
@@ -29,17 +29,17 @@ image::robotics-stack.svg[제1권 HW, 제2권 OS/드라이버 위에 로봇 주�
 | 제어 태스크 최우선 스케줄링(1 ms 디스패치 상한), 출력 클램프·Anti-windup **PID 유계성**, 정지 고장 시 ``PWM = 0``을 강제하는 **Fail-safe 상태 기계**.
 
 | **<<part-perception,3부>>**
-| 인지 · 오도메트리 · 플래닝 (7~9장, 4장)
-| 고정소수점 ``SE(2)`` 차동구동 오도메트리, GPU 차선·장애물 마스크 검출, INT8 회피 판단이 양자화로 뒤집히지 않는 **제어 마진(``2·ε < Δ``)**.
+| 인지 · 오도메트리 · 플래닝 (7~9b장, 5장)
+| 고정소수점 ``SE(2)`` 차동구동 오도메트리, IMU 상보 필터 융합, GPU 차선·장애물 마스크, INT8 회피 마진(``2·ε < Δ``), Pure Pursuit 경로 추종 및 안전 정지 포락선(``d_stop ≤ d_obs``).
 
 | **<<part-capstone,4부>>**
-| SIL/HIL 시뮬레이션과 캡스톤 (10~12장, 4장)
-| HDMI 실시간 로봇 HUD 합성, Verilator ↔ Python/``viser`` 폐루프 시뮬레이터, 고장 주입 포함 **자율 주행 캡스톤**과 3권 통합 매트릭스.
+| SIL/HIL 시뮬레이션과 캡스톤 (10~12장, 5장)
+| HDMI 실시간 로봇 HUD, Verilator ↔ Python/``viser`` SIL, 고장 주입·HIL 경계, ``CRC-16-CCITT`` 블랙박스 링 버퍼, 자율 주행 캡스톤과 4권 통합 매트릭스.
 |===
 
-다섯 심화 장은 정상 경로 외의 현실적 오차를 전담합니다. 3b장은 센서 bias·wraparound·timestamp를, 4b장은 고정 우선순위 응답시간을, 5b장은 PID 튜닝·지터·모터 비선형을 다룹니다. 7b장은 오도메트리–IMU 융합과 slip 감지를, 11b장은 SIL·RTL co-sim·HIL의 각기 다른 보장 경계와 고장 주입 추적표를 제공합니다.
+일곱 심화 장(3b·4b·5b·7b·9b·11b·11c)은 정상 경로 외의 현실적 오차와 안전 계층을 전담합니다. 3b장은 센서 bias·wraparound·timestamp를, 4b장은 고정 우선순위 응답시간을, 5b장은 PID 튜닝·지터·모터 비선형을, 7b장은 오도메트리–IMU 융합과 slip 감지를 다룹니다. 9b장은 Pure Pursuit 곡률과 제동 거리 포락선을, 11b장은 SIL·RTL co-sim·HIL 보장 경계와 고장 주입 추적표를, 11c장은 고정 크기 블랙박스 링 버퍼와 ``CRC-16`` 사후 리플레이를 제공합니다.
 
 === 범위 경계와 검증 기준
 
-* **다루는 것**: 순수 디지털 로봇 주변장치 RTL, 고정소수점 제어/오도메트리, Fail-safe 상태 기계 Lean 4 증명(전 장 ``axiom=0, sorry=0``), HDMI HUD, 실행 가능한 순수 Python 폐루프 시뮬레이터(``examples/robot_sim.py``).
+* **다루는 것**: 순수 디지털 로봇 주변장치 RTL, 고정소수점 제어/오도메트리/Pure Pursuit, Fail-safe 상태 기계 및 블랙박스 Lean 4 증명(전 장 ``axiom=0, sorry=0``), HDMI HUD, 순수 Python 시뮬레이터(``examples/robot_sim.py``), 동적 할당 없는 C99 펌웨어 코어와 호스트 단위 테스트(``examples/rover_control.h``, ``examples/test_rover_host.c``).
 * **범위 밖**: 실제 모터 드라이버 PCB·전원/EMC 회로, 물리 센서 노이즈 캘리브레이션, 3D 전체 ``SE(3)`` LiDAR SLAM, ROS 2/DDS 풀 스택.

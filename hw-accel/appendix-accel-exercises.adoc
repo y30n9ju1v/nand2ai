@@ -1,0 +1,59 @@
+[appendix]
+[[appendix-accel-exercises]]
+== 가속기 편(2~4부) ``sorry`` 연습 문제 인덱스
+
+제2권 ``hw-accel/`` 본문에 의도적으로 남겨 둔 ``sorry`` 연습 문제 **16건**(``axiom`` 0건)의 전체 목록입니다. 제1권(1부 ``04-machine-language``)의 ``decode_encode`` 1건은 제1권 부록을 참조하십시오.
+
+=== 2부: GPU (6건)
+
+``iterateNext_closed_form`` (``03-warp-scheduler``, 하)::
+모듈러 순회 닫힌 식 귀납
+
+``no_warp_starves`` (``03-warp-scheduler``, 중)::
+``numWarps`` 상한 내 실행 보장
+
+``scatterWrite_correct`` (``04-shared-memory``, 중)::
+단사(``injective``) 가정 하 무충돌 보존
+
+반례 ``example`` (``04-shared-memory``, 하)::
+상수 주소 충돌 반례 구성
+
+``tiled_matmul_correct`` (``05-tiling``, 중)::
+``List.range`` 타일 분할·결합
+
+``processTile_loop_correct`` (``05-tiling``, 중)::
+``foldl`` ↔ ``List.sum`` 변환
+
+=== 3부: NPU (6건)
+
+``shiftLeft_correct`` (``01-npu-architecture-and-mac``, 중)::
+비트 시프트의 ``2^k`` 곱셈 동치
+
+``multiplier32_correct`` (``01-npu-architecture-and-mac``, 상)::
+시프트-덧셈 곱셈기 귀납
+
+``systolic_partial_sum`` (``02-systolic-array``, 상)::
+사이클 ``T``에 대한 부분합 귀납
+
+``mac32Step`` (``04-quantization-fixed-point``, 중)::
+INT8×INT8 + 32비트 가산기 연결
+
+``im2col_matches_conv`` (``06-image-processing-pipeline``, 중)::
+``List.flatMap`` 순회 순서 재정렬
+
+``sum_error_bound`` (``08-quantization-error-propagation``, 하)::
+리스트 합 삼각부등식 귀납
+
+=== 4부: Transformer (4건)
+
+``project_identity`` (``01-attention-as-matmul``, 하)::
+``List.sum_eq_single`` 필터링
+
+``approxExp_monotonic`` (``02-softmax-approximation``, 중)::
+단조 LUT ``find?`` 구간 비교
+
+``padded_position_gets_min_weight`` (``04-dynamic-sequence-length``, 하)::
+패딩 마스킹 후 최소 가중치
+
+``append_preserves_old_K`` (``05-kv-cache``, 하)::
+이전 ``K``/``V`` 불변성 + 끝 원소 추가

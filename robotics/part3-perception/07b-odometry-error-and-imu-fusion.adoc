@@ -1,41 +1,57 @@
 [[rob-ch07b-fusion]]
 == 오도메트리 오차와 IMU 융합
 
-7장의 차동구동 식은 바퀴가 미끄러지지 않고 wheel radius와 wheelbase가 정확하다는 모델 안에서 옳습니다. 실제 로버에서는 좌우 바퀴 직경 오차가 직선 주행을 회전으로 만들고, 미끄러짐은 엔코더만으로 관찰할 수 없습니다.
+7장의 차동구동 식은 바퀴가 미끄러지지 않고 wheel radius와 wheelbase가 정확하다는 이상적 모델 안에서 옳습니다. 실제 로버에서는 좌우 바퀴 직경 오차가 직선 주행을 곡선 회전으로 만들고, 바닥 미끄러짐(slip)은 바퀴 엔코더만으로 절대 관찰할 수 없습니다. 이 장에서는 엔코더 ``SE(2)`` 오도메트리와 6축 IMU 자이로를 **고정소수점 상보 필터(complementary filter)**로 융합하고, innovation 기반 미끄러짐 감지 계약을 Lean 4로 증명합니다.
 
-=== 오차 원인
+=== 주요 오차 원인과 보정 전략
 
-[cols="1,2,2",options="header"]
+[cols="1.2,1.9,1.9",options="header"]
 |===
-| 원인 | 관측되는 현상 | 보정
-| 좌우 반지름 불일치 | 직선 명령에서 일정한 yaw drift | 바퀴별 mm/tick 캘리브레이션
-| wheelbase 오차 | 회전각이 비례적으로 과대/과소 | 제자리 회전 실험
-| 엔코더 양자화 | 저속에서 계단형 속도 | 긴 창 또는 상태 추정기
-| 미끄러짐 | 엔코더 이동과 IMU가 불일치 | innovation 감시와 가중치 조정
-| 고정소수점 절삭 | 장거리 누적 편향 | 잔여 분수 누적, 주기적 기준 보정
+| 원인 | 관측되는 현상 | 보정 및 방어
+| 좌우 반지름 불일치 | 직선 명령에서 일정한 yaw drift | 바퀴별 ``mm/tick`` 개별 캘리브레이션
+| wheelbase 오차 | 회전각이 비례적으로 과대/과소 | 제자리 ``±360°`` 회전 실험으로 ``b`` 보정
+| 엔코더 양자화 | 저속에서 계단형 속도·각속도 | 긴 측정 창 또는 자이로 융합
+| 미끄러짐(slip) | 엔코더 이동과 IMU 각속도 불일치 | innovation 감시·감속·``DEGRADED`` 전이
+| 고정소수점 절삭 | 장거리 직선·회전 누적 편향 | 잔여 분수 누적, 주기적 외부 기준 보정
 |===
 
-``wheelBaseMm``은 반드시 양수여야 합니다. Lean의 자연수 나눗셈이 0에서도 값을 갖는다는 사실은 물리 모델의 유효성을 보장하지 않습니다.
+``wheelBaseMm``은 반드시 양수(``> 0``)여야 합니다. Lean의 자연수 나눗셈이 0에서도 ``0``을 반환한다는 사실은 물리 모델의 유효성을 보장하지 않으므로, 구조체 불변식 ``hb : wheelBaseMm > 0``을 타입에 직접 포함해야 합니다.
 
-=== complementary yaw filter
+=== 상보 필터 융합 데이터플로
 
-짧은 시간에는 자이로 적분이 부드럽고, 긴 시간에는 엔코더 기반 회전이 bias를 제한합니다.
+짧은 시간에는 자이로 적분이 부드럽고 바퀴 미끄러짐에 면역인 반면, 긴 시간에는 영점 bias가 누적됩니다. 반대로 엔코더 기반 회전은 평균 bias가 없지만 양자화 노이즈와 슬립에 취약합니다. **상보 필터**는 고주파 성분은 자이로에서, 저주파 성분은 엔코더에서 취해 두 센서의 단점을 상쇄합니다.
+
+[[fig-robotics-odometry-fusion]]
+.바퀴 엔코더 SE(2) 오도메트리와 IMU 자이로 상보 필터 융합 데이터플로
+image::robotics-odometry-fusion.svg[좌우 바퀴 엔코더와 6축 IMU 자이로를 각각 계산한 뒤 상보 필터와 innovation 감시기를 거쳐 SE(2) 자세를 갱신하는 데이터플로,width=96%,align=center]
 
 [source,text]
 ----
 yaw_gyro = yaw_prev + (gyro_z - bias) * dt
-yaw = alpha * yaw_gyro + (1-alpha) * yaw_encoder
+yaw = alpha * yaw_gyro + (1 - alpha) * yaw_encoder
 ----
 
-이 식은 Kalman filter의 대체물이 아니라, 두 센서의 시간 특성이 다름을 드러내는 최소 융합기입니다. ``alpha``는 샘플 주기와 목표 cutoff에 맞춰 정해야 합니다.
+이 식은 확장 칼만 필터(EKF)의 대체물이 아니라, 두 센서의 시간 특성이 다름을 투명하게 드러내는 최소 융합기입니다. 고정소수점 구현에서는 ``scale = 1000``, ``alpha = 980``(즉 0.98)처럼 정수 가중치를 사용해 FPU 없이 연산합니다. 샘플 주기 ``dt = 20 ms``와 ``α = 0.98``이면 시정수(time constant)는 대략:
 
-=== innovation 감시
+[stem]
+++++
+\tau = \frac{\alpha}{1 - \alpha} \cdot \Delta t
+     = \frac{0.98}{0.02} \times 0.02\,\mathrm{s} = 0.98\,\mathrm{s}
+++++
+
+즉 ``1``초보다 빠른 급회전과 미끄러짐 구간은 자이로가 주도하고, ``1``초 이상의 장기 bias drift는 엔코더가 잡아 줍니다.
+
+=== Lean 4 명세: 볼록 결합과 innovation 감시
+
+아래 코드는 정수 상보 필터 ``fuseYaw``가 **항상 두 센서 입력값 사이(볼록 결합 범위)**에 머무름을 보장하고, 오차(innovation)가 임계값 이하이면 미끄러짐 경고가 울리지 않음을 증명합니다. 또한 연속 slip 카운터가 한계에 도달했을 때 ``DEGRADED``로 전이하는 규칙을 형식화합니다.
 
 [source,lean]
 ----
+-- Robotics/OdometryFusion.lean
 namespace Nand2AI.Robotics
 
 def absInt (x : Int) : Nat := x.natAbs
+
 def slipSuspected (yawGyro yawEncoder : Int) (threshold : Nat) : Bool :=
   absInt (yawGyro - yawEncoder) > threshold
 
@@ -43,21 +59,176 @@ theorem no_slip_flag_within_threshold (g e : Int) (t : Nat)
     (h : (g - e).natAbs ≤ t) : slipSuspected g e t = false := by
   simp [slipSuspected, absInt, Nat.not_lt.mpr h]
 
+theorem slip_flag_above_threshold (g e : Int) (t : Nat)
+    (h : t < (g - e).natAbs) : slipSuspected g e t = true := by
+  simp [slipSuspected, absInt, h]
+
+/-- 정수 가중 상보 필터: α ∈ [0, scale]에서 두 각도를 융합 (단위 0.1°). -/
+def fuseYaw (yawGyro yawEnc alpha scale : Int) : Int :=
+  (alpha * yawGyro + (scale - alpha) * yawEnc) / scale
+
+/-- 두 센서 값이 일치하면 어떤 가중치 α를 써도 동일한 각도를 반환한다. -/
+theorem fuseYaw_agree (y alpha scale : Int) (hs : scale > 0) :
+    fuseYaw y y alpha scale = y := by
+  unfold fuseYaw
+  have hnum : alpha * y + (scale - alpha) * y = y * scale := by
+    rw [← Int.add_mul]
+    have hs' : alpha + (scale - alpha) = scale := by omega
+    rw [hs', Int.mul_comm]
+  rw [hnum]
+  exact Int.mul_ediv_cancel y (by omega)
+
+/-- 상보 필터 출력은 두 입력의 최소/최대 사이 구간을 벗어나지 않는다. -/
+theorem fuseYaw_between (g e alpha scale : Int)
+    (hs : 0 < scale) (ha0 : 0 ≤ alpha) (ha1 : alpha ≤ scale) :
+    min g e ≤ fuseYaw g e alpha scale ∧ fuseYaw g e alpha scale ≤ max g e := by
+  unfold fuseYaw
+  have hlo : min g e * scale ≤ alpha * g + (scale - alpha) * e := by
+    have h1 : min g e ≤ g := by simp [min_def]; split <;> omega
+    have h2 : min g e ≤ e := by simp [min_def]; split <;> omega
+    have p1 : alpha * min g e ≤ alpha * g := Int.mul_le_mul_of_nonneg_left h1 ha0
+    have p2 : (scale - alpha) * min g e ≤ (scale - alpha) * e :=
+      Int.mul_le_mul_of_nonneg_left h2 (by omega)
+    have hsum : alpha * min g e + (scale - alpha) * min g e = min g e * scale := by
+      rw [← Int.add_mul]
+      have hs' : alpha + (scale - alpha) = scale := by omega
+      rw [hs', Int.mul_comm]
+    omega
+  have hhi : alpha * g + (scale - alpha) * e ≤ max g e * scale := by
+    have h1 : g ≤ max g e := by simp [max_def]; split <;> omega
+    have h2 : e ≤ max g e := by simp [max_def]; split <;> omega
+    have p1 : alpha * g ≤ alpha * max g e := Int.mul_le_mul_of_nonneg_left h1 ha0
+    have p2 : (scale - alpha) * e ≤ (scale - alpha) * max g e :=
+      Int.mul_le_mul_of_nonneg_left h2 (by omega)
+    have hsum : alpha * max g e + (scale - alpha) * max g e = max g e * scale := by
+      rw [← Int.add_mul]
+      have hs' : alpha + (scale - alpha) = scale := by omega
+      rw [hs', Int.mul_comm]
+    omega
+  exact ⟨(Int.le_ediv_iff_mul_le hs).mpr hlo,
+         (Int.ediv_le_iff_le_mul hs).mpr (by omega)⟩
+
+/-- 각도 차이를 최단 경로 구간 [-1800, 1799] (단위 0.1°)로 감싼다. -/
+def wrapDeg10 (deg10 : Int) : Int :=
+  ((deg10 + 1800) % 3600) - 1800
+
+theorem wrapDeg10_ex_pos : wrapDeg10 1850 = -1750 := by decide
+theorem wrapDeg10_ex_neg : wrapDeg10 (-1850) = 1750 := by decide
+
+/-- 연속 slip 감지 카운터 갱신: 임계값 초과 시 +1, 정상이면 0으로 초기화. -/
+def updateSlipCount (prev : Nat) (flagged : Bool) : Nat :=
+  if flagged then prev + 1 else 0
+
+def shouldDegradeSlip (count limit : Nat) : Bool :=
+  count ≥ limit
+
+theorem clean_sample_resets_slip (prev : Nat) :
+    updateSlipCount prev false = 0 := rfl
+
 end Nand2AI.Robotics
 ----
 
-innovation이 임계값을 넘으면 즉시 pose를 한 센서로 덮어쓰기보다 속도를 낮추고, 일정 횟수 지속될 때 ``DEGRADED``로 전이합니다.
+=== C99 최단 각도 상보 필터 스니펫
+
+``±180°`` 경계 횡단을 안전하게 처리하는 고정소수점 상보 필터의 실제 C99 구현은 다음과 같습니다.
+
+[source,c]
+----
+static inline int32_t wrap_deg10(int32_t a) {
+    int32_t r = (a + 1800) % 3600;
+    if (r < 0) r += 3600;
+    return r - 1800;
+}
+
+static inline int32_t fuse_yaw_deg10(int32_t yaw_gyro,
+                                     int32_t yaw_enc,
+                                     int32_t alpha_milli,
+                                     int32_t *slip_count,
+                                     int32_t threshold_deg10) {
+    int32_t err = wrap_deg10(yaw_enc - yaw_gyro);
+    int32_t abs_err = (err < 0) ? -err : err;
+    if (abs_err > threshold_deg10) {
+        *slip_count += 1;
+        alpha_milli = 995;  /* Trust gyro more while wheel slip persists */
+    } else {
+        *slip_count = 0;
+    }
+    int32_t corr = (int32_t)(((int64_t)(1000 - alpha_milli) * err) / 1000);
+    return wrap_deg10(yaw_gyro + corr);
+}
+----
+
+[cols="1.3,1.5,2.2",options="header"]
+|===
+| 캘리브레이션 시험 | 절차 | 갱신되는 파라미터
+| 직선 10 m (왕복) | 좌우 동일 틱 명령 후 편차 측정 | ``mm_per_tick_L``, ``mm_per_tick_R``
+| 제자리 ``±360°``×5 | 외부 기준선 대비 오차 측정 | ``wheelBaseMm`` (유효 바퀴 간격)
+| 정지 5초 샘플링 | 분산 임계 통과 확인 | ``gyroBiasDeg10`` (부팅 시마다)
+| 한 바퀴 슬립 주입 | 매끄러운 패드 위 200 ms 회전 | ``slipThresholdDeg10``, ``limit``
+|===
+
+[NOTE]
+====
+``fuseYaw``는 ``±180°`` 경계를 가로지를 때(예: ``+179.5°``와 ``-179.5°``) 단순 평균하면 ``0°``가 되어 반대 방향을 가리킵니다. 실제 구현에서는 먼저 ``err = wrap180(yawEnc - yawGyro)``로 최단 각도 차이를 구한 뒤 ``wrap180(yawGyro + (scale - alpha) * err / scale)``로 계산해야 합니다.
+====
+
+=== 수치 예제: 200 ms 한쪽 바퀴 미끄러짐 시나리오
+
+``wheelBase = 200 mm``, ``dt = 20 ms``, ``α = 980 / 1000``, slip 임계값 ``τ = 30``(``3.0°``), 연속 허용 ``limit = 3``틱이라고 합시다. 직진 중 오른쪽 바퀴가 10틱(``200 ms``) 동안 미끄러져 엔코더는 왼쪽 이동을 보고(``Δθ_enc = +1.5°/tick``), 실제 자이로는 ``0.0°/tick``을 측정합니다.
+
+[cols="0.8,1.1,1.1,1.1,1.1,1.5",options="header"]
+|===
+| 틱 | ``yaw_enc`` | ``yaw_gyro`` | ``{vbar}g-e{vbar}`` | ``slipCount`` | 상태/조치
+| 1 | ``+1.5°`` | ``0.0°`` | ``1.5°`` | 0 | 정상 융합 (``yaw ≈ +0.03°``)
+| 2 | ``+3.0°`` | ``0.0°`` | ``3.0°`` | 0 | 임계 경계 (``≤ 3.0°``)
+| 3 | ``+4.5°`` | ``0.0°`` | ``4.5°`` | **1** | 경고 플래그 ON, ``α → 995``
+| 4 | ``+6.0°`` | ``0.0°`` | ``6.0°`` | **2** | 속도 제한 예비
+| 5 | ``+7.5°`` | ``0.0°`` | ``7.5°`` | **3** | **``DEGRADED`` 전이**, 감속
+|===
+
+innovation이 임계값을 넘으면 즉시 pose를 한 센서로 덮어쓰기보다 속도를 낮추고, 위처럼 일정 횟수 지속될 때 ``DEGRADED``로 전이하는 편이 1-샘플 spike에 강건합니다.
+
+=== Python 오차 분석 스니펫 (좌우 반지름 불일치)
+
+좌우 바퀴 반지름이 단 ``1%``만 달라도 직선 명령에서 로버가 얼마나 옆으로 벗어나는지 계산해 봅시다.
+
+[source,python]
+----
+import math
+
+def drift_after_straight(dist_m: float, ratio_err: float, wheel_base: float):
+    """ratio_err: (r_right - r_left) / r_nominal."""
+    ds_l = dist_m
+    ds_r = dist_m * (1.0 + ratio_err)
+    d_theta = (ds_r - ds_l) / wheel_base
+    radius = (0.5 * (ds_l + ds_r)) / d_theta
+    lat_err = radius * (1.0 - math.cos(d_theta))
+    return math.degrees(d_theta), lat_err
+
+for err in (0.002, 0.005, 0.01, 0.02):
+    ang, lat = drift_after_straight(10.0, err, 0.20)
+    print(f"radius diff {err*100:4.1f}% -> yaw={ang:5.1f} deg, lat={lat:5.2f} m")
+----
+
+``10 m``를 직진할 때 반지름 오차가 ``1%``(``0.3 mm`` 차이!)만 되어도 누적 ``yaw`` 오차는 ``28.6°``, 횡방향 이탈은 ``2.46 m``에 달합니다. 따라서 탁상 로버에서는 주행 전에 좌·우 ``mm/tick`` 보정 계수를 측정해 저장해야 합니다.
 
 === 검증해야 할 시나리오
 
-* 좌우 동일 tick의 10 m 직선 주행
-* 제자리 ``+360°``와 ``-360°`` 회전
-* 16비트 엔코더 wraparound 통과
-* 한쪽 바퀴 200 ms 미끄러짐
-* 자이로 상수 bias와 샘플 1개 spike
+* 좌우 동일 tick의 ``10 m`` 직선 주행(yaw drift 측정)
+* 제자리 ``+360°``와 ``-360°`` 회전(wheelbase 스케일 검증)
+* 16비트 엔코더 wraparound 통과(<<rob-ch03b-sensors>>)
+* ``±180°`` 방위각 경계 횡단(최단 각도 차분 검증)
+* 한쪽 바퀴 ``200 ms`` 미끄러짐(slip 카운터 및 ``DEGRADED`` 전이)
+* 자이로 상수 bias와 샘플 1개 spike(1-샘플 오탐 방지)
+
+=== 연습문제
+
+1. 위 ``fuseYaw``에 대해 ``±180°`` 경계 횡단을 안전하게 처리하는 ``wrapDeg10`` 보조 함수를 Lean 4로 작성하고, ``yawGyro = 1790, yawEnc = -1790``(단위 ``0.1°``)일 때 ``α = 500, scale = 1000``의 결과가 ``±1800``(뒤쪽)이 됨을 확인하십시오.
+2. ``α = 950, scale = 1000, dt = 20 ms``일 때 상보 필터의 시정수 ``τ``를 구하고, ``α = 980``과 비교해 자이로 bias 내성이 어떻게 달라지는지 설명하십시오.
+3. 위 Python 스크립트로 ``wheel_base = 0.25 m``일 때 ``10 m`` 직진 후 횡방향 이탈을 ``0.20 m`` 이내로 유지하기 위한 최대 허용 반지름 오차율을 구하십시오.
 
 === 이 장에서 확정한 것
 
-* 이상적 운동학과 실제 오차원을 분리했습니다.
-* 엔코더·자이로 complementary yaw와 innovation 기반 미끄러짐 감시를 정의했습니다.
-* 오도메트리 정확성을 단일 정상 경로가 아니라 wrap·bias·slip 시나리오로 검증하도록 확장했습니다.
+* 이상적 운동학과 실제 오차원(반지름·wheelbase·양자화·slip·절삭)을 분리했습니다.
+* 엔코더·자이로 상보 필터의 볼록 결합 성질과 innovation 기반 slip 감지 계약을 Lean 4로 증명했습니다.
+* ``±180°`` wraparound 주의사항과 ``1%`` 반지름 오차의 파급력을 정량 계산하고 필수 검증 시나리오를 확정했습니다.

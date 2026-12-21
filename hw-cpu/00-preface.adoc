@@ -1,0 +1,58 @@
+[[hw-cpu-preface]]
+== 책 머리에: NAND 게이트에서 증명된 RV32I CPU까지
+
+이 책은 **NAND에서 AI까지(``nand2ai``) 4부작**의 **제1권(CPU · 컴파일러 편)**입니다. *"NAND 게이트 하나에서 시작해 오픈 표준 RISC-V(``RV32I``) CPU, 어셈블러, 가상 머신, 컴파일러, 최소 운영체제까지 쌓아 올리되, 각 층위가 명세대로 동작함을 증명으로 확인하면 어떤 그림이 그려질까?"*라는 질문에 답합니다.
+
+[[fig-overview-stack]]
+.NAND에서 AI까지의 4부작 전체 스택과 형식 검증 파이프라인
+image::overview-stack.svg[NAND 게이트에서 CPU·GPU·NPU·트랜스포머로 이어지는 전체 하드웨어 스택과 Lean 4 → MLIR/CIRCT → SystemVerilog → Verilator 검증 파이프라인,width=94%,align=center]
+
+=== 4부작 시리즈에서의 위치
+
+[cols="1,2,3",options="header"]
+|===
+| 권 | 디렉터리 | 핵심 내용
+
+| **제1권 (본 책)**
+| ``hw-cpu/``
+| **1부**: NAND → 32비트 ALU → ``x0 = 0`` 레지스터 파일 → ``RV32I`` 핵심 서브셋 CPU(``custom-0`` 예약) → 어셈블러 · VM · 컴파일러 · 기초 OS (14장 + 부록)
+
+| **제2권**
+| ``hw-accel/``
+| **2~4부**: SIMT GPU(+DVI/HDMI) → 시스톨릭 어레이 NPU · 비전 추론 → 미니 트랜스포머 추론 (32장 + 부록)
+
+| **제3권**
+| ``sw/``
+| 트랩/CSR/부팅 → 증명된 미니 커널 · ``RAMDisk`` → GPU/HDMI/NPU 드라이버 → 로더 · 셸 · SDK · HDMI 테트리스
+
+| **제4권**
+| ``robotics/``
+| PWM/E-stop/WDT/센서 → RTA · PID · Fail-safe → 오도메트리 · IMU · GPU/NPU 인지 → 경로 추종 · 블랙박스 · SIL/HIL 캡스톤
+|===
+
+=== 이 책을 읽는 법과 선행 지식
+
+- **순서대로 읽기**: 본 책의 검증 리듬("명세 → Lean 4 증명 → MLIR/CIRCT 방출 → Verilator 검증")이 제2~4권 전체의 공통 언어입니다.
+- **선행 지식**: ``inductive`` 타입, ``Fin n``, ``Vector``, ``decide``, ``induction``, ``simp`` 같은 Lean 4 기본기는 별도 입문 자료와 병행하면 이해가 빠릅니다.
+- **다음 권으로**: 본 책에서 ``custom-0``(``0b0001011``)과 바이트 주소 기반 MMIO 경계를 세워 두었으므로, 제2권 ``hw-accel/``에서 곧바로 GPU·HDMI·NPU·트랜스포머를 붙일 수 있습니다.
+
+=== 코드와 증명 표기 기준
+
+[cols="1,3",options="header"]
+|===
+| 구분 | 의미
+
+| **완전 명세·코드**
+| 핵심 회로·정리·방출 함수의 전체 구현(특히 1~5장의 기본 게이트·ALU·CPU 흐름).
+
+| **설계 스케치**
+| 반복되는 배선·파서·테스트벤치 조립을 핵심 패턴만 남겨 축약한 코드(``-- 생략``, ``partial def`` 등 주석으로 표시).
+
+| **연습 문제 (``sorry``)**
+| 보조 산술·조합 증명 중 독자가 직접 채우도록 의도적으로 남긴 자리(본 책 1건, 제2권 16건; ``axiom`` 0건).
+|===
+
+[IMPORTANT]
+====
+*툴체인 버전 안내*: ``Lean 4``, ``MLIR/CIRCT``, ``Verilator``는 버전마다 세부 플래그와 방출 포맷이 달라질 수 있습니다. 각 장의 코드와 명령어는 안정적인 핵심 기능(``decide``/``induction``, ``hw``/``comb``/``seq`` dialect, ``--export-verilog``)을 기준으로 기술했습니다.
+====

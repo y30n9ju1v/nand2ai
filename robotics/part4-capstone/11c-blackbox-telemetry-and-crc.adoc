@@ -1,0 +1,226 @@
+[[rob-ch11c-blackbox]]
+== 블랙박스 텔레메트리와 CRC-16 무결성
+
+11b장의 고장 주입 실험이나 실제 주행 중 ``ESTOP``이 발생했을 때, 화면에 뜬 현재 상태만으로는 **사고 직전 300 ms 동안 무슨 일이 일어났는지** 알 수 없습니다. 반대로 50 Hz 제어 인터럽트 안에서 ``printf``나 동적 메모리 할당(``malloc``)을 호출하면 실시간 마감시간(<<rob-ch04b-rta>>)이 깨집니다. 이 장에서는 **고정 크기 lock-free 원형 링 버퍼**와 **``CRC-16-CCITT`` 레코드 검증**, 그리고 **사후 리플레이(post-hoc replay)** 구조를 Lean 4와 C99 코드로 완성합니다.
+
+=== 설계 제약: 왜 고정 크기 링 버퍼인가
+
+임베디드 제어 루프(단일 생산자 ISR)와 텔레메트리 덤프(단일 소비자 백그라운드/UART) 사이에서 블랙박스가 지켜야 할 네 가지 원칙입니다.
+
+1. **Zero dynamic allocation**: 부팅 시 정적 배열 ``slots[N][24]``만 예약해 단편화·OOM을 원천 제거합니다.
+2. **Non-blocking overwrite-oldest**: 버퍼가 가득 차면 제어 ISR은 멈추지 않고 가장 오래된 슬롯을 덮어쓰며 ``dropped`` 카운터만 증가시킵니다(사고 **직전** 최신 기록 보존).
+3. **고정 폭 바이트 직렬화**: 컴파일러 패딩 차이에 영향받지 않도록 모든 필드를 리틀 엔디안(LE) 바이트 배열로 명시 패킹합니다.
+4. **레코드별 ``CRC-16-CCITT``**: 전원 순단이나 덮어쓰기 경합으로 반쯤 기록된(torn) 레코드를 사후 리플레이 시 100% 구분해 폐기합니다.
+
+[[fig-robotics-blackbox-ring]]
+.고정 크기 Lock-Free 블랙박스 링 버퍼, 24바이트 CRC-16 레코드, 사후 리플레이 경로
+image::robotics-blackbox-ring.svg[N개 슬롯의 원형 링 버퍼와 head/tail wraparound, 24바이트 리틀 엔디안 레코드 레이아웃, CRC-16 검증 기반 사후 리플레이 파이프라인,width=96%,align=center]
+
+=== 24바이트 레코드 레이아웃과 용량 산정
+
+[cols="1.2,0.9,0.9,2.4",options="header"]
+|===
+| 오프셋 | 필드 | 타입(LE) | 의미 및 단위
+| ``0..3`` | ``tick_ms`` | ``u32`` (4 B) | 단조 증가 제어 시각 [ms]
+| ``4..9`` | ``x, y, yaw`` | ``i16×3`` (6 B) | ``SE(2)`` 자세 [mm, mm, 0.1°]
+| ``10..13`` | ``pwm_l, pwm_r`` | ``i16×2`` (4 B) | 최종 E-stop 게이트 이후 PWM
+| ``14..15`` | ``mode, flags`` | ``u8×2`` (2 B) | FSM 상태, slip/WDT/inDoubt 비트
+| ``16..19`` | ``lat_err, obs`` | ``i16, u16`` (4 B) | Pure Pursuit 횡오차, 장애물 거리 [mm]
+| ``20..21`` | ``seq`` | ``u16`` (2 B) | 단조 증가 시퀀스 번호(누락 탐지용)
+| ``22..23`` | ``crc16`` | ``u16`` (2 B) | 앞선 22바이트의 ``CRC-16-CCITT``
+|===
+
+50 Hz(``20 ms`` 주기)로 기록하면 초당 ``50 × 24 = 1,200 B/s``만 사용합니다. 따라서 고작 **6 KB(``256`` 슬롯)** 정적 버퍼로 사고 직전 **5.12초** 전체 제어·센서·자세·PWM 이력을 완벽히 보존할 수 있습니다. (``examples/rover_control.h``는 테스트 가독성을 위해 기본 ``ROVER_BB_CAPACITY = 16``으로 설정했습니다.)
+
+=== Lean 4 명세: 링 버퍼 용량·wraparound·누락 보존 증명
+
+아래 Lean 4 모델은 overwrite-oldest 링 버퍼가 몇 번의 ``push``와 wraparound를 거쳐도 **``head < cap``, ``count ≤ cap``, ``total = count + dropped``** 세 핵심 불변식을 항상 보존함을 증명합니다.
+
+[source,lean]
+----
+-- Robotics/BlackboxRing.lean
+namespace Nand2AI.Robotics
+
+structure RingMeta where
+  cap     : Nat
+  head    : Nat
+  count   : Nat
+  dropped : Nat
+  pushed  : Nat
+  deriving Repr
+
+/-- 링 버퍼의 핵심 구조 불변식. -/
+def RingMeta.inv (r : RingMeta) : Prop :=
+  0 < r.cap ∧ r.head < r.cap ∧ r.count ≤ r.cap ∧ r.pushed = r.count + r.dropped
+
+def RingMeta.init (cap : Nat) : RingMeta :=
+  { cap := cap, head := 0, count := 0, dropped := 0, pushed := 0 }
+
+/-- Overwrite-oldest push: 제어 루프를 절대 블로킹하지 않는다. -/
+def RingMeta.push (r : RingMeta) : RingMeta :=
+  let nextHead := (r.head + 1) % r.cap
+  if r.count < r.cap then
+    { r with head := nextHead, count := r.count + 1, pushed := r.pushed + 1 }
+  else
+    { r with head := nextHead, dropped := r.dropped + 1, pushed := r.pushed + 1 }
+
+/-- 초기 상태는 cap > 0이면 불변식을 만족한다. -/
+theorem RingMeta.init_inv (cap : Nat) (hcap : 0 < cap) :
+    (RingMeta.init cap).inv := by
+  simp [RingMeta.init, RingMeta.inv, hcap]
+
+/-- push는 wraparound 여부와 무관하게 용량·인덱스·보존량 불변식을 유지한다. -/
+theorem RingMeta.push_inv (r : RingMeta) (h : r.inv) :
+    r.push.inv := by
+  rcases h with ⟨hcap, hhead, hcnt, htot⟩
+  unfold RingMeta.push RingMeta.inv
+  have hmod : (r.head + 1) % r.cap < r.cap := Nat.mod_lt _ hcap
+  split
+  · refine ⟨hcap, hmod, ?_, ?_⟩ <;> omega
+  · refine ⟨hcap, hmod, ?_, ?_⟩ <;> omega
+
+/-- n회 연속 push 후에도 불변식이 성립한다. -/
+def RingMeta.pushN (r : RingMeta) : Nat → RingMeta
+  | 0     => r
+  | n + 1 => (r.pushN n).push
+
+theorem RingMeta.pushN_inv (r : RingMeta) (n : Nat) (h : r.inv) :
+    (r.pushN n).inv := by
+  induction n with
+  | zero => exact h
+  | succ k ih => exact RingMeta.push_inv _ ih
+
+/-- ageIdx(0=가장 오래된, count-1=최신)로부터 실제 슬롯 인덱스를 계산한다. -/
+def RingMeta.slotOf (r : RingMeta) (ageIdx : Nat) : Nat :=
+  let tail := (r.head + r.cap - r.count) % r.cap
+  (tail + ageIdx) % r.cap
+
+/-- 계산된 슬롯 인덱스는 항상 배열 범위 [0, cap) 안에 있다. -/
+theorem RingMeta.slotOf_in_bounds (r : RingMeta) (ageIdx : Nat) (hcap : 0 < r.cap) :
+    r.slotOf ageIdx < r.cap := by
+  unfold RingMeta.slotOf
+  exact Nat.mod_lt _ hcap
+
+/-- ESTOP 이후 원인 레코드 보호를 위한 동결 래치(frozen) 래퍼. -/
+def pushIfUnfrozen (frozen : Bool) (r : RingMeta) : RingMeta :=
+  if frozen then r else r.push
+
+theorem pushIfUnfrozen_frozen_noop (r : RingMeta) :
+    pushIfUnfrozen true r = r := rfl
+
+theorem pushIfUnfrozen_preserves_inv (frozen : Bool) (r : RingMeta) (h : r.inv) :
+    (pushIfUnfrozen frozen r).inv := by
+  cases frozen
+  · exact RingMeta.push_inv r h
+  · exact h
+
+end Nand2AI.Robotics
+----
+
+=== 샘플링 주기·보존 시간별 정적 SRAM 예산
+
+[cols="1.1,1.1,1.2,1.2,1.4",options="header"]
+|===
+| 제어 주기 | 초당 바이트 | 보존 시간 | 슬롯 수 ``N`` | 정적 SRAM 크기
+| ``50 Hz`` (기본) | ``1,200 B/s`` | ``5.12 s`` | ``256`` | ``6,144 B`` (6 KB)
+| ``50 Hz`` (기본) | ``1,200 B/s`` | ``10.24 s`` | ``512`` | ``12,288 B`` (12 KB)
+| ``100 Hz`` (고속) | ``2,400 B/s`` | ``10.24 s`` | ``1,024`` | ``24,576 B`` (24 KB)
+| ``50 Hz`` (테스트) | ``1,200 B/s`` | ``0.32 s`` | ``16`` (``rover_control.h``) | ``384 B``
+|===
+
+제1권 메모리 맵(1장)에서 커널 전역 데이터 영역(64 KB)에 여유가 있다면 ``512`` 슬롯(12 KB)을 정적 할당해도 동적 힙이 필요 없습니다.
+
+=== 수치 예제: ``cap = 8`` wraparound 추적
+
+``RingMeta.init 8``에서 레코드 11개(``seq = 0..10``)를 연속 기록한 상태를 추적합니다.
+
+* 처음 8개(``seq = 0..7``): ``head``가 ``0→1→…→7→0``으로 한 바퀴 돌고, ``count = 8, dropped = 0``.
+* 다음 3개(``seq = 8, 9, 10``): 슬롯 ``0, 1, 2``를 덮어쓰고 ``head = 3, count = 8, dropped = 3, pushed = 11``.
+* 불변식 확인: ``head = 3 < 8``, ``count = 8 ≤ 8``, ``count + dropped = 8 + 3 = 11 = pushed``.
+* 가장 오래된 보존 레코드(``ageIdx = 0``): ``tail = (3 + 8 - 8) mod 8 = 3`` → 슬롯 ``3``(``seq = 3``).
+* 가장 최신 레코드(``ageIdx = 7``): ``(3 + 7) mod 8 = 2`` → 슬롯 ``2``(``seq = 10``).
+
+=== ``CRC-16-CCITT`` 계산과 변조 탐지
+
+``CRC-16/CCITT-FALSE``(다항식 ``0x1021``, 초기값 ``0xFFFF``, 입출력 반전 없음, 최종 XOR 없음)는 표준 체크 벡터 ``"123456789"``에 대해 항상 ``0x29B1``을 생성합니다. 이 테스트 벡터는 펌웨어(C99)와 PC 리플레이 도구(Python)의 엔디안·비트 순서 일치를 확인하는 필수 교차 검증 수단입니다.
+
+[source,c]
+----
+/* examples/rover_control.h 발췌: 비트 단위 CRC-16-CCITT (테이블 0 B) */
+static inline uint16_t rover_crc16_ccitt(const uint8_t *data, size_t len) {
+    uint16_t crc = 0xFFFFU;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= (uint16_t)((uint16_t)data[i] << 8);
+        for (int b = 0; b < 8; ++b) {
+            if ((crc & 0x8000U) != 0U) {
+                crc = (uint16_t)((crc << 1) ^ 0x1021U);
+            } else {
+                crc = (uint16_t)(crc << 1);
+            }
+        }
+    }
+    return crc;
+}
+----
+
+22바이트 페이로드 기준 연산량은 ``22 × 8 = 176``회 시프트/XOR이므로 ``RV32I`` 코어에서도 수십 마이크로초(``20 ms`` 제어 주기의 0.5% 미만)에 끝납니다. 플래시/SRAM이 여유로우면 256-엔트리 룩업 테이블(512 B)로 8배 가속할 수 있습니다.
+
+=== Python 사후 리플레이 검증기
+
+보드에서 UART나 메모리 덤프로 내려받은 바이너리 파일은 아래 Python 스크립트로 CRC와 ``seq`` 연속성을 검증한 뒤 ``viser`` 시각화나 CSV 분석으로 넘깁니다.
+
+[source,python]
+----
+import struct
+
+# 24 bytes: tick, x, y, yaw, pwmL, pwmR, mode, flags, lat, obs, seq, crc
+FMT = "<IhhhHHBBhHHH"
+
+def crc16_ccitt(data: bytes) -> int:
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return crc
+
+assert crc16_ccitt(b"123456789") == 0x29B1
+
+def verify_dump(blob: bytes):
+    assert len(blob) % 24 == 0
+    valid, bad_crc, gaps = [], 0, 0
+    prev_seq = None
+    for off in range(0, len(blob), 24):
+        rec = blob[off:off + 24]
+        fields = struct.unpack(FMT, rec)
+        if crc16_ccitt(rec[:22]) != fields[-1]:
+            bad_crc += 1
+            continue
+        seq = fields[-2]
+        if prev_seq is not None and seq != (prev_seq + 1) & 0xFFFF:
+            gaps += 1
+        prev_seq = seq
+        valid.append(fields)
+    return valid, bad_crc, gaps
+----
+
+=== 엣지 케이스와 주의점
+
+* **``ESTOP`` 직후 버퍼 동결(freeze)**: ``ESTOP`` 이후에도 매 틱 정지 레코드를 계속 덮어쓰면 수 초 뒤 **사고 직전 원인 레코드**가 밀려납니다. 실무 펌웨어에서는 ``ESTOP`` 진입 후 약 25틱(``0.5 s``)만 추가 기록하고 버퍼 쓰기를 동결(latch)합니다.
+* **구조체 ``sizeof`` 직접 전송 금지**: ``struct.unpack``과 C의 ``rover_bb_pack``이 서로 다른 패딩을 기대하면 CRC가 영원히 맞지 않습니다. 반드시 ``rover_put_le16``/``rover_put_le32``로 직렬화하고, 호스트 테스트(``test_rover_host.c``)에서 **``"123456789" &#45;> 0x29B1``** 및 단일 비트 반전 거부를 검증합니다.
+* **리플레이 도구에서 ``bad_crc`` 레코드 처리**: CRC 깨진 레코드를 0으로 채워 보간하면 존재하지 않는 ``PWM = 0`` 정지가 있는 것처럼 착각합니다. 반드시 ``bad_crc`` 건수를 별도로 보고하고 해당 구간을 시각적으로 결측(gap) 표시해야 합니다.
+
+=== 연습문제
+
+1. ``FMT = "<IhhhHHBBhHHH"``에서 ``pwm_l, pwm_r``가 음수(후진)일 때 ``struct.unpack``이 양수로 잘못 해석하지 않도록 포맷 문자를 어떻게 고쳐야 하는지 확인하고, 위 스크립트의 버그를 수정하십시오. (힌트: ``rover_control.h``의 ``int16_t`` 필드와 대조)
+2. 50 Hz 주행에서 사고 직전 ``10초``를 보존하고 ``ESTOP`` 후 ``0.5초``를 추가 기록한 뒤 동결하려 할 때 필요한 최소 2의 거듭제곱 슬롯 수와 정적 RAM 바이트 수를 구하십시오.
+3. 위 Lean 4의 ``RingMeta``에 ``frozen : Bool`` 필드를 추가해 ``frozen = true``이면 ``push``가 아무 상태도 바꾸지 않으며(``r.push = r``) 불변식이 보존됨을 증명하십시오.
+
+=== 이 장에서 확정한 것
+
+* 동적 할당과 블로킹이 없는 고정 크기 overwrite-oldest 링 버퍼를 설계하고, ``head < cap``, ``count ≤ cap``, ``pushed = count + dropped`` 불변식을 Lean 4로 증명했습니다.
+* 24바이트 리틀 엔디안 텔레메트리 레코드와 ``CRC-16-CCITT``(``0x1021``, init ``0xFFFF``, 체크 벡터 ``0x29B1``) 검증을 C99(``examples/rover_control.h``) 및 Python 리플레이로 연결했습니다.
+* ``ESTOP`` 이후 원인 레코드 소실을 막기 위한 버퍼 동결 규칙과 비트 반전 거부 테스트(``test_rover_host.c``)를 확정했습니다.

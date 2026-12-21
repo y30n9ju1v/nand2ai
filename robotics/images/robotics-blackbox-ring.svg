@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 340" font-family="KoPubWorldDotum, sans-serif">
+  <defs>
+    <marker id="arr-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
+    </marker>
+    <marker id="arr-g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#047857"/>
+    </marker>
+    <marker id="arr-c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#be123c"/>
+    </marker>
+  </defs>
+
+  <rect width="820" height="340" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="410" y="28" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0f172a">고정 크기 Lock-Free 블랙박스 링 버퍼 · CRC-16-CCITT 레코드 · 사후 리플레이 경로</text>
+
+  <!-- Section 1: Fixed-size Ring Buffer -->
+  <text x="44" y="56" font-size="11" font-weight="700" fill="#0f172a">1) 고정 크기 원형 링 버퍼 (N = 8 슬롯 예시, 동적 할당 없음 · head/tail 단조 인덱스 mod N)</text>
+
+  <!-- Slots 0..7 -->
+  <!-- Slot 0, 1: old/overwritten or empty -->
+  <rect x="44"  y="72" width="84" height="44" rx="5" fill="#e2e8f0" stroke="#64748b" stroke-width="1.2"/>
+  <text x="86"  y="90" text-anchor="middle" font-size="9" font-family="D2Coding, monospace" fill="#334155">slot [0]</text>
+  <text x="86"  y="105" text-anchor="middle" font-size="8.2" fill="#475569">덮어씀(drop)</text>
+
+  <rect x="136" y="72" width="84" height="44" rx="5" fill="#e0f2fe" stroke="#0369a1" stroke-width="1.4"/>
+  <text x="178" y="90" text-anchor="middle" font-size="9" font-weight="700" font-family="D2Coding, monospace" fill="#0c4a6e">slot [1]</text>
+  <text x="178" y="105" text-anchor="middle" font-size="8.2" fill="#075985">rec #9 (CRC ✓)</text>
+
+  <rect x="228" y="72" width="84" height="44" rx="5" fill="#e0f2fe" stroke="#0369a1" stroke-width="1.4"/>
+  <text x="270" y="90" text-anchor="middle" font-size="9" font-weight="700" font-family="D2Coding, monospace" fill="#0c4a6e">slot [2]</text>
+  <text x="270" y="105" text-anchor="middle" font-size="8.2" fill="#075985">rec #10 (CRC ✓)</text>
+
+  <rect x="320" y="72" width="84" height="44" rx="5" fill="#e0f2fe" stroke="#0369a1" stroke-width="1.4"/>
+  <text x="362" y="90" text-anchor="middle" font-size="9" font-weight="700" font-family="D2Coding, monospace" fill="#0c4a6e">slot [3]</text>
+  <text x="362" y="105" text-anchor="middle" font-size="8.2" fill="#075985">rec #11 (CRC ✓)</text>
+
+  <rect x="412" y="72" width="84" height="44" rx="5" fill="#fff1f2" stroke="#be123c" stroke-width="1.6"/>
+  <text x="454" y="90" text-anchor="middle" font-size="9" font-weight="700" font-family="D2Coding, monospace" fill="#881337">slot [4]</text>
+  <text x="454" y="105" text-anchor="middle" font-size="8.2" fill="#9f1239">ESTOP #12 ✓</text>
+
+  <rect x="504" y="72" width="84" height="44" rx="5" fill="#fef3c7" stroke="#b45309" stroke-width="1.4"/>
+  <text x="546" y="90" text-anchor="middle" font-size="9" font-weight="700" font-family="D2Coding, monospace" fill="#78350f">slot [5]</text>
+  <text x="546" y="105" text-anchor="middle" font-size="8.2" fill="#92400e">다음 쓰기(head)</text>
+
+  <rect x="596" y="72" width="84" height="44" rx="5" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.1"/>
+  <text x="638" y="90" text-anchor="middle" font-size="9" font-family="D2Coding, monospace" fill="#475569">slot [6]</text>
+  <text x="638" y="105" text-anchor="middle" font-size="8.2" fill="#64748b">유휴 슬롯</text>
+
+  <rect x="688" y="72" width="84" height="44" rx="5" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.1"/>
+  <text x="730" y="90" text-anchor="middle" font-size="9" font-family="D2Coding, monospace" fill="#475569">slot [7]</text>
+  <text x="730" y="105" text-anchor="middle" font-size="8.2" fill="#64748b">유휴 슬롯</text>
+
+  <!-- Wraparound arc from slot[7] back to slot[0] -->
+  <path d="M 772 94 C 798 94, 798 148, 410 148 C 20 148, 20 94, 42 94" fill="none" stroke="#64748b" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arr-b)"/>
+  <text x="410" y="160" text-anchor="middle" font-size="8.4" font-family="D2Coding, monospace" fill="#475569">idx = (idx + 1) mod N   (wraparound 시 항상 0 ≤ idx &lt; N)</text>
+
+  <!-- tail & head pointer callouts -->
+  <text x="178" y="132" text-anchor="middle" font-size="8.8" font-weight="700" fill="#047857">▲ tail (읽기)</text>
+  <text x="546" y="132" text-anchor="middle" font-size="8.8" font-weight="700" fill="#b45309">▲ head (쓰기)</text>
+
+  <!-- Section 2: 24-byte Record Layout with CRC-16-CCITT -->
+  <text x="44" y="190" font-size="11" font-weight="700" fill="#0f172a">2) 단일 텔레메트리 레코드 레이아웃 (24 바이트 고정 폭 · 리틀 엔디안 · CRC-16-CCITT 보호)</text>
+
+  <g font-family="D2Coding, monospace" text-anchor="middle">
+    <!-- tick_ms (4B) -->
+    <rect x="44" y="202" width="110" height="44" rx="4" fill="#ccfbf1" stroke="#0f766e" stroke-width="1.3"/>
+    <text x="99" y="220" font-size="9.4" font-weight="700" fill="#115e59">tick_ms</text>
+    <text x="99" y="236" font-size="8.2" fill="#0f766e">u32 (4 B)</text>
+
+    <!-- pose x,y,theta (6B) -->
+    <rect x="158" y="202" width="136" height="44" rx="4" fill="#e0f2fe" stroke="#0369a1" stroke-width="1.3"/>
+    <text x="226" y="220" font-size="9.4" font-weight="700" fill="#0c4a6e">x, y, yaw</text>
+    <text x="226" y="236" font-size="8.2" fill="#075985">i16×3 (6 B)</text>
+
+    <!-- pwmL, pwmR (4B) -->
+    <rect x="298" y="202" width="110" height="44" rx="4" fill="#fef3c7" stroke="#b45309" stroke-width="1.3"/>
+    <text x="353" y="220" font-size="9.4" font-weight="700" fill="#78350f">pwmL, pwmR</text>
+    <text x="353" y="236" font-size="8.2" fill="#92400e">i16×2 (4 B)</text>
+
+    <!-- mode, flags, err, obs (6B) -->
+    <rect x="412" y="202" width="150" height="44" rx="4" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.3"/>
+    <text x="487" y="220" font-size="9.4" font-weight="700" fill="#4c1d95">mode|flags|obs</text>
+    <text x="487" y="236" font-size="8.2" fill="#6d28d9">u8+u8+i16+u16 (6 B)</text>
+
+    <!-- seq (2B) -->
+    <rect x="566" y="202" width="76" height="44" rx="4" fill="#f1f5f9" stroke="#475569" stroke-width="1.3"/>
+    <text x="604" y="220" font-size="9.4" font-weight="700" fill="#0f172a">seq</text>
+    <text x="604" y="236" font-size="8.2" fill="#334155">u16 (2 B)</text>
+
+    <!-- crc16 (2B) -->
+    <rect x="646" y="202" width="126" height="44" rx="4" fill="#fff1f2" stroke="#be123c" stroke-width="1.6"/>
+    <text x="709" y="220" font-size="9.4" font-weight="700" fill="#881337">crc16_ccitt</text>
+    <text x="709" y="236" font-size="8.2" fill="#9f1239">u16 (2 B, 0x1021)</text>
+  </g>
+
+  <!-- Bracket showing CRC coverage over bytes 0..21 -->
+  <path d="M 44 252 L 44 258 L 642 258 L 642 252" fill="none" stroke="#be123c" stroke-width="1.2"/>
+  <text x="343" y="269" text-anchor="middle" font-size="8.4" fill="#9f1239">CRC-16 계산 대상 구간: payload 22 바이트 (offset 0..21, init = 0xFFFF)</text>
+
+  <!-- Section 3: Post-hoc Replay Path -->
+  <rect x="44" y="282" width="170" height="40" rx="6" fill="#0f172a"/>
+  <text x="129" y="306" text-anchor="middle" font-size="9.6" font-weight="700" fill="#f8fafc">50 Hz 제어 ISR (단일 생산자)</text>
+
+  <rect x="252" y="282" width="154" height="40" rx="6" fill="#e0f2fe" stroke="#0369a1" stroke-width="1.4"/>
+  <text x="329" y="306" text-anchor="middle" font-size="9.6" font-weight="700" fill="#0c4a6e">링 버퍼 덤프 (UART/파일)</text>
+
+  <rect x="444" y="282" width="144" height="40" rx="6" fill="#ecfdf5" stroke="#047857" stroke-width="1.4"/>
+  <text x="516" y="306" text-anchor="middle" font-size="9.6" font-weight="700" fill="#065f46">CRC-16 무결성 검증</text>
+
+  <rect x="626" y="282" width="146" height="40" rx="6" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.4"/>
+  <text x="699" y="306" text-anchor="middle" font-size="9.6" font-weight="700" fill="#4c1d95">사후 리플레이 / viser</text>
+
+  <line x1="214" y1="302" x2="250" y2="302" stroke="#334155" stroke-width="1.5" marker-end="url(#arr-b)"/>
+  <line x1="406" y1="302" x2="442" y2="302" stroke="#047857" stroke-width="1.5" marker-end="url(#arr-g)"/>
+  <line x1="588" y1="302" x2="624" y2="302" stroke="#334155" stroke-width="1.5" marker-end="url(#arr-b)"/>
+</svg>

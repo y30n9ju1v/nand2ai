@@ -1,0 +1,245 @@
+[[sw-ch10c-initfs]]
+== 읽기 전용 ``initfs`` / ``RAMDisk``와 런타임 앱 적재
+
+10장의 로더는 **단일 플랫 이미지**를 검증하고 적재하는 방법을 다루었습니다. 하지만 대화형 셸(<<sw-ch11-shell,11장>>)에서 ``run hello``, ``run bounce``, ``run npu_dot``, ``run tetris``처럼 여러 사용자 앱을 런타임에 골라 띄우려면 **여러 바이너리를 한 덩어리 메모리에 묶어 두고 이름으로 찾아 검증해 꺼내는 컨테이너**가 필요합니다. 이 장은 쓰기 권한이 필요 없는 초경량 읽기 전용 **``initfs``(``RAMDisk``)**의 바이너리 포맷, 경계·비중첩·체크섬 Lean 4 증명, 그리고 호스트에서도 그대로 검증 가능한 순수 C99 구현(``initfs_core.h``)을 완성합니다.
+
+=== 설계 원칙: 왜 쓰기 없는 정적 테이블인가
+
+제3권 서문에서 동적 저널링 파일 시스템과 블록 디스크 드라이버는 범위 밖으로 못 박았습니다. ``initfs``는 **부트 시점에 ROM/RAM 고정 영역에 통째로 올라간 읽기 전용 이미지**이므로 다음 네 가지 성질만으로 충분합니다.
+
+* **고정 슈퍼블록**: 매직 번호, 버전, 엔트리 수, 데이터 시작 오프셋, 전체 크기, 헤더 체크섬.
+* **4바이트 정렬**: ``RV32I`` 워드 로드 계약(``offset % 4 == 0``)을 모든 파일 시작 주소에 강제.
+* **엔트리 간 비중첩**: 두 파일의 페이로드 구간이 1바이트라도 겹치면 마운트(검증) 단계에서 거부.
+* **무결성 체크섬**: 헤더와 각 파일 페이로드에 32비트 FNV-1a 체크섬을 부여(룩업 테이블 불필요).
+
+=== ``initfs`` 온-메모리 바이너리 레이아웃
+
+전체 이미지는 리틀엔디언(little-endian) 바이트 배열이며, 슈퍼블록 24 B → 엔트리 테이블(``entry_count × 32 B``) → 정렬 패딩 → 파일 페이로드 영역 순서로 놓입니다.
+
+[source,text]
+----
++-----------------------------------------+  offset 0
+| initfs_super_t (24 B)                   |
+|   magic=0x5346324E ("N2FS"), version=1  |
+|   entry_count, data_offset, total_size  |
+|   header_crc (FNV-1a over header+table) |
++-----------------------------------------+  offset 24
+| initfs_entry_t[0] (32 B)                |
+|   name[16], offset, size, crc32, flags  |
++-----------------------------------------+  offset 56
+| ... (최대 INITFS_MAX_ENTRIES = 16개)    |
++-----------------------------------------+  offset data_offset (4B 정렬)
+| file[0] payload (size 바이트, 4B 패딩)  |
++-----------------------------------------+
+| file[1] payload ...                     |
++-----------------------------------------+  offset total_size (4B 정렬)
+----
+
+[cols="1.3,0.8,1.2,2.7",options="header"]
+|===
+| 필드 (슈퍼블록) | 크기 | 오프셋 | 의미 및 검사 조건
+| ``magic`` | 4 B | ``0`` | ``0x5346324E`` (리틀엔디언 ``"N2FS"``)
+| ``version`` | 4 B | ``4`` | ``1`` (미지원 버전 즉시 거부)
+| ``entry_count`` | 4 B | ``8`` | ``0 ≤ entry_count ≤ 16``
+| ``data_offset`` | 4 B | ``12`` | ``24 + 32 × entry_count ≤ data_offset ≤ total_size``
+| ``total_size`` | 4 B | ``16`` | ``total_size ≤ img_len``, ``total_size % 4 = 0``
+| ``header_crc`` | 4 B | ``20`` | 바이트 ``[0..20)`` + 엔트리 테이블 FNV-1a
+|===
+
+=== Lean 4 명세: 경계·비중첩·체크섬 건전성
+
+아래 Lean 4 모델은 ``initfs`` 이미지 검증기 ``validateInitfs``가 ``true``를 반환할 때 **모든 엔트리가 데이터 영역 안에 놓이고**, **쌍별 비중첩(``pairwiseDisjoint``)**이며, **모든 페이로드 체크섬이 일치**함을 증명합니다.
+
+[source,lean]
+----
+-- Sys/Initfs.lean
+namespace Nand2AI.Sys
+
+structure FsEntry where
+  offset : Nat
+  size   : Nat
+  crc    : Nat
+  deriving DecidableEq, Repr
+
+structure FsImage where
+  dataOffset : Nat
+  totalSize  : Nat
+  entries    : List FsEntry
+  deriving DecidableEq, Repr
+
+def entryInBounds (dataOff total : Nat) (e : FsEntry) : Bool :=
+  (e.offset % 4 == 0) &&
+  (dataOff ≤ e.offset) &&
+  (e.offset ≤ total) &&
+  (e.size ≤ total - e.offset)
+
+def entryDisjoint (a b : FsEntry) : Bool :=
+  (a.offset + a.size ≤ b.offset) || (b.offset + b.size ≤ a.offset)
+
+def disjointFromAll (e : FsEntry) : List FsEntry → Bool
+  | []      => true
+  | x :: xs => entryDisjoint e x && disjointFromAll e xs
+
+def allDisjoint : List FsEntry → Bool
+  | []      => true
+  | x :: xs => disjointFromAll x xs && allDisjoint xs
+
+def allCrcMatch (compute : FsEntry → Nat) (es : List FsEntry) : Bool :=
+  es.all (fun e => compute e == e.crc)
+
+def validateInitfs (img : FsImage) (compute : FsEntry → Nat) : Bool :=
+  (img.dataOffset % 4 == 0) &&
+  (img.totalSize % 4 == 0) &&
+  (img.dataOffset ≤ img.totalSize) &&
+  img.entries.all (entryInBounds img.dataOffset img.totalSize) &&
+  allDisjoint img.entries &&
+  allCrcMatch compute img.entries
+
+theorem entryInBounds_sound {dataOff total : Nat} {e : FsEntry}
+    (h : entryInBounds dataOff total e = true) :
+    e.offset % 4 = 0 ∧ dataOff ≤ e.offset ∧
+    e.offset + e.size ≤ total := by
+  unfold entryInBounds at h
+  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+  exact ⟨h.1.1.1, h.1.1.2, by omega⟩
+
+theorem entryDisjoint_sound {a b : FsEntry}
+    (h : entryDisjoint a b = true) :
+    a.offset + a.size ≤ b.offset ∨ b.offset + b.size ≤ a.offset := by
+  unfold entryDisjoint at h
+  simp only [Bool.or_eq_true, decide_eq_true_eq] at h
+  exact h
+
+theorem validateInitfs_bounds {img : FsImage} {f : FsEntry → Nat}
+    (h : validateInitfs img f = true) :
+    ∀ e ∈ img.entries, e.offset % 4 = 0 ∧
+      img.dataOffset ≤ e.offset ∧ e.offset + e.size ≤ img.totalSize := by
+  unfold validateInitfs at h
+  simp only [Bool.and_eq_true] at h
+  intro e hmem
+  exact entryInBounds_sound ((List.all_eq_true.mp h.1.1.2) e hmem)
+
+theorem validateInitfs_crc {img : FsImage} {f : FsEntry → Nat}
+    (h : validateInitfs img f = true) :
+    ∀ e ∈ img.entries, f e = e.crc := by
+  unfold validateInitfs allCrcMatch at h
+  simp only [Bool.and_eq_true] at h
+  intro e hmem
+  have hm := (List.all_eq_true.mp h.2) e hmem
+  exact eq_of_beq hm
+
+end Nand2AI.Sys
+----
+
+[NOTE]
+====
+*비중첩(``allDisjoint``) 검사가 중요한 이유*: 악의적으로 조작된 이미지가 ``hello``와 ``tetris``의 ``offset``을 같은 주소로 가리키게 하면, 로더가 ``hello`` 이름을 검증해 놓고 실제로는 다른 코드나 데이터를 실행·혼합하게 됩니다. 쌍별 비중첩과 이름 중복 거부는 이 별칭(aliasing) 공격을 마운트 시점에 원천 차단합니다.
+====
+
+=== 순수 C99 freestanding 구현 (``examples/initfs_core.h``)
+
+아래 헤더는 표준 라이브러리 의존성을 ``<stdint.h>``·``<stddef.h>`` 두 개로만 제한해 호스트(``gcc``/``clang``)와 ``RV32I`` 커널 양쪽에서 그대로 컴파일됩니다. 또한 엄격한 정렬 안전성을 위해 32비트 워드는 바이트 조합 함수 ``initfs_rd_u32``로 읽습니다.
+
+[source,c]
+----
+/* 핵심 발췌 — 전체 소스: books/nand2ai/sw/examples/initfs_core.h */
+#define INITFS_MAGIC        0x5346324Eu /* little-endian "N2FS" */
+#define INITFS_VERSION      1u
+#define INITFS_MAX_ENTRIES  16u
+#define INITFS_NAME_MAX     16u
+#define INITFS_SUPER_BYTES  24u
+#define INITFS_ENTRY_BYTES  32u
+
+static inline uint32_t initfs_fnv1a(const uint8_t *buf, uint32_t len) {
+    uint32_t h = 0x811C9DC5u;
+    for (uint32_t i = 0; i < len; i++) {
+        h ^= (uint32_t)buf[i];
+        h *= 0x01000193u;
+    }
+    return h;
+}
+
+static inline uint32_t initfs_header_crc(const uint8_t *img,
+                                         uint32_t entry_count) {
+    uint32_t h = 0x811C9DC5u;
+    for (uint32_t i = 0; i < 20u; i++) {          /* header_crc 이전 20B */
+        h ^= (uint32_t)img[i];
+        h *= 0x01000193u;
+    }
+    uint32_t tbl = entry_count * INITFS_ENTRY_BYTES;
+    for (uint32_t i = 0; i < tbl; i++) {          /* 엔트리 테이블 */
+        h ^= (uint32_t)img[INITFS_SUPER_BYTES + i];
+        h *= 0x01000193u;
+    }
+    return h;
+}
+----
+
+``initfs_validate``는 다음 6가지 검사를 순서대로 통과해야 ``INITFS_OK``(``0``)를 반환합니다.
+
+. **슈퍼블록 경계·매직·버전**: ``img != NULL``, ``img_len >= 24``, ``magic == INITFS_MAGIC``, ``version == 1``.
+. **정렬 및 테이블 상한**: ``entry_count <= 16``, ``data_offset % 4 == 0``, ``total_size % 4 == 0``, ``24 + entry_count * 32 <= data_offset <= total_size <= img_len``.
+. **헤더 체크섬**: ``initfs_header_crc(img, entry_count) == super.header_crc``.
+. **파일 이름 유효성·중복 방지**: 길이 1~15자, 16바이트 안 ``'\0'`` 종료, 앞선 엔트리와 이름 불일치.
+. **페이로드 경계·정렬·비중첩**: 뺄셈형 검사(``size <= total_size - offset``)와 쌍별 비중첩 검사.
+. **페이로드 무결성**: ``initfs_fnv1a(img + offset, size) == entry.crc32``.
+
+=== 오류 코드 표와 방어 동작
+
+[cols="1.7,0.7,3.6",options="header"]
+|===
+| 오류 코드 | 값 | 발생 조건 및 커널 대응
+| ``INITFS_OK`` | ``0`` | 모든 불변식 통과 — 파일 핸들 반환
+| ``INITFS_ERR_NULL`` | ``-1`` | 이미지 또는 출력 포인터가 ``NULL``
+| ``INITFS_ERR_MAGIC`` | ``-2`` | 매직이 ``"N2FS"``가 아님(잘못된 영역 마운트)
+| ``INITFS_ERR_VERSION`` | ``-3`` | 지원하지 않는 포맷 버전
+| ``INITFS_ERR_BOUNDS`` | ``-4`` | 슈퍼블록·테이블·페이로드가 경계를 이탈
+| ``INITFS_ERR_ALIGN`` | ``-5`` | ``data_offset``, ``total_size``, 엔트리 ``offset`` 비정렬
+| ``INITFS_ERR_OVERLAP`` | ``-6`` | 두 엔트리 페이로드 구간이 겹침
+| ``INITFS_ERR_CRC`` | ``-7`` | 헤더 또는 파일 페이로드 FNV-1a 불일치
+| ``INITFS_ERR_NAME`` | ``-8`` | 빈 이름, 미종료 문자열, 중복 파일 이름
+| ``INITFS_ERR_NOT_FOUND`` | ``-9`` | 요청한 이름의 파일 없음
+| ``INITFS_ERR_TOO_MANY`` | ``-10`` | ``entry_count > 16``
+|===
+
+=== 셸과 로더의 런타임 연동 흐름
+
+``initfs_find``가 ``INITFS_OK``를 돌려주면 셸은 ``out.data``와 ``out.size``를 그대로 <<sw-ch10-loader,10장>>의 로더에 넘깁니다.
+
+[source,text]
+----
+shell: "run tetris"
+  -> initfs_find(RAMDISK_BASE, RAMDISK_LEN, "tetris", &file)
+  -> check (file.flags & INITFS_FLAG_EXEC) != 0
+  -> loader_validate_and_copy(file.data, file.size, userRegion)
+  -> spawnTask + buildUserFrame(entry, userSp)
+  -> mret
+----
+
+=== 호스트 단위 테스트 (``examples/test_initfs_host.c``)
+
+``books/nand2ai/sw/examples/``에서 ``make test-initfs``를 실행하면 ``cc -O2 -Wall -Wextra -Werror``로 빌드해 정상 이미지 조회, 매직 손상, 버전 불일치, 경계 이탈, 비정렬, 페이로드 중첩, 헤더/데이터 1비트 뒤집힘, 중복 이름, 존재하지 않는 파일, ``entry_count`` 초과까지 모두 검증합니다.
+
+[source,bash]
+----
+cd books/nand2ai/sw/examples
+make test-initfs
+# 기대 출력: ALL 9 INITFS HOST TESTS PASSED
+----
+
+[IMPORTANT]
+====
+*FNV-1a의 한계*: FNV-1a 32비트는 우발적 비트 손상·절단·잘못된 오프셋을 빠르게 잡는 용도이며, 악의적 위조를 막는 암호학적 해시(SHA-256)나 서명 검증을 대체하지 않습니다. 외부 입력 이미지를 받는 시스템에서는 부트로더 단계에서 별도 서명 검증을 추가해야 합니다.
+====
+
+=== 연습 문제
+
+. ``examples/initfs_core.h``의 ``entry_count <= 16`` 제한에서 쌍별 비중첩 검사 횟수 최댓값(``n(n-1)/2``)을 구하고, ``50 MHz`` ``RV32I``에서 이 검사가 <<sw-ch06c-stack-irq,6c장>>의 WCIL에 끼치는 영향을 분석하세요.
+. ``app_hello.bin``, ``app_bounce.bin``, ``app_npu_dot.bin``, ``app_tetris.bin`` 4개를 입력으로 받아 ``N2FS`` ``RAMDisk`` 이미지를 생성하는 Python 패커 스크립트 뼈대를 작성하세요(각 페이로드 4바이트 패딩 및 FNV-1a 계산 포함).
+. ``allDisjoint``가 ``true``일 때, 정렬된 리스트가 아닌 임의 순서의 엔트리 리스트에서도 ``entry[i]``와 ``entry[j]``(``i ≠ j``)가 서로소임을 증명하는 보조정리를 Lean 4로 스케치해 보세요.
+
+=== 이 장에서 확정한 것
+
+* 쓰기 없는 초경량 읽기 전용 컨테이너 **``initfs``(``N2FS``)**의 24 B 슈퍼블록·32 B 엔트리 테이블 포맷을 확정했습니다.
+* 경계·4바이트 정렬·비중첩·FNV-1a 체크섬 건전성을 Lean 4로 증명하고, 순수 C99 freestanding 구현(``initfs_core.h``)과 9개 호스트 단위 테스트(``test_initfs_host.c``)로 교차검증했습니다.
+* 셸 ``run <app>`` 명령이 검증된 ``initfs`` → 10장 로더 → 3b장 초기 ``TrapFrame``으로 이어지는 런타임 실행 파이프라인을 완성했습니다.

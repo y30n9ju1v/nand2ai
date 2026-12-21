@@ -1,17 +1,17 @@
 [[sw-ch10b-toolchain]]
 == 바이너리 검증과 도구체인 교차검증
 
-C 소스가 올바르다는 사실과 CPU가 그 바이너리를 실행할 수 있다는 사실은 다릅니다. 컴파일러는 ``-march``가 허용한 모든 명령을 선택하고, 링커는 재배치·스택·세그먼트 배치를 결정합니다. 이 장은 소스와 ``.hex`` 사이의 검증 경계를 명시합니다.
+C 소스가 올바르다는 사실과 CPU가 그 바이너리를 실행할 수 있다는 사실은 다릅니다. 컴파일러는 ``-march``가 허용한 모든 명령을 선택하고, 링커는 재배치·스택·세그먼트 배치를 결정합니다. 이 장은 C 소스에서 ``.hex`` 이미지와 RTL 실행 트레이스 사이의 **네 단계 검증 게이트**, **17종 ISA allowlist 증명**, **ELF·엔디언 계약**, **차등 실행 절차**를 명시합니다.
 
 === 네 단계 게이트
 
-[cols="1,2,3",options="header"]
+[cols="0.9,1.8,3.3",options="header"]
 |===
 | 게이트 | 도구 | 실패시키는 조건
-| ISA | ``objdump -d`` | CPU allowlist 밖의 opcode
+| ISA | ``objdump -d`` | CPU allowlist 밖의 opcode(예: ``AUIPC``, ``LBU``, ``SH``)
 | ELF | ``readelf -h -l -S`` | 잘못된 ABI, 겹치는/범위 밖 세그먼트
 | 재배치 | ``readelf -r`` | 최종 이미지에 미해결 relocation 존재
-| 실행 | Spike/QEMU 또는 자체 RTL | 참조 실행과 레지스터·메모리 트레이스 불일치
+| 실행 | Spike / QEMU 또는 자체 RTL | 참조 실행과 레지스터·메모리 트레이스 불일치
 |===
 
 === 교육용 17종 서브셋 검사
@@ -23,18 +23,181 @@ riscv64-unknown-elf-objdump -d app.elf > app.dis
 # AUIPC, LBU, SH, BLTU 등이 나오면 현재 17종 코어에서는 실행할 수 없다.
 ----
 
-문자열 grep만으로는 충분하지 않습니다. 별칭(``ret``, ``mv``, ``li``)을 실제 opcode로 정규화하고, ``custom-0``과 특권 명령을 별도 정책으로 분류해야 합니다.
+문자열 grep만으로는 충분하지 않습니다. 별칭(``ret``, ``mv``, ``li``)을 실제 opcode로 정규화하고, ``custom-0``과 특권 명령을 별도 정책으로 분류해야 합니다. 아래 표는 흔한 의사명령이 어떤 실제 명령으로 풀리는지 보여 줍니다.
+
+[cols="1.2,2.1,1.3,1.4",options="header"]
+|===
+| 의사명령 | 정규화된 실제 명령 | 17종 코어 | 비고
+| ``mv rd, rs`` | ``addi rd, rs, 0`` | 허용 | ``ADDI`` 사용
+| ``ret`` | ``jalr x0, x1, 0`` | 허용 | ``JALR`` 사용
+| ``li rd, big`` | ``lui`` + ``addi`` | 조건부 | 하위 12비트 부호 확인
+| ``la rd, sym`` | ``auipc`` + ``addi`` | **거부** | ``AUIPC`` 미지원 시 금지
+| ``seqz rd, rs`` | ``sltiu rd, rs, 1`` | **거부** | ``SLTIU`` 미지원 시 금지
+|===
+
+=== Lean 4 명세: ISA Allowlist와 ELF 세그먼트 게이트
+
+검증 게이트는 단순 셸 스크립트가 아니라 명시적 술어로 정의해야 누락이 없습니다. 아래 모델은 모든 디코딩된 opcode가 ``core17Allowlist``에 속하고, 모든 ``LOAD`` 세그먼트가 4바이트 정렬·서로소·RAM 범위 안에 들어옴을 판정합니다.
+
+[source,lean]
+----
+-- Sys/BinaryGate.lean
+namespace Nand2AI.Sys
+
+inductive OpClass where
+  | base17 (name : String)
+  | custom0 (funct3 : Nat)
+  | privCsr
+  | unsupported (name : String)
+  deriving DecidableEq, Repr
+
+def isAllowedOp : OpClass → Bool
+  | .base17 _      => true
+  | .custom0 f3    => f3 ≤ 4
+  | .privCsr       => true
+  | .unsupported _ => false
+
+def gateIsa (ops : List OpClass) : Bool :=
+  ops.all isAllowedOp
+
+theorem gateIsa_sound {ops : List OpClass} (h : gateIsa ops = true) :
+    ∀ op ∈ ops, isAllowedOp op = true := by
+  intro op hmem
+  exact (List.all_eq_true.mp h) op hmem
+
+theorem gateIsa_rejects_unsupported (pre post : List OpClass) (nm : String) :
+    gateIsa (pre ++ [.unsupported nm] ++ post) = false := by
+  unfold gateIsa
+  have hmem : OpClass.unsupported nm ∈ pre ++ [.unsupported nm] ++ post := by
+    simp
+  by_contra h
+  have ht : gateIsa (pre ++ [.unsupported nm] ++ post) = true := by
+    cases hb : gateIsa (pre ++ [.unsupported nm] ++ post) <;> simp_all
+  have hok := gateIsa_sound ht (.unsupported nm) hmem
+  simp [isAllowedOp] at hok
+
+structure LoadSeg where
+  vaddr  : Nat
+  filesz : Nat
+  memsz  : Nat
+  deriving DecidableEq, Repr
+
+def segValid (ramBase ramSize : Nat) (s : LoadSeg) : Bool :=
+  s.filesz ≤ s.memsz &&
+  s.vaddr % 4 == 0 &&
+  s.memsz % 4 == 0 &&
+  ramBase ≤ s.vaddr &&
+  s.vaddr + s.memsz ≤ ramBase + ramSize
+
+def segDisjoint (a b : LoadSeg) : Bool :=
+  (a.vaddr + a.memsz ≤ b.vaddr) || (b.vaddr + b.memsz ≤ a.vaddr)
+
+theorem segValid_filesz_le_memsz {rb rs : Nat} {s : LoadSeg}
+    (h : segValid rb rs s = true) : s.filesz ≤ s.memsz := by
+  unfold segValid at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+  exact h.1.1.1.1
+
+theorem segValid_no_overflow_end {rb rs : Nat} {s : LoadSeg}
+    (h : segValid rb rs s = true) : s.vaddr + s.memsz ≤ rb + rs := by
+  unfold segValid at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+  exact h.2
+
+end Nand2AI.Sys
+----
+
+=== 재배치 게이트와 링커 스크립트 계약
+
+최종 실행 파일에 미해결 재배치(relocation) 레코드가 하나라도 남아 있으면 플랫 로더는 심볼 주소를 채울 수 없어 조용히 ``0x00000000``으로 점프합니다. 아래 Lean 4 명세는 4단계 게이트를 하나의 합성 술어 ``allGatesPass``로 묶고, 모든 단계가 참이어야만 ``.hex`` 승인이 떨어짐을 보입니다.
+
+[source,lean]
+----
+namespace Nand2AI.Sys
+
+structure ElfHeader where
+  elfClass32   : Bool
+  littleEndian : Bool
+  machineRv    : Bool
+  entry        : Nat
+  relocCount   : Nat
+  deriving DecidableEq, Repr
+
+def gateElfHeader (h : ElfHeader) (ramBase ramSize : Nat) : Bool :=
+  h.elfClass32 && h.littleEndian && h.machineRv &&
+  (h.entry % 4 == 0) &&
+  (ramBase ≤ h.entry) && (h.entry < ramBase + ramSize)
+
+def gateReloc (h : ElfHeader) : Bool :=
+  h.relocCount == 0
+
+def allGatesPass (ops : List OpClass) (eh : ElfHeader)
+    (segs : List LoadSeg) (ramBase ramSize : Nat) (diffOk : Bool) : Bool :=
+  gateIsa ops &&
+  gateElfHeader eh ramBase ramSize &&
+  gateReloc eh &&
+  segs.all (segValid ramBase ramSize) &&
+  diffOk
+
+theorem allGatesPass_requires_zero_reloc {ops : List OpClass}
+    {eh : ElfHeader} {segs : List LoadSeg} {rb rs : Nat} {d : Bool}
+    (h : allGatesPass ops eh segs rb rs d = true) :
+    eh.relocCount = 0 := by
+  unfold allGatesPass gateReloc at h
+  simp only [Bool.and_eq_true, beq_iff_eq] at h
+  exact h.1.1.2
+
+theorem allGatesPass_requires_isa_ok {ops : List OpClass}
+    {eh : ElfHeader} {segs : List LoadSeg} {rb rs : Nat} {d : Bool}
+    (h : allGatesPass ops eh segs rb rs d = true) :
+    ∀ op ∈ ops, isAllowedOp op = true := by
+  unfold allGatesPass at h
+  simp only [Bool.and_eq_true] at h
+  exact gateIsa_sound h.1.1.1.1
+
+end Nand2AI.Sys
+----
+
+아래 표는 ``RV32I`` GCC 빌드 플래그가 네 단계 게이트 각각에 어떤 영향을 주는지 정리합니다.
+
+[cols="1.7,1.4,2.9",options="header"]
+|===
+| 컴파일러 / 링커 플래그 | 영향받는 게이트 | 누락 시 발생하는 실패
+| ``-march=rv32i -mabi=ilp32`` | ISA / ELF | ``M`` 확장(``mul``/``div``) 또는 ``C`` 압축 명령 유입
+| ``-ffreestanding -nostdlib`` | 재배치 | ``libc`` 호출 미해결 relocation 잔존
+| ``-fno-builtin`` | ISA | 구조체 복사에 ``memcpy`` 암묵 호출 생성
+| ``-T linker.ld`` (``ENTRY(_start)``) | ELF / 실행 | 사용자 RAM(``0x00100000``) 밖으로 배치
+|===
 
 === ELF 로더와 flat binary의 차이
 
 ``objcopy -O binary``는 주소 사이의 빈 공간을 패딩으로 만들고 ``NOBITS``인 ``.bss``를 파일에 싣지 않습니다. 따라서 ``.hex`` 변환기는 다음 계약을 알아야 합니다.
 
-* load address가 RAM 원점과 어떻게 대응하는가
-* ``.bss``는 누가 언제 0으로 만드는가
-* word 단위 ``$readmemh`` 텍스트와 CPU의 byte endianness가 어떻게 연결되는가
-* entry point가 실제로 ``_start``인지
+* load address가 RAM 원점(사용자 영역 ``0x00100000``)과 어떻게 대응하는가
+* ``.bss``(``memsz - filesz``)는 누가 언제 0으로 만드는가
+* word 단위 ``$readmemh`` 텍스트와 CPU의 byte endianness(little-endian)가 어떻게 연결되는가
+* entry point가 실제로 ``_start``인지(``.text.boot`` 우선 배치)
 
-=== 차등 실행
+아래 Python 검사 스크립트 뼈대는 ``.bin``을 리틀엔디언 32비트 워드로 변환하면서 정렬·최대 크기·엔디언을 동시에 확인합니다.
+
+[source,python]
+----
+import struct, sys
+
+MAX_APP_BYTES = 1024 * 1024  # 1 MB 사용자 RAM 한도
+
+def bin_to_hex(bin_path: str, hex_path: str) -> None:
+    data = open(bin_path, "rb").read()
+    assert len(data) <= MAX_APP_BYTES, f"image too large: {len(data)}"
+    pad = (-len(data)) % 4
+    data += b"\x00" * pad
+    words = struct.unpack("<" + "I" * (len(data) // 4), data)
+    with open(hex_path, "w", encoding="ascii") as out:
+        for w in words:
+            out.write(f"{w:08x}\n")
+----
+
+=== 차등 실행(Differential Testing)
 
 [source,text]
 ----
@@ -44,15 +207,31 @@ riscv64-unknown-elf-objdump -d app.elf > app.dis
   -> 첫 불일치 위치와 opcode 보고
 ----
 
-최종 화면만 비교하면 앞선 오류가 우연히 가려질 수 있습니다. 커밋 단위 비교는 첫 잘못된 명령에서 실패하므로 디버깅 범위를 크게 줄입니다.
+최종 화면만 비교하면 앞선 오류가 우연히 가려질 수 있습니다. 커밋 단위 비교는 첫 잘못된 명령에서 실패하므로 디버깅 범위를 크게 줄입니다. 아래 표는 흔한 불일치 패턴과 원인입니다.
+
+[cols="1.3,2.0,2.7",options="header"]
+|===
+| 첫 불일치 항목 | 전형적 원인 | 점검 위치
+| ``pc`` (부팅 0번) | 엔트리 포인트 오프셋 불일치 | 링커 ``ENTRY(_start)``, ``.text.boot`` 섹션
+| ``rd`` (로드 직후) | 바이트/워드 엔디언 뒤집힘 | ``struct.unpack('<I')`` vs ``'>I'``
+| ``rd`` (전역 변수) | ``.bss`` 미초기화 또는 크기 불일치 | ``pass:[__bss_start]``~``pass:[__bss_end]`` 심볼
+| ``x0`` ≠ ``0`` | 디코더/레지스터 파일 쓰기 누수 | RTL ``rd == 0`` 가드 조건
+| ``pc`` (분기 직후) | ``signed``/``unsigned`` 비교 혼동 | ``BLT`` vs ``BLTU`` opcode 게이트
+|===
 
 [IMPORTANT]
 ====
 현재 SDK 예제는 시스템 콜 ABI와 빌드 흐름을 설명하는 참조입니다. 전체 RV32I를 생성하는 GCC 출력이 17종 교육용 코어에서 그대로 실행된다는 보장은 이 네 게이트를 통과하기 전에는 성립하지 않습니다.
 ====
 
+=== 연습 문제
+
+. ``readelf -l`` 출력에서 ``LOAD`` 세그먼트가 3개(``s0``, ``s1``, ``s2``)일 때, 모든 쌍이 ``segDisjoint``임을 검사하는 재귀 함수 ``allSegsDisjoint``를 Lean 4로 작성해 보세요.
+. ``app_hello.elf``에서 컴파일러가 ``-O2`` 최적화로 문자열 복사를 바이트 루프(``lbu``/``sb``)로 바꾸면 어떤 게이트가 실패하는지 설명하고, 이를 피할 컴파일러 플래그나 워드 복사 방안을 제시하세요.
+. 차등 실행에서 ``trace A``와 ``trace B``가 처음 10,000명령 동안 완전히 같다가 ``ecall`` 직후 ``mepc``만 4만큼 어긋난다면, 어떤 계층의 버그일 가능성이 가장 높은지 근거와 함께 진단하세요.
+
 === 이 장에서 확정한 것
 
-* ISA·ELF·재배치·실행의 네 검증 게이트를 정의했습니다.
-* ``.hex``가 단순히 “컴파일된 C”가 아니라 링커·패딩·엔디언 계약의 결과임을 분리했습니다.
-* 참조 실행기와 RTL의 명령 단위 차등검증 절차를 제시했습니다.
+* ISA·ELF·재배치·실행의 네 검증 게이트를 정의하고, ``gateIsa_rejects_unsupported``와 ``segValid`` 성질을 Lean 4로 증명했습니다.
+* ``.hex``가 단순히 “컴파일된 C”가 아니라 링커·``.bss``·패딩·리틀엔디언 계약의 결과임을 분리했습니다.
+* 의사명령 정규화 표와 참조 실행기 ↔ RTL 명령 단위 차등검증 절차를 제시했습니다.

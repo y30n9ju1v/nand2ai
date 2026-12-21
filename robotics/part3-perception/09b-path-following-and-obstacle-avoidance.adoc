@@ -1,0 +1,230 @@
+[[rob-ch09b-path-following]]
+== 경로 추종(Pure Pursuit)과 장애물 제동 포락선
+
+9장의 NPU 정책은 이산 행동(``left | straight | right | brake``)을 선택해 회피 방향을 결정합니다. 그러나 실제 자율 주행에서는 **목표 웨이포인트 경로를 부드럽게 따라가면서**, 동시에 **전방 장애물까지 안전하게 멈출 수 있는 속도 상한**을 매 틱 수학적으로 강제해야 합니다. 이 장에서는 FPU 없이 동작하는 고정소수점 **Pure Pursuit 조향 곡률**과 **제동 거리 포락선(``safeStopDist ≤ obstacleDist``)**을 Lean 4로 증명하고 ``examples/rover_control.h``와 연결합니다.
+
+=== Pure Pursuit 기하학과 고정소수점 곡률
+
+Pure Pursuit 알고리즘은 로봇 중심으로부터 전방 주시 거리(lookahead distance) ``L_d``만큼 떨어진 경로 위의 목표점 ``(x_L, y_L)``을 잡습니다(로봇 좌표계 기준: ``+x`` 전방, ``+y`` 좌측). 현재 위치와 ``(x_L, y_L)``을 지나며 전방 축에 접하는 원호의 곡률 ``κ``는 다음과 같습니다.
+
+[stem]
+++++
+\kappa = \frac{2 y_L}{L_d^2}, \qquad
+v_L = v \left(1 - \frac{\kappa \cdot b}{2}\right), \qquad
+v_R = v \left(1 + \frac{\kappa \cdot b}{2}\right)
+++++
+
+여기서 ``b``는 바퀴 간격(``wheelBase = 200 mm``)입니다. 고정소수점 단위계에서는 ``y_L``과 ``L_d``를 밀리미터(``mm``) 정수로 두고, 곡률 ``κ``를 ``milli-1/m``(즉 ``10^{-3}\,\mathrm{m}^{-1}``) 정수로 계산합니다.
+
+[source,text]
+----
+kappa_milli = clamp((2 * y_L_mm * 1_000_000) / (L_d_mm * L_d_mm), -kappa_max, +kappa_max)
+----
+
+분모 ``L_d``가 작으면 작은 횡방향 오차에도 곡률이 폭주해 좌우로 흔들리고(hunting), 반대로 ``L_d``가 너무 크면 코너를 과도하게 안쪽으로 자릅니다(corner cutting). 탁상 로버에서는 보통 ``L_d = 350~600 mm``, ``κ_max = 2000``(최소 회전 반경 ``0.5 m``)을 사용합니다.
+
+=== 장애물 제동 포락선: 안전 정지 거리 모델
+
+로버가 현재 선속도 ``v``[mm/s]로 달리다 전방 ``d_obs``[mm] 지점에 장애물을 감지했을 때, 제어 지연 ``t_react``[ms]와 최대 감속도 ``a_max``[mm/s²], 그리고 안전 여유 ``m``[mm]를 고려한 **보수적 정지 거리 상한**은 다음과 같습니다.
+
+[stem]
+++++
+d_{\mathrm{stop}}(v)
+  = \left\lceil \frac{v \cdot t_{\mathrm{react}}}{1000} \right\rceil
+  + \left\lceil \frac{v^2}{2 a_{\mathrm{max}}} \right\rceil
+  + m
+++++
+
+핵심 설계 규칙은 단순합니다. **정수 내림(floor) 대신 올림(ceiling) 나눗셈**을 써서 반올림 오차가 언제나 안전한 방향(더 긴 정지 거리)으로 기울게 만들고, ``d_stop(v_cmd) ≤ d_obs``를 만족하는 속도 ``v_cmd``만 모터 제어기에 내려보냅니다.
+
+=== Lean 4 명세: 곡률 유계성과 안전 정지 불변식
+
+[source,lean]
+----
+-- Robotics/PathAndBrake.lean
+namespace Nand2AI.Robotics
+
+def clampInt (x lo hi : Int) : Int :=
+  if x < lo then lo else if x > hi then hi else x
+
+/-- Pure Pursuit 곡률 계산(단위: milli-1/m). Ld ≤ 0이면 안전값 0을 반환한다. -/
+def purePursuitKappa (latErrMm ldMm maxKappa : Int) : Int :=
+  if ldMm ≤ 0 ∨ maxKappa < 0 then 0
+  else
+    let num := 2 * latErrMm * 1000000
+    let den := ldMm * ldMm
+    clampInt (num / den) (-maxKappa) maxKappa
+
+/-- 조향 곡률 출력은 항상 [-maxKappa, maxKappa] 안에 머문다. -/
+theorem purePursuitKappa_bounded (latErrMm ldMm maxKappa : Int)
+    (hmax : 0 ≤ maxKappa) :
+    -maxKappa ≤ purePursuitKappa latErrMm ldMm maxKappa ∧
+    purePursuitKappa latErrMm ldMm maxKappa ≤ maxKappa := by
+  unfold purePursuitKappa
+  split
+  · omega
+  · dsimp only
+    unfold clampInt
+    split
+    · omega
+    · split <;> omega
+
+/-- 횡방향 오차가 0이면 조향 곡률도 반드시 0(직진)이다. -/
+theorem purePursuitKappa_zero_err (ldMm maxKappa : Int) (hmax : 0 ≤ maxKappa) :
+    purePursuitKappa 0 ldMm maxKappa = 0 := by
+  unfold purePursuitKappa
+  split
+  · rfl
+  · simp [clampInt]
+    split
+    · omega
+    · split <;> omega
+
+/-- 천장 나눗셈 ⌈a / b⌉ (b > 0 전제). -/
+def ceilDivNat (a b : Nat) : Nat :=
+  if b = 0 then 0 else (a + b - 1) / b
+
+/-- 보수적 안전 정지 거리 [mm]. -/
+def safeStopDistMm (vMms tReactMs aMaxMms2 marginMm : Nat) : Nat :=
+  ceilDivNat (vMms * tReactMs) 1000 +
+  ceilDivNat (vMms * vMms) (2 * aMaxMms2) +
+  marginMm
+
+/-- 속도가 0이면 안전 정지 거리는 항상 안전 여유(marginMm) 그 자체다. -/
+theorem safeStopDistMm_zero_vel (tReactMs aMaxMms2 marginMm : Nat) :
+    safeStopDistMm 0 tReactMs aMaxMms2 marginMm = marginMm := by
+  unfold safeStopDistMm ceilDivNat
+  cases ha : (2 * aMaxMms2 = 0) <;> simp [ha]
+
+/-- ceilDivNat는 분자 단조성을 만족한다. -/
+private theorem ceilDivNat_mono (a1 a2 b : Nat) (h : a1 ≤ a2) :
+    ceilDivNat a1 b ≤ ceilDivNat a2 b := by
+  unfold ceilDivNat
+  split
+  · exact Nat.le_refl 0
+  · exact Nat.div_le_div_right (by omega)
+
+/-- 정지 거리는 속도 v에 대해 단조 비감소한다. -/
+theorem safeStopDistMm_mono_vel (v1 v2 tReactMs aMaxMms2 marginMm : Nat)
+    (hle : v1 ≤ v2) :
+    safeStopDistMm v1 tReactMs aMaxMms2 marginMm ≤
+    safeStopDistMm v2 tReactMs aMaxMms2 marginMm := by
+  unfold safeStopDistMm
+  have h1 : v1 * tReactMs ≤ v2 * tReactMs := Nat.mul_le_mul_right _ hle
+  have h2 : v1 * v1 ≤ v2 * v2 := Nat.mul_le_mul hle hle
+  have hc1 := ceilDivNat_mono (v1 * tReactMs) (v2 * tReactMs) 1000 h1
+  have hc2 := ceilDivNat_mono (v1 * v1) (v2 * v2) (2 * aMaxMms2) h2
+  omega
+
+/-- 장애물 거리에 따른 안전 속도 필터(불변식 확인 후 불통과 시 즉시 0). -/
+def enforceStopEnvelope (vReq obsDist tReact aMax margin : Nat) : Nat :=
+  if safeStopDistMm vReq tReact aMax margin ≤ obsDist then vReq else 0
+
+/-- 안전 필터를 거친 명령 v'가 0이 아니면 반드시 정지 거리 ≤ 장애물 거리다. -/
+theorem enforceStopEnvelope_safe (vReq obsDist tReact aMax margin : Nat)
+    (hm : margin ≤ obsDist) :
+    safeStopDistMm (enforceStopEnvelope vReq obsDist tReact aMax margin)
+      tReact aMax margin ≤ obsDist := by
+  unfold enforceStopEnvelope
+  split
+  · assumption
+  · rw [safeStopDistMm_zero_vel]
+    exact hm
+
+end Nand2AI.Robotics
+----
+
+=== 웨이포인트 추종 및 제동 수치 추적
+
+``L_d = 500 mm``, ``κ_max = 2000``, ``b = 200 mm``, ``t_react = 100 ms``, ``a_max = 1000 mm/s²``, ``margin = 150 mm``, 요청 속도 ``v_req = 600 mm/s``로 S자 웨이포인트와 장애물 구간을 통과하는 6단계 스냅샷을 추적합니다.
+
+[cols="0.7,1.0,1.0,1.0,1.0,1.0,1.4",options="header"]
+|===
+| 단계 | ``y_L`` [mm] | ``κ`` [10⁻³/m] | ``d_obs`` [mm] | ``d_stop(600)`` | ``v_safe`` [mm/s] | ``(v_L, v_R)`` [mm/s]
+| 1 | ``0`` | ``0`` | ``1200`` | ``390`` | ``600`` | ``(600, 600)``
+| 2 | ``+100`` | ``+800`` | ``900`` | ``390`` | ``600`` | ``(552, 648)``
+| 3 | ``+200`` | ``+1600`` | ``520`` | ``390`` | ``600`` | ``(504, 696)``
+| 4 | ``+300`` | ``+2000*`` | ``350`` | ``390`` | **``540``** | ``(432, 648)``
+| 5 | ``+100`` | ``+800`` | ``220`` | ``390`` | **``286``** | ``(263, 308)``
+| 6 | ``+50`` | ``+400`` | ``130`` | ``390`` | **``0``** | ``(0, 0)`` (정지)
+|===
+
+표의 4단계에서 ``κ = 2·300·10⁶ / 500² = 2400``은 상한 ``2000``으로 클램프(``*``)됩니다. 또한 ``d_obs = 350 mm < d_stop(600) = 390 mm``이므로 ``v_safe``가 이진 탐색을 통해 ``540 mm/s``로 부드럽게 감속됩니다. 검산해 보면:
+
+* ``d_react(540) = ⌈540 × 100 / 1000⌉ = 54 mm``
+* ``d_brake(540) = ⌈540² / 2000⌉ = ⌈291600 / 2000⌉ = 146 mm``
+* ``d_stop(540) = 54 + 146 + 150 = 350 mm ≤ 350 mm`` (허용 최대 속도)
+* ``d_stop(541) = 55 + 147 + 150 = 352 mm > 350 mm`` (초과 → 거부)
+
+이처럼 **정수 올림 나눗셈 기반 이진 탐색**은 손계산에서 놓치기 쉬운 1~2 mm 경계까지 엄밀하게 잡아 줍니다.
+
+=== 속도별 안전 정지 거리 조견표
+
+펌웨어 파라미터 ``t_react = 100 ms, a_max = 1000 mm/s², margin = 150 mm``에서 계산한 보수적 정지 거리(올림 나눗셈 기준) 조견표입니다. 실무에서는 이 값을 디버그 HUD에 함께 띄워 제동 마진을 직관적으로 감시합니다.
+
+[cols="1.0,1.0,1.0,1.0,1.4",options="header"]
+|===
+| ``v`` [mm/s] | ``d_react`` [mm] | ``d_brake`` [mm] | ``d_stop`` [mm] | 적용 구간
+| ``100`` | ``10`` | ``5`` | ``165`` | 초저속 회피·도킹
+| ``200`` | ``20`` | ``20`` | ``190`` | ``DEGRADED`` 감속 주행
+| ``400`` | ``40`` | ``80`` | ``270`` | 좁은 통로·곡선
+| ``600`` | ``60`` | ``180`` | ``390`` | 기본 순항 속도
+| ``800`` | ``80`` | ``320`` | ``550`` | 개방 직선 구간
+|===
+
+=== 곡률 보존 바퀴 속도 Desaturation (C99)
+
+``v_safe``가 높고 곡률 ``κ``가 큰 코너에서는 바깥쪽 바퀴 명령 ``v_R``이 모터 최대 속도 ``v_max``를 넘길 수 있습니다. 한쪽 바퀴만 잘라 버리면 회전 반경이 커져 경로 밖으로 이탈하므로, 양쪽 바퀴를 동일 비율로 축소하는 **desaturation**을 적용합니다.
+
+[source,c]
+----
+static inline void rover_desaturate_wheels(int32_t *v_l,
+                                           int32_t *v_r,
+                                           int32_t v_max) {
+    int32_t al = (*v_l < 0) ? -*v_l : *v_l;
+    int32_t ar = (*v_r < 0) ? -*v_r : *v_r;
+    int32_t peak = (al > ar) ? al : ar;
+    if (peak > v_max && peak > 0) {
+        *v_l = (int32_t)(((int64_t)(*v_l) * v_max) / peak);
+        *v_r = (int32_t)(((int64_t)(*v_r) * v_max) / peak);
+    }
+}
+----
+
+``peak = max(|v_L|, |v_R|) > v_max``일 때 두 바퀴를 ``v_max / peak``로 동시에 스케일하면 **비율 ``v_L / v_R``(즉 곡률 ``κ``)이 정수 오차 범위 내에서 그대로 유지**됩니다.
+
+=== C99 펌웨어 구현과의 연결
+
+``examples/rover_control.h``는 위 Lean 4 계약과 동일한 수식을 **동적 메모리 할당 없는 C99 인라인 함수**로 제공합니다.
+
+[source,c]
+----
+/* examples/rover_control.h 발췌 */
+uint32_t v_safe = rover_clamp_speed_for_obstacle(
+    v_req_mms, obs_dist_mm, 100U, 1000U, 150U);
+
+int32_t kappa = rover_pure_pursuit_kappa(lat_err_mm, 500, 2000);
+/* v_L = v_safe * (1 - kappa * b / 2), v_R = v_safe * (1 + kappa * b / 2) */
+int32_t v_l = (int32_t)((int64_t)v_safe * (1000000 - (int64_t)kappa * 100) / 1000000);
+int32_t v_r = (int32_t)((int64_t)v_safe * (1000000 + (int64_t)kappa * 100) / 1000000);
+----
+
+``test_rover_host.c``의 ``test_pure_pursuit_and_braking_envelope``는 ``obs_dist_mm = 0..1200 mm`` 전 구간을 50 mm 간격으로 스윕하며 ``rover_safe_stop_dist_mm(v_safe) ≤ obs_dist_mm`` 불변식을 자동 검증합니다.
+
+=== 엣지 케이스와 NPU 정책과의 조합
+
+* **NPU와 안전 포락선의 권한 분리**: NPU가 높은 점수로 ``straight``를 선택했더라도(9장), 전방 거리 센서가 ``d_obs ≤ margin``을 보고하면 제동 포락선이 무조건 ``v_safe = 0``으로 덮어씁니다. AI는 **선호 방향**을 제안하고, 결정론적 안전 계층이 **허용 속도 상한**을 강제합니다.
+* **장애물 거리 센서 ``obs_dist_mm = 0`` 또는 무효값**: 통신 오류나 포화로 거리가 ``0``으로 들어오면 즉시 ``v_safe = 0``으로 정지하고, freshness 검사(<<rob-ch03b-sensors>>) 실패 시에는 ``ESTOP``으로 전이합니다.
+* **오른쪽/왼쪽 바퀴 속도 클램프와 곡률 보존**: ``v_safe``가 최대 속도에 가까울 때 ``v_R = v_safe(1 + κb/2)``가 ``v_max``를 넘으면, ``v_R``만 자를 경우 곡률이 왜곡됩니다. 대신 두 바퀴를 동일한 비율 ``v_max / max(|v_L|, |v_R|)``로 축소(desaturation)해야 조향 반경을 지킬 수 있습니다.
+
+=== 연습문제
+
+1. ``t_react = 100 ms, a_max = 1000 mm/s², margin = 150 mm``에서 ``obs_dist = 350 mm``일 때 ``v = 540 mm/s``와 ``v = 541 mm/s``의 ``d_stop``을 각각 계산해 ``540``이 정확한 최대 안전 속도임을 검증하십시오.
+2. ``rover_pure_pursuit_kappa``에서 ``lat_err_mm``가 일정한데 ``L_d``를 절반으로 줄이면 곡률 ``κ``는 몇 배가 되는지 구하고, 실제 주행에서 어떤 현상이 생기는지 설명하십시오.
+3. 위 Lean 4의 ``enforceStopEnvelope``는 불통과 시 바로 ``0``으로 떨어뜨립니다. ``v_safe = 0`` 대신 ``v_safe = min(vReq, v_bound)``를 반환하는 연속 감속 버전의 명세와 안전 불변식을 작성해 보십시오.
+
+=== 이 장에서 확정한 것
+
+* 고정소수점 Pure Pursuit 곡률 식과 유계성·영점(``y_L = 0 ⇒ κ = 0``) 정리를 Lean 4로 증명했습니다.
+* 천장 나눗셈 기반 안전 정지 거리 ``safeStopDistMm``의 단조성과 장애물 제동 포락선을 증명했습니다.
+* NPU 정책(방향 제안)과 결정론적 제동 포락선(속도 상한 강제)을 분리해 ``examples/rover_control.h``와 연결했습니다.

@@ -1,12 +1,19 @@
 [[sw-ch09b-async-protocol]]
 == GPU·HDMI·NPU를 묶는 공통 비동기 프로토콜
 
-7~9장의 장치는 실행 시간과 취소 능력이 다르지만, 커널이 관리해야 하는 뼈대는 같습니다. 요청은 제출되고, 큐에서 기다리고, 장치 소유권을 얻어 실행되며, 완료 또는 취소 배출 뒤에만 자원이 회수됩니다.
+7~9장의 장치는 실행 시간과 취소 능력이 다르지만, 커널이 관리해야 하는 뼈대는 같습니다. 요청은 제출되고, 큐에서 기다리고, 장치 소유권을 얻어 실행되며, 완료 또는 취소 배출 뒤에만 자원이 회수됩니다. 이 장은 세 가속기를 아우르는 **공통 상태 기계**, **세대 번호 기반 ABA 방어**, **유계 큐 역압력**, 그리고 C 드라이버 골격까지 하나로 통합합니다.
+
+[[fig-sw-async-accel-fsm]]
+.GPU · HDMI · NPU 공통 비동기 상태 기계(``Idle → Submitted → Running → Done / Cancelled / InDoubt``)
+image::sw-async-accel-fsm.svg[Idle, Submitted, Running, Done, Cancelled, InDoubt 상태 전이와 holdsDevice 및 canReap 불변식을 나타낸 다이어그램,width=96%,align=center]
 
 === 공통 작업 상태 기계
 
+먼저 최소 작업 단위 ``AsyncJob``의 취소·완료 규칙을 정의하고, ``running`` 상태에서 취소를 요청해도 즉시 회수(``canReap``)할 수 없음을 증명합니다.
+
 [source,lean]
 ----
+-- Driver/AsyncProtocol.lean
 namespace Nand2AI.Os
 
 inductive AsyncPhase where
@@ -14,25 +21,26 @@ inductive AsyncPhase where
   deriving DecidableEq, Repr
 
 structure AsyncJob where
-  id : Nat
-  owner : TaskId
-  phase : AsyncPhase
-  inputPinned : Bool
+  id           : Nat
+  owner        : TaskId
+  phase        : AsyncPhase
+  inputPinned  : Bool
   outputPinned : Bool
+  deriving DecidableEq, Repr
 
 def AsyncJob.canReap (j : AsyncJob) : Bool :=
   j.phase = .completed || j.phase = .failed
 
 def requestCancel (j : AsyncJob) : AsyncJob :=
   match j.phase with
-  | .queued => { j with phase := .failed }
+  | .queued  => { j with phase := .failed }
   | .running => { j with phase := .cancelRequested }
-  | _ => j
+  | _        => j
 
 def onHardwareDone (j : AsyncJob) : AsyncJob :=
   match j.phase with
   | .running | .cancelRequested => { j with phase := .completed }
-  | _ => j
+  | _                           => j
 
 theorem running_cancel_not_reapable (j : AsyncJob) (h : j.phase = .running) :
     (requestCancel j).canReap = false := by
@@ -41,35 +49,206 @@ theorem running_cancel_not_reapable (j : AsyncJob) (h : j.phase = .running) :
 end Nand2AI.Os
 ----
 
+=== 슬롯·세대 번호를 결합한 통합 상태 기계
+
+실제 드라이버 테이블은 고정 크기 슬롯 배열로 관리합니다. 위 그림의 6개 상태(``idle``·``submitted``·``running``·``done``·``cancelled``·``inDoubt``)와 ``(slot, gen)`` 핸들을 결합하면 **stale IRQ 차단**, **소유권 유지**, **DMA unpin 안전성**을 하나의 모듈에서 증명할 수 있습니다.
+
+[source,lean]
+----
+namespace Nand2AI.Os
+
+inductive AccelState where
+  | idle | submitted | running | done | cancelled | inDoubt
+  deriving DecidableEq, Repr
+
+def AccelState.holdsDevice : AccelState → Bool
+  | .running | .inDoubt => true
+  | _                   => false
+
+def AccelState.canReap : AccelState → Bool
+  | .done | .cancelled => true
+  | _                  => false
+
+structure JobHandle where
+  slot : Nat
+  gen  : Nat
+  deriving DecidableEq, Repr
+
+structure AccelSlot where
+  slot   : Nat
+  gen    : Nat
+  state  : AccelState
+  pinned : Bool
+  deriving DecidableEq, Repr
+
+def AccelSlot.safe (s : AccelSlot) : Prop :=
+  (s.state.holdsDevice = true → s.pinned = true) ∧
+  (s.state = .idle → s.pinned = false)
+
+def submitSlot (s : AccelSlot) : Option AccelSlot :=
+  if s.state = .idle then
+    some { s with state := .submitted, pinned := true }
+  else none
+
+def startSlot (s : AccelSlot) : Option AccelSlot :=
+  if s.state = .submitted then
+    some { s with state := .running }
+  else none
+
+def cancelSlot (s : AccelSlot) : AccelSlot :=
+  match s.state with
+  | .submitted => { s with state := .cancelled }
+  | .running   => { s with state := .inDoubt }
+  | _          => s
+
+def completeSlot (s : AccelSlot) (h : JobHandle) : AccelSlot :=
+  if h.slot = s.slot ∧ h.gen = s.gen then
+    match s.state with
+    | .running => { s with state := .done }
+    | .inDoubt => { s with state := .cancelled }
+    | _        => s
+  else s
+
+def reapSlot (s : AccelSlot) : Option AccelSlot :=
+  if s.state.canReap then
+    some { s with state := .idle, gen := s.gen + 1, pinned := false }
+  else none
+
+theorem stale_completion_ignored (s : AccelSlot) (h : JobHandle)
+    (hne : h.gen ≠ s.gen) : completeSlot s h = s := by
+  simp [completeSlot, hne]
+
+theorem cannot_reap_while_holding (s : AccelSlot)
+    (h : s.state.holdsDevice = true) : reapSlot s = none := by
+  cases hs : s.state <;> simp_all [AccelState.holdsDevice, reapSlot, AccelState.canReap]
+
+theorem cancel_preserves_safe (s : AccelSlot) (hs : s.safe) :
+    (cancelSlot s).safe := by
+  rcases hs with ⟨hh, hi⟩
+  cases hst : s.state <;>
+    simp_all [cancelSlot, AccelSlot.safe, AccelState.holdsDevice]
+
+theorem complete_preserves_safe (s : AccelSlot) (h : JobHandle) (hs : s.safe) :
+    (completeSlot s h).safe := by
+  unfold completeSlot
+  split
+  · cases hst : s.state <;>
+      simp_all [AccelSlot.safe, AccelState.holdsDevice]
+  · exact hs
+
+theorem reap_advances_gen {s s' : AccelSlot} (h : reapSlot s = some s') :
+    s'.gen = s.gen + 1 ∧ s'.state = .idle ∧ s'.pinned = false := by
+  unfold reapSlot at h
+  split at h
+  · injection h with hs'; subst hs'; exact ⟨rfl, rfl, rfl⟩
+  · cases h
+
+end Nand2AI.Os
+----
+
 === 장치별로 달라지는 정책
 
-[cols="1,2,2,2",options="header"]
+[cols="0.9,2.1,1.6,1.6",options="header"]
 |===
 | 장치 | 실행 중 취소 | 완료 신호 | 출력 공개 시점
-| GPU | 커널 경계에서 중단 가능 여부가 구현 의존 | fence/IRQ | fence 완료 뒤
+| GPU | 커널 경계에서 중단 가능 여부가 구현 의존 | fence / IRQ | fence 완료 뒤
 | HDMI | scanout 자체는 중단하지 않고 다음 swap을 취소 | vsync | vsync 원자적 교체 뒤
-| NPU | 현재 행렬 곱은 롤백 불가 | done/IRQ 또는 reset ack | 소유 작업이 취소되지 않았을 때만
+| NPU | 현재 행렬 곱은 롤백 불가(``inDoubt`` 필수) | done / IRQ 또는 reset ack | 소유 작업이 취소되지 않았을 때만
 |===
 
-공통 상태 기계가 장치 차이를 없애는 것은 아닙니다. 차이는 ``requestCancel``과 ``onHardwareDone`` 사이의 장치별 전이로 격리됩니다.
+공통 상태 기계가 장치 차이를 없애는 것은 아닙니다. 차이는 ``cancelSlot``과 ``completeSlot`` 사이의 장치별 배출(drain) 전략으로 격리됩니다.
 
-=== 식별자와 ABA 문제
+=== 식별자 추적표와 ABA 문제
 
 작업 ID를 짧은 정수로 재사용하면 오래된 완료 인터럽트가 새 작업을 완료시킬 수 있습니다. 큐 항목과 하드웨어 태그는 ``(slot, generation)`` 쌍을 사용해야 합니다.
 
-[source,text]
-----
-handle = { slot: 5, generation: 17 }
-complete(slot=5, generation=16) -> stale, 무시
-complete(slot=5, generation=17) -> 현재 작업 완료
-----
+[cols="0.7,1.4,1.3,1.2,1.6",options="header"]
+|===
+| 스텝 | 사건 | 슬롯 5 상태 | 현재 ``gen`` | 드라이버 판정
+| 1 | 작업 A 제출 | ``submitted`` | ``16`` | ``handle = (5, 16)`` 발급
+| 2 | A 실행 → 취소 | ``inDoubt`` | ``16`` | 배출 대기, 버퍼 pin 유지
+| 3 | A 배출 완료 IRQ | ``cancelled`` | ``16`` | ``(5, 16)`` 일치 → 수용
+| 4 | A 회수(``reap``) | ``idle`` | ``17`` | unpin, ``gen`` 증가
+| 5 | 작업 B 제출 | ``running`` | ``17`` | ``handle = (5, 17)`` 발급
+| 6 | 지연된 IRQ ``(5, 16)`` | ``running`` | ``17`` | ``gen`` 불일치 → **무시**
+|===
 
 === 역압력과 유계 큐
 
-무한 리스트 모델과 달리 실제 큐는 유한합니다. 가득 찬 큐에서 제출은 블록하거나 ``EAGAIN``을 반환해야 하며, 기존 항목을 덮어쓰면 안 됩니다. 이 정책은 메모리 사용량과 최악 응답시간을 함께 제한합니다.
+무한 리스트 모델과 달리 실제 큐는 유한합니다. 가득 찬 큐에서 제출은 블록하거나 ``EAGAIN``을 반환해야 하며, 기존 항목을 덮어쓰면 안 됩니다. 아래 정리는 정적 용량 ``cap``을 가진 큐가 ``push``·``pop`` 뒤에도 항상 길이를 넘지 않음을 보입니다.
+
+[source,lean]
+----
+namespace Nand2AI.Os
+
+structure BoundedAccelQ (α : Type) where
+  cap   : Nat
+  items : List α
+  hCap  : items.length ≤ cap
+
+def BoundedAccelQ.push {α : Type} (q : BoundedAccelQ α) (x : α) :
+    Option (BoundedAccelQ α) :=
+  if h : q.items.length < q.cap then
+    some { cap := q.cap
+         , items := q.items ++ [x]
+         , hCap := by simp; omega }
+  else none
+
+theorem push_full_rejected {α : Type} (q : BoundedAccelQ α) (x : α)
+    (hfull : q.items.length = q.cap) : q.push x = none := by
+  simp [BoundedAccelQ.push, hfull]
+
+def BoundedAccelQ.pop {α : Type} (q : BoundedAccelQ α) :
+    Option (α × BoundedAccelQ α) :=
+  match q.items, q.hCap with
+  | [], _ => none
+  | x :: xs, hc =>
+      some (x, { cap := q.cap
+               , items := xs
+               , hCap := by simp at hc; omega })
+
+end Nand2AI.Os
+----
+
+=== C99 핸들 검증과 완료 디스패처 스케치
+
+[source,c]
+----
+#define ACCEL_MAX_SLOTS 8
+#define ACCEL_IDLE      0
+#define ACCEL_SUBMITTED 1
+#define ACCEL_RUNNING   2
+#define ACCEL_DONE      3
+#define ACCEL_CANCELLED 4
+#define ACCEL_IN_DOUBT  5
+
+typedef struct { uint16_t slot; uint16_t gen; } accel_handle_t;
+typedef struct { uint16_t gen; uint8_t state; uint8_t pinned; } accel_slot_t;
+
+static inline int accel_on_irq(accel_slot_t tbl[ACCEL_MAX_SLOTS],
+                               accel_handle_t h) {
+    if (h.slot >= ACCEL_MAX_SLOTS) return -1;     /* 잘못된 슬롯 */
+    accel_slot_t *s = &tbl[h.slot];
+    if (s->gen != h.gen) return 0;                /* stale IRQ 무시 */
+    if (s->state == ACCEL_RUNNING) { s->state = ACCEL_DONE; return 1; }
+    if (s->state == ACCEL_IN_DOUBT) { s->state = ACCEL_CANCELLED; return 1; }
+    return 0;
+}
+----
+
+[NOTE]
+====
+*16비트 ``gen`` 오버플로*: 초당 1,000회 작업을 제출하면 16비트 ``gen``은 약 65초 만에 한 바퀴 돕니다. 실전 OS에서는 32비트 또는 64비트 ``gen``을 사용해 재사용 주기를 수개월~수백 년 이상으로 벌려 둡니다.
+====
+
+=== 연습 문제
+
+. ``submitSlot``과 ``startSlot``이 ``AccelSlot.safe``를 보존함을 Lean 4로 증명해 보세요.
+. ``reapSlot``이 ``done``과 ``cancelled`` 이외의 상태에서 항상 ``none``을 반환함을 증명하고, 그 정리가 DMA use-after-free를 어떻게 막는지 설명하세요.
+. GPU 제출 큐(깊이 8)가 가득 찼을 때 ``EAGAIN``을 반환하는 비차단 정책과 ``blockCurrent(EV_GPU_SPACE)`` 차단 정책의 장단점을 태스크 응답시간 관점에서 비교하세요.
 
 === 이 장에서 확정한 것
 
-* 세 가속기의 제출·실행·취소·완료·회수를 공통 상태 기계로 묶었습니다.
-* 취소 요청과 자원 회수가 같은 사건이 아님을 정리로 고정했습니다.
-* generation handle과 유계 큐로 stale completion과 무한 메모리 증가를 차단했습니다.
+* 세 가속기의 제출·실행·취소·배출·완료·회수를 통합 상태 기계 ``AccelState``로 묶었습니다.
+* ``holdsDevice = {running, inDoubt}``와 ``canReap = {done, cancelled}``를 분리하고, ``inDoubt`` 동안에는 회수와 unpin이 불가능함을 증명했습니다.
+* ``(slot, gen)`` 핸들로 stale IRQ를 차단하고, ``BoundedAccelQ``로 유계 큐 역압력을 보장했습니다.

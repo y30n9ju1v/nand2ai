@@ -1,30 +1,37 @@
 [[sw-ch04b-lifecycle]]
 == 태스크 생명주기와 모든 큐에 걸친 유일성
 
-4장의 공정성 정리는 고정된 준비 큐를 순회할 때 강력하지만, 실제 태스크는 잠들고 깨어나며 종료됩니다. 이 장은 ``ready``·``running``·``blocked``·``exited`` 전이를 추가하고, PID 하나가 두 장소에 동시에 나타나지 않는다는 전역 불변식을 세웁니다.
+4장의 공정성 정리는 고정된 준비 큐를 순회할 때 강력하지만, 실제 태스크는 잠들고 깨어나며 종료됩니다. 이 장은 ``ready``·``running``·``blocked``·``exited`` 전이를 추가하고, **PID 하나가 두 장소에 동시에 나타나지 않는다**는 전역 불변식(``KernelQueues.WellFormed``)을 모든 전이 연산에 대해 증명합니다.
 
-=== 상태 전이
+[[fig-sw-task-lifecycle]]
+.태스크 생명주기 상태 전이와 ``current`` · ``ready`` · ``blocked`` · ``exited`` 전역 PID 유일성
+image::sw-task-lifecycle.svg[Ready, Running, Blocked, Exited 네 상태 사이의 전이와 네 큐에 걸친 PID Nodup 불변식 다이어그램,width=96%,align=center]
+
+=== 상태 전이와 전역 큐 구조
 
 [source,text]
 ----
 spawn -> READY -> RUNNING -> READY       quantum 만료
                     |  \-> BLOCKED       I/O 또는 fence 대기
                     |       \-> READY    wake(event)
-                    \-----> EXITED        exit/fault
+                    \-----> EXITED       exit / fault
 ----
 
 [source,lean]
 ----
+-- Os/Lifecycle.lean
 namespace Nand2AI.Os
 
-inductive TaskStatus where | ready | running | blocked | exited
+inductive TaskStatus where
+  | ready | running | blocked | exited
   deriving DecidableEq, Repr
 
 structure KernelQueues where
   current : Option TaskId
-  ready : List TaskId
-  blocked : List (TaskId × Nat)  -- pid, 기다리는 event id
-  exited : List TaskId
+  ready   : List TaskId
+  blocked : List (TaskId × Nat)  -- (pid, 기다리는 event id)
+  exited  : List TaskId
+  deriving DecidableEq, Repr
 
 def KernelQueues.allPids (q : KernelQueues) : List TaskId :=
   q.current.toList ++ q.ready ++ q.blocked.map Prod.fst ++ q.exited
@@ -32,13 +39,39 @@ def KernelQueues.allPids (q : KernelQueues) : List TaskId :=
 def KernelQueues.WellFormed (q : KernelQueues) : Prop :=
   q.allPids.Nodup
 
+def emptyQueues : KernelQueues :=
+  { current := none, ready := [], blocked := [], exited := [] }
+
+theorem emptyQueues_wf : emptyQueues.WellFormed := by
+  simp [emptyQueues, KernelQueues.WellFormed, KernelQueues.allPids]
+
+def spawnTask (q : KernelQueues) (pid : TaskId) : Option KernelQueues :=
+  if pid ∈ q.allPids then none
+  else some { q with ready := q.ready ++ [pid] }
+
+def dispatchNext (q : KernelQueues) : KernelQueues :=
+  match q.current, q.ready with
+  | none, next :: rest => { q with current := some next, ready := rest }
+  | _, _               => q
+
+def preemptCurrent (q : KernelQueues) : KernelQueues :=
+  match q.current, q.ready with
+  | some cur, next :: rest =>
+      { q with current := some next, ready := rest ++ [cur] }
+  | _, _ => q
+
 def blockCurrent (q : KernelQueues) (event : Nat) : KernelQueues :=
   match q.current with
-  | none => q
+  | none     => q
   | some pid => { q with current := none, blocked := q.blocked ++ [(pid, event)] }
 
+def exitCurrent (q : KernelQueues) : KernelQueues :=
+  match q.current with
+  | none     => q
+  | some pid => { q with current := none, exited := q.exited ++ [pid] }
+
 def wakeEvent (q : KernelQueues) (event : Nat) : KernelQueues :=
-  let waking := q.blocked.filter (fun p => p.2 = event)
+  let waking   := q.blocked.filter (fun p => p.2 = event)
   let sleeping := q.blocked.filter (fun p => p.2 ≠ event)
   { q with ready := q.ready ++ waking.map Prod.fst, blocked := sleeping }
 
@@ -46,6 +79,105 @@ end Nand2AI.Os
 ----
 
 ``unblock(pid)``처럼 PID만 받는 API는 존재하지 않는 PID를 삽입하거나 같은 PID를 두 번 깨울 수 있습니다. ``wakeEvent``는 기존 ``blocked`` 목록에서 원소를 **이동**시키므로 새로운 PID를 만들어내지 않습니다.
+
+=== 전역 ``Nodup`` 보존 정리
+
+``blockCurrent``·``exitCurrent``·``dispatchNext``·``preemptCurrent``는 모두 ``allPids``의 **순열(permutation)**입니다. 순열은 ``Nodup``을 보존하므로, 각 전이가 ``allPids``의 순열임을 보이면 전역 PID 유일성이 따라옵니다. ``wakeEvent``는 ``blocked``를 ``waking``과 ``sleeping`` 두 리스트로 분할(``partition``)한 뒤 ``ready`` 뒤에 붙이므로 역시 순열입니다.
+
+[source,lean]
+----
+namespace Nand2AI.Os
+
+theorem blockCurrent_perm (q : KernelQueues) (ev : Nat) :
+    (blockCurrent q ev).allPids.Perm q.allPids := by
+  cases hc : q.current with
+  | none => simp [blockCurrent, hc]
+  | some pid =>
+    simp only [blockCurrent, hc, KernelQueues.allPids,
+               Option.toList_none, Option.toList_some,
+               List.nil_append, List.map_append, List.map_cons, List.map_nil]
+    have h1 : (q.ready ++ q.blocked.map Prod.fst) ++ [pid] ~
+              [pid] ++ (q.ready ++ q.blocked.map Prod.fst) :=
+      List.perm_append_comm
+    simpa [List.append_assoc] using List.Perm.append_right q.exited h1
+
+theorem blockCurrent_wf (q : KernelQueues) (ev : Nat) (h : q.WellFormed) :
+    (blockCurrent q ev).WellFormed :=
+  (blockCurrent_perm q ev).nodup_iff.mpr h
+
+theorem exitCurrent_perm (q : KernelQueues) :
+    (exitCurrent q).allPids.Perm q.allPids := by
+  cases hc : q.current with
+  | none => simp [exitCurrent, hc]
+  | some pid =>
+    simp only [exitCurrent, hc, KernelQueues.allPids,
+               Option.toList_none, Option.toList_some, List.nil_append]
+    have h1 : (q.ready ++ q.blocked.map Prod.fst ++ q.exited) ++ [pid] ~
+              [pid] ++ (q.ready ++ q.blocked.map Prod.fst ++ q.exited) :=
+      List.perm_append_comm
+    simpa [List.append_assoc] using h1
+
+theorem exitCurrent_wf (q : KernelQueues) (h : q.WellFormed) :
+    (exitCurrent q).WellFormed :=
+  (exitCurrent_perm q).nodup_iff.mpr h
+
+theorem spawnTask_rejects_dup (q : KernelQueues) (pid : TaskId)
+    (h : pid ∈ q.allPids) : spawnTask q pid = none := by
+  simp [spawnTask, h]
+
+theorem filter_partition_perm (xs : List (TaskId × Nat)) (ev : Nat) :
+    ((xs.filter (fun p => p.2 = ev)).map Prod.fst ++
+     (xs.filter (fun p => p.2 ≠ ev)).map Prod.fst).Perm (xs.map Prod.fst) := by
+  induction xs with
+  | nil => simp
+  | cons x xs ih =>
+    by_cases h : x.2 = ev
+    · simp only [List.filter_cons, h, decide_true, ↓reduceIte,
+                 ne_eq, not_true_eq_false, decide_false,
+                 List.map_cons, List.cons_append]
+      exact List.Perm.cons x.1 ih
+    · have hne : x.2 ≠ ev := h
+      simp only [List.filter_cons, h, decide_false, ↓reduceIte,
+                 hne, decide_true, List.map_cons]
+      have hswap :
+          ((xs.filter (fun p => p.2 = ev)).map Prod.fst) ++
+          (x.1 :: (xs.filter (fun p => p.2 ≠ ev)).map Prod.fst) ~
+          x.1 :: (((xs.filter (fun p => p.2 = ev)).map Prod.fst) ++
+                  (xs.filter (fun p => p.2 ≠ ev)).map Prod.fst) :=
+        List.perm_middle
+      exact hswap.trans (List.Perm.cons x.1 ih)
+
+theorem wakeEvent_wf (q : KernelQueues) (ev : Nat) (h : q.WellFormed) :
+    (wakeEvent q ev).WellFormed := by
+  unfold KernelQueues.WellFormed KernelQueues.allPids wakeEvent at *
+  have hp :
+      q.current.toList ++
+        (q.ready ++ (q.blocked.filter (fun p => p.2 = ev)).map Prod.fst) ++
+        (q.blocked.filter (fun p => p.2 ≠ ev)).map Prod.fst ++ q.exited ~
+      q.current.toList ++ q.ready ++ q.blocked.map Prod.fst ++ q.exited := by
+    have hmid := List.Perm.append_left (q.current.toList ++ q.ready)
+                   (filter_partition_perm q.blocked ev)
+    simpa [List.append_assoc] using List.Perm.append_right q.exited hmid
+  exact hp.nodup_iff.mpr h
+
+end Nand2AI.Os
+----
+
+=== 실행 추적표: 3개 태스크의 생성·대기·기상·종료
+
+아래 추적표는 태스크 ``1``, ``2``, ``3``이 GPU 완료 이벤트(``ev = 42``)를 사이에 두고 상태를 바꿀 때 매 스텝마다 ``allPids``가 길이 3의 ``Nodup``을 유지함을 보여 줍니다.
+
+[cols="0.7,1.4,0.8,1.1,1.3,0.9",options="header"]
+|===
+| 스텝 | 연산 | ``current`` | ``ready`` | ``blocked`` | ``exited``
+| 0 | ``spawn 1, 2, 3`` | ``none`` | ``[1,2,3]`` | ``[]`` | ``[]``
+| 1 | ``dispatchNext`` | ``some 1`` | ``[2,3]`` | ``[]`` | ``[]``
+| 2 | ``blockCurrent 42`` | ``none`` | ``[2,3]`` | ``[(1,42)]`` | ``[]``
+| 3 | ``dispatchNext`` | ``some 2`` | ``[3]`` | ``[(1,42)]`` | ``[]``
+| 4 | ``preemptCurrent`` | ``some 3`` | ``[2]`` | ``[(1,42)]`` | ``[]``
+| 5 | ``wakeEvent 42`` | ``some 3`` | ``[2,1]`` | ``[]`` | ``[]``
+| 6 | ``exitCurrent`` | ``none`` | ``[2,1]`` | ``[]`` | ``[3]``
+|===
 
 === 공정성 정리의 정확한 전제
 
@@ -56,24 +188,35 @@ end Nand2AI.Os
 * 커널 임계구역이 무한히 인터럽트를 막지 않는다.
 * 더 높은 우선순위 태스크가 CPU를 영구 점유하지 않는다.
 
-blocked 태스크는 CPU를 받지 않는 것이 올바르므로, 전체 태스크에 대한 무조건적 공정성은 목표가 아닙니다.
+``blocked`` 태스크는 CPU를 받지 않는 것이 올바르므로, 전체 태스크에 대한 무조건적 공정성은 목표가 아닙니다. 반대로 ``wakeEvent``가 한 번에 여러 태스크를 깨울 때(예: 브로드캐스트 ``ev``), 깨어난 순서는 ``blocked``에 들어간 FIFO 순서를 따르므로 "먼저 잠든 태스크가 먼저 준비 큐에 들어온다"는 약한 공정성도 보존됩니다.
 
-=== 종료와 자원 회수
+=== 종료와 자원 회수 순서
 
 ``exit``는 큐 이동 하나로 끝나지 않습니다. GPU/NPU fence, IPC 메시지, 힙 블록을 태스크 소유권 표에서 분리해야 합니다. 실행 중 NPU 작업은 즉시 회수하지 않고 9장의 ``inDoubt`` 목록으로 이동합니다.
 
-[cols="1,2",options="header"]
+[cols="1.5,2.5,2.0",options="header"]
 |===
-| 자원 | 종료 시 정책
-| CPU 문맥·커널 스택 | 즉시 회수 가능
-| 준비/대기 큐 항목 | 정확히 한 번 제거
-| GPU queued 명령 | 제출 전이면 취소
-| NPU running 명령 | 완료 인터럽트까지 ``inDoubt``
-| 사용자 메모리 | DMA 참조가 모두 끝난 뒤 회수
+| 자원 | 종료 시 정책 | 선행 조건
+| CPU 문맥·커널 스택 | 즉시 회수 가능 | ``current = none`` 전환 뒤
+| 준비/대기 큐 항목 | 정확히 한 번 제거 | ``WellFormed`` 불변식
+| GPU queued 명령 | 제출 전이면 즉시 취소 | 하드웨어 미접근 확인
+| NPU running 명령 | 완료 인터럽트까지 ``inDoubt`` | ``NPU_STAT = done`` / reset
+| 사용자 메모리 | DMA 참조가 0이 된 뒤 회수 | ``pinCount = 0`` 확인
 |===
+
+[WARNING]
+====
+*좀비(zombie) PID와 재사용 금지*: ``exited`` 리스트에 남은 PID를 즉시 ``spawnTask``로 재발급하면, 뒤늦게 도착한 이전 태스크의 완료 IRQ나 IPC 메시지가 새 태스크에 배달됩니다(ABA 문제). <<sw-ch09b-async-protocol,9b장>>의 ``(slot, generation)`` 기법과 동일하게 PID 재사용 전에는 반드시 부모 회수(reap)와 모든 비동기 자원 배출(``inDoubt = 0``)을 마쳐야 합니다.
+====
+
+=== 연습 문제
+
+. ``dispatchNext``와 ``preemptCurrent``가 ``KernelQueues.WellFormed``를 보존함을 ``List.Perm``을 써서 증명해 보세요.
+. ``wakeEvent``의 반대인 ``cancelBlocked(pid)``를 추가할 때, ``pid``가 ``blocked``에 없을 경우 아무 변화도 없는 멱등(idempotent) 연산임을 명세하고 ``WellFormed`` 보존을 확인하세요.
+. 커널 ``exitCurrent`` 직후 ``blocked`` 대기 큐에 있던 다른 태스크가 종료된 PID에게 IPC를 보내려 한다면 어떤 오류 코드(예: ``ESRCH`` / ``EPIPE``)를 돌려주고 깨워야 하는지 설계하세요.
 
 === 이 장에서 확정한 것
 
 * 공정성의 범위를 “계속 준비된 태스크”로 제한했습니다.
-* 현재 태스크를 포함한 모든 큐의 PID 유일성을 전역 불변식으로 정의했습니다.
-* wake-up을 삽입이 아닌 이동으로 모델링하고, 종료 시 비동기 자원의 회수 순서를 분리했습니다.
+* 현재 태스크를 포함한 네 큐의 PID 유일성을 ``KernelQueues.WellFormed``로 정의하고, ``blockCurrent``·``exitCurrent``·``wakeEvent``가 이를 보존함을 ``List.Perm``으로 증명했습니다.
+* wake-up을 삽입이 아닌 이동으로 모델링하고, 종료 시 비동기 자원의 회수 순서와 PID 재사용 금지 조건을 분리했습니다.

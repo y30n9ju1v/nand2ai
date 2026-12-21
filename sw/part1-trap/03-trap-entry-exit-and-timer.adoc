@@ -12,7 +12,7 @@
 -- Os/Trap.lean
 namespace Nand2AI.Os
 
-/-- 제1권 hw/와 동일한 x0 = 0 불변식 내장 레지스터 파일. -/
+/-- 제1권 hw-cpu/와 동일한 x0 = 0 불변식 내장 레지스터 파일. -/
 structure RegFile where
   regs  : BitVec 5 → BitVec 32
   hzero : regs 0#5 = 0#32

@@ -1,0 +1,249 @@
+[[sw-ch06c-stack-irq]]
+== 스택 가드(Canary)와 최악 인터럽트 지연(WCIL) 회계
+
+MMU가 없는 ``RV32I`` 마이크로커널에서는 가상 메모리 가드 페이지(guard page)로 스택 오버플로를 하드웨어 트랩할 수 없습니다. 커널 스택이 아래로 넘치면 곧바로 ``.bss`` 전역 큐 포인터나 이전 태스크의 ``TCB``를 조용히 덮어씁니다. 이 장은 **정적 스택 깊이 경계(``sp ≥ _stack_bottom``)**, **카나리(canary) 워드 검사**, 그리고 **최악 인터럽트 지연(Worst-Case Interrupt Latency, WCIL)** 예산을 Lean 4 불변식과 C99 검사기로 묶어 둡니다.
+
+=== MMU-less 커널 스택 레이아웃과 위험 구간
+
+제3권 메모리 맵(<<sw-ch01-contract,1장>>)에서 커널 RAM은 ``0x00000000``–``0x0000FFFF``(64 KB)입니다. 커널 스택은 높은 주소에서 낮은 주소로 자라며, 바닥에 **4워드(16바이트) 가드 카나리 대역**을 배치해 오버플로를 조기 감지합니다.
+
+[source,text]
+----
+0x0000FFF0  +-------------------------------+  <- _stack_top (16B 정렬)
+            | 일반 C 호출 프레임 (sp 감소)   |
+            | 트랩 프레임 128B (중첩 금지)   |
+0x0000E010  +-------------------------------+  <- _stack_bottom (사용 한계)
+0x0000E000  | Canary[0..3] = 0xDEADC0DE x 4 |  <- 가드 대역 (16B)
+0x0000DFFF  +-------------------------------+
+            | 커널 .bss / 전역 TCB / 큐      |  <- 침범 시 치명적 손상
+----
+
+[cols="1.3,1.3,1.5,1.9",options="header"]
+|===
+| 영역 | 주소 범위 | 크기 | 역할
+| 커널 스택 본체 | ``0x0000E010``–``0x0000FFF0`` | 8,160 B | 커널 C 프레임 + 128B ``TrapFrame``
+| 가드 카나리 대역 | ``0x0000E000``–``0x0000E00F`` | 16 B | 오버플로 탐지용 센티넬 4워드
+| 커널 ``.bss`` / ``TCB`` | ``0x0000E000`` 미만 | 가변 | 태스크 큐·드라이버 슬롯 테이블
+|===
+
+[IMPORTANT]
+====
+*카나리는 예방이 아니라 탐지다*: 단일 함수가 ``addi sp, sp, -4096``처럼 가드 대역(16 B)을 한 번에 건너뛰어 쓰면(stack clash) 카나리가 그대로 남아 있을 수 있습니다. 따라서 런타임 카나리 검사는 반드시 아래의 **정적 최대 깊이 증명(``maxDepth ≤ capacity``)**과 함께 써야 합니다.
+====
+
+=== Lean 4 명세: 정적 스택 깊이 경계와 카나리 불변식
+
+함수를 호출해 프레임을 ``frameBytes``만큼 내릴 때마다 ``sp``는 감소하고 사용 깊이는 증가합니다. 아래 ``StackState``는 ``sp = stackTop - depth`` 불변식을 유지하며, 호출 그래프의 정적 최대 깊이(``maxDepth``)가 ``capacity`` 이하이면 **어떤 실행 경로에서도 ``sp ≥ stackBottom``이 절대 깨지지 않음**을 증명합니다.
+
+[source,lean]
+----
+-- Os/StackGuard.lean
+namespace Nand2AI.Os
+
+def canaryMagic : Nat := 0xDEADC0DE
+
+structure StackState where
+  bottom   : Nat
+  top      : Nat
+  sp       : Nat
+  canaries : List Nat
+  deriving DecidableEq, Repr
+
+def StackState.capacity (s : StackState) : Nat := s.top - s.bottom
+
+def StackState.used (s : StackState) : Nat := s.top - s.sp
+
+def StackState.allCanariesIntact (s : StackState) : Prop :=
+  ∀ w ∈ s.canaries, w = canaryMagic
+
+def StackState.wf (s : StackState) : Prop :=
+  s.bottom ≤ s.sp ∧
+  s.sp ≤ s.top ∧
+  s.sp % 16 = 0 ∧
+  s.canaries.length > 0 ∧
+  s.allCanariesIntact
+
+/-- 프레임 할당(16B 정렬 양수) 전 정적 여유 공간 확인. -/
+def pushFrame (s : StackState) (frameBytes : Nat) : Option StackState :=
+  if h : frameBytes % 16 = 0 ∧ frameBytes ≤ s.sp - s.bottom then
+    some { s with sp := s.sp - frameBytes }
+  else none
+
+/-- 프레임 반환: top을 넘지 않도록 검사. -/
+def popFrame (s : StackState) (frameBytes : Nat) : Option StackState :=
+  if h : frameBytes % 16 = 0 ∧ s.sp + frameBytes ≤ s.top then
+    some { s with sp := s.sp + frameBytes }
+  else none
+
+theorem pushFrame_preserves_wf {s s' : StackState} {bytes : Nat}
+    (hw : s.wf) (h : pushFrame s bytes = some s') : s'.wf := by
+  unfold pushFrame at h
+  split at h
+  · rename_i hc
+    injection h with hs'
+    subst hs'
+    rcases hw with ⟨hlo, hhi, hal, hlen, hcan⟩
+    refine ⟨?_, ?_, ?_, hlen, hcan⟩ <;> omega
+  · cases h
+
+theorem popFrame_preserves_wf {s s' : StackState} {bytes : Nat}
+    (hw : s.wf) (h : popFrame s bytes = some s') : s'.wf := by
+  unfold popFrame at h
+  split at h
+  · rename_i hc
+    injection h with hs'
+    subst hs'
+    rcases hw with ⟨hlo, hhi, hal, hlen, hcan⟩
+    refine ⟨?_, ?_, ?_, hlen, hcan⟩ <;> omega
+  · cases h
+
+/-- 정적 최악 깊이 bound가 용량 이내면 스택 바닥 침범은 불가능. -/
+theorem static_depth_bound_safe (bottom top depth : Nat)
+    (hCap : depth ≤ top - bottom) :
+    bottom ≤ top - depth := by
+  omega
+
+/-- 재귀 없는 트랩 핸들러 깊이 + 호출 경로 깊이 합산 정리. -/
+theorem trap_plus_kernel_fits (bottom top trapBytes maxKernelBytes : Nat)
+    (hFit : trapBytes + maxKernelBytes ≤ top - bottom) :
+    bottom ≤ top - (trapBytes + maxKernelBytes) := by
+  omega
+
+end Nand2AI.Os
+----
+
+=== 커널 호출 경로별 정적 스택 예산표
+
+트랩 핸들러 내부에서 인터럽트 중첩이 금지(``MIE = 0``, <<sw-ch03-trap,3장>>)되므로, 최악 스택 깊이는 **``TrapFrame`` 128 B + 가장 깊은 커널 핸들러 경로**의 단순 합입니다.
+
+[cols="1.9,1.0,1.0,2.1",options="header"]
+|===
+| 호출 경로 | 프레임 합계 | 누적 깊이 | 비고
+| ``trap_entry`` (저장) | 128 B | 128 B | ``x1``–``x31`` + ``mepc``
+| ``trap_dispatch`` (디스패처) | 64 B | 192 B | ``mcause`` 분기 및 검증
+| ``syscall_gpu_submit`` | 96 B | 288 B | 사용자 포인터·정렬 검사 + 핀
+| ``syscall_npu_matmul`` | 128 B | 416 B | ``A``/``B``/``C`` 검증·스크래치 복사
+| ``sched_switch_next`` | 64 B | 480 B | 라운드 로빈 큐 회전
+| ``initfs_load_app`` (10c장) | 192 B | 672 B | 슈퍼블록·엔트리 검증(무재귀)
+|===
+
+최대 경로가 672 B(정렬 여유 포함 1 KB 미만)이므로 8,160 B 커널 스택에는 **12배 이상의 여유**가 남습니다.
+
+=== C99 런타임 카나리 검사기(freestanding)
+
+컨텍스트 스위치 직전과 부팅 완료 시점에 아래 함수를 호출합니다. 카나리 한 워드라도 깨졌다면 커널은 즉시 인터럽트를 끄고 패닉 정지(``fail-stop``)합니다.
+
+[source,c]
+----
+#include <stdint.h>
+#include <stdbool.h>
+
+#define STACK_CANARY_MAGIC 0xDEADC0DEU
+#define STACK_CANARY_WORDS 4u
+
+extern uint32_t _stack_guard_base[STACK_CANARY_WORDS];
+extern uint32_t _stack_bottom;
+extern uint32_t _stack_top;
+
+static inline void stack_guard_init(void) {
+    for (uint32_t i = 0; i < STACK_CANARY_WORDS; i++) {
+        _stack_guard_base[i] = STACK_CANARY_MAGIC;
+    }
+}
+
+static inline bool stack_guard_ok(uint32_t cur_sp) {
+    uint32_t lo = (uint32_t)(uintptr_t)&_stack_bottom;
+    uint32_t hi = (uint32_t)(uintptr_t)&_stack_top;
+    if (cur_sp < lo || cur_sp > hi) return false;   /* 경계 이탈 */
+    if ((cur_sp & 0xFu) != 0u) return false;        /* 16B 정렬 위반 */
+    for (uint32_t i = 0; i < STACK_CANARY_WORDS; i++) {
+        if (_stack_guard_base[i] != STACK_CANARY_MAGIC) return false;
+    }
+    return true;
+}
+----
+
+[WARNING]
+====
+*``volatile`` 읽기 고려*: 링크 타임 최적화(``-O2``/``-flto``)에서 컴파일러가 카나리 쓰기를 "읽히지 않는 죽은 저장"으로 판단해 지우거나 캐싱하지 않도록, 실제 펌웨어에서는 ``volatile uint32_t *``로 접근합니다.
+====
+
+=== 최악 인터럽트 지연(WCIL) 회계
+
+타이머 인터럽트나 NPU 완료 IRQ가 걸린 뒤 첫 핸들러 명령이 실제로 실행되기까지의 최악 시간(**WCIL**)은 세 항의 합입니다.
+
+[source,text]
+----
+WCIL = T_crit_max + T_instr_max + T_trap_entry
+----
+
+* **``T_crit_max``**: 커널이 ``MIE = 0``으로 막고 있는 가장 긴 임계구역의 사이클 수(예: 힙 병합, 큐 회전, ``ecall`` 복사 루프).
+* **``T_instr_max``**: 진행 중이던 현재 명령이 끝날 때까지 걸리는 최대 사이클 수(단일 사이클 교육용 코어에서는 1사이클, 메모리 대기 포함 시 최대 대기 사이클).
+* **``T_trap_entry``**: 하드웨어 트랩 진입 + ``trap_entry``에서 ``x1``–``x31`` 저장까지(32회 메모리 저장 ≈ 40사이클).
+
+이 식의 핵심 교훈은 명확합니다. **``MIE = 0`` 임계구역 안에 길이가 사용자 입력에 비례하는 루프(``O(len)``)를 두면 WCIL 상한이 무너집니다.** 아래 Lean 4 모델은 여러 임계구역 후보의 최댓값을 취해 WCIL 예산을 검증합니다.
+
+[source,lean]
+----
+namespace Nand2AI.Os
+
+def maxList : List Nat → Nat
+  | []      => 0
+  | x :: xs => Nat.max x (maxList xs)
+
+theorem mem_le_maxList {x : Nat} {xs : List Nat} (h : x ∈ xs) :
+    x ≤ maxList xs := by
+  induction xs with
+  | nil => cases h
+  | cons y ys ih =>
+    simp only [maxList]
+    cases h with
+    | head => exact Nat.le_max_left y (maxList ys)
+    | tail _ hm => exact Nat.le_trans (ih hm) (Nat.le_max_right y (maxList ys))
+
+structure WcilBudget where
+  critSections : List Nat
+  instrMax     : Nat
+  trapEntry    : Nat
+  deadline     : Nat
+  deriving DecidableEq, Repr
+
+def WcilBudget.wcil (b : WcilBudget) : Nat :=
+  maxList b.critSections + b.instrMax + b.trapEntry
+
+theorem any_crit_within_deadline (b : WcilBudget) (c : Nat)
+    (hmem : c ∈ b.critSections) (hfit : b.wcil ≤ b.deadline) :
+    c + b.instrMax + b.trapEntry ≤ b.deadline := by
+  have hle := mem_le_maxList hmem
+  unfold WcilBudget.wcil at hfit
+  omega
+
+end Nand2AI.Os
+----
+
+=== 임계구역별 WCIL 실측/추정 예산표 (``50 MHz`` 가정)
+
+[cols="1.8,1.0,1.2,2.0",options="header"]
+|===
+| 임계구역 (``MIE = 0``) | 최대 사이클 | 시간 (50 MHz) | 상한 근거
+| ``sched_tick`` (큐 회전) | 120 | 2.4 μs | 상수 시간 ``O(1)``
+| ``ipc_send`` (16B 고정) | 96 | 1.9 μs | 고정 크기 복사
+| ``heap_free`` + 병합 | 240 | 4.8 μs | 인접 2블록 병합 상한
+| ``gpu_submit`` (1개 큐잉) | 160 | 3.2 μs | 검증·핀·링 버퍼 기록
+| **``sys_write`` (잘못된 설계)** | ``4 × len`` | **비유계** | 큰 버퍼 시 타이머 지연
+| **``sys_write`` (64B 청크)** | 320 | 6.4 μs | 청크마다 선점 허용(``pin`` 유지)
+|===
+
+``T_instr_max = 8``, ``T_trap_entry = 44``를 더하면, 모든 임계구역이 bounded일 때 ``WCIL = 320 + 8 + 44 = 372``사이클(**7.44 μs**)로 닫힙니다. 이는 1 ms 타이머 틱의 0.74% 미만이며, 60 Hz ``vsync``(16.67 ms) 데드라인과도 압도적 여유가 있습니다.
+
+=== 연습 문제
+
+. 커널 스택에 2단계 중첩 인터럽트를 허용하면 ``trap_plus_kernel_fits``의 깊이 식이 어떻게 바뀌는지 적고, 왜 제3권 미니 커널이 중첩을 금지하는지 스택 용량과 WCIL 양쪽에서 설명하세요.
+. ``stack_guard_ok``에서 ``_stack_guard_base`` 4워드를 검사하기 직전에 ``cur_sp``가 이미 ``_stack_guard_base`` 아래로 내려가면 어떤 위험이 있는지 짚고, ``trap_entry``의 첫 5명령에서 ``sp``를 먼저 점검하는 어셈블리 가드를 설계하세요.
+. ``initfs_validate``(<<sw-ch10c-initfs,10c장>>)가 64 KB 파일의 CRC를 계산하는 동안 ``MIE = 0``을 유지하면 ``50 MHz``에서 WCIL이 얼마나 늘어나는지 추정하고, 이를 비임계구역으로 빼는 설계를 서술하세요.
+
+=== 이 장에서 확정한 것
+
+* MMU 없는 ``RV32I``에서 **정적 최대 깊이 경계**와 **4워드 카나리 검사기**를 결합해 스택 오버플로를 방어했습니다.
+* ``pushFrame``·``popFrame``이 정렬·경계·카나리 불변식 ``StackState.wf``를 보존함을 Lean 4로 증명했습니다.
+* ``WCIL = max(critSections) + instrMax + trapEntry`` 회계 모델과 ``any_crit_within_deadline`` 정리로, 비유계 ``MIE = 0`` 루프를 금지하는 정량 기준을 세웠습니다.

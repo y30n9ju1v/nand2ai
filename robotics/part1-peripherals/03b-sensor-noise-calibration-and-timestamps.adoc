@@ -1,12 +1,15 @@
 [[rob-ch03b-sensors]]
 == 센서 노이즈·캘리브레이션·타임스탬프
 
-센서 레지스터가 정상 응답한다고 해서 측정값이 참값과 같은 것은 아닙니다. 엔코더에는 누락 펄스와 wraparound가 있고, 자이로에는 영점 바이어스와 온도 drift가 있으며, 카메라 프레임은 제어 틱보다 늦게 도착합니다.
+센서 레지스터가 정상 응답한다고 해서 측정값이 참값과 같은 것은 아닙니다. 엔코더에는 누락 펄스와 wraparound가 있고, 자이로에는 영점 바이어스와 온도 drift가 있으며, 카메라 프레임은 제어 틱보다 늦게 도착합니다. 이 장에서는 3장의 MMIO 인터페이스가 반환한 원시 정수 값을 **물리적으로 신뢰할 수 있는 측정값**으로 정제하는 시간·보정·검증 계약을 Lean 4와 C99 코드로 확정합니다.
 
-=== 측정 모델
+=== 측정 모델과 ``capturedAt`` vs ``deliveredAt``
+
+제어 루프가 ``now = 1000 ms``에 샘플을 읽었을 때, 그 샘플의 측정 시각(``capturedAt``)과 버스 전달 시각(``deliveredAt``)은 서로 다릅니다. DMA 큐 대기나 인터럽트 지연이 끼어든 프레임을 ``deliveredAt`` 기준으로 처리하면, 제어기는 이미 지나간 장애물 위치에 반응하게 됩니다.
 
 [source,lean]
 ----
+-- Robotics/SensorCalibration.lean
 namespace Nand2AI.Robotics
 
 structure TimedSample where
@@ -18,6 +21,27 @@ structure TimedSample where
 def TimedSample.age (now : Nat) (s : TimedSample) : Nat := now - s.capturedAt
 def TimedSample.fresh (now maxAge : Nat) (s : TimedSample) : Prop := s.age now ≤ maxAge
 
+/-- 전달 시각이 더 늦더라도 측정 시각 기반 age는 항상 delivery 지연 이상이다. -/
+theorem age_ge_delivery_latency (now : Nat) (s : TimedSample)
+    (hord : s.capturedAt ≤ s.deliveredAt) (hnow : s.deliveredAt ≤ now) :
+    s.deliveredAt - s.capturedAt ≤ s.age now := by
+  unfold TimedSample.age
+  omega
+
+/-- max2에서도 오래된(stale) 프레임은 더 엄격한 max1(≤ max2)에서도 반드시 오래된 상태다. -/
+theorem stale_if_smaller_maxAge (now max1 max2 : Nat) (s : TimedSample)
+    (hle : max1 ≤ max2) (hstale : ¬ s.fresh now max2) :
+    ¬ s.fresh now max1 := by
+  unfold TimedSample.fresh at *
+  omega
+
+/-- 신선한 샘플은 더 넉넉한 maxAge 임계값에서도 항상 신선하다. -/
+theorem fresh_monotone (now max1 max2 : Nat) (s : TimedSample)
+    (hle : max1 ≤ max2) (hfresh : s.fresh now max1) :
+    s.fresh now max2 := by
+  unfold TimedSample.fresh at *
+  omega
+
 structure GyroCalibration where
   biasDeg10 : Int
   scaleNum : Int
@@ -27,14 +51,27 @@ structure GyroCalibration where
 def calibrateGyro (c : GyroCalibration) (raw : Int) : Int :=
   (raw - c.biasDeg10) * c.scaleNum / c.scaleDen
 
+/-- raw가 bias와 정확히 같으면 보정된 각속도는 항상 0이다. -/
+theorem calibrateGyro_at_bias (c : GyroCalibration) :
+    calibrateGyro c c.biasDeg10 = 0 := by
+  simp [calibrateGyro]
+
 end Nand2AI.Robotics
 ----
 
-``deliveredAt``이 아니라 ``capturedAt``을 사용해야 합니다. DMA와 큐 대기 시간이 긴 프레임을 현재 시각의 측정처럼 사용하면 제어기는 이미 지나간 장애물 위치에 반응합니다.
+``deliveredAt``이 아니라 ``capturedAt``을 사용해야 합니다. 아래 표는 2륜 로버의 세 가지 센서에 대한 전형적인 지연·노이즈·임계값 예산을 정리한 것입니다.
 
-=== 엔코더 wraparound
+[cols="1.3,1.1,1.1,1.2,1.6",options="header"]
+|===
+| 센서 | 샘플 주기 | 전달 지연 | ``maxAge`` | 주요 노이즈/고장 모드
+| 바퀴 엔코더 | ``20 ms`` | ``< 1 ms`` | ``25 ms`` | 16비트 wrap, 채터링, 틱 누락
+| 6축 IMU 자이로 | ``5 ms`` | ``1~2 ms`` | ``15 ms`` | 영점 bias, 온도 drift, 1-샘플 spike
+| 전방 카메라 | ``33 ms`` | ``12~28 ms`` | ``65 ms`` | DMA 지연, 모션 블러, 프레임 드롭
+|===
 
-16비트 카운터에서 ``65530 → 5``는 역방향 65525틱이 아니라 정방향 11틱일 수 있습니다. 두 샘플 사이의 실제 이동이 반 범위보다 작다는 전제 아래 modular difference를 사용합니다.
+=== 엔코더 wraparound와 모듈러 차분 증명
+
+16비트 카운터에서 ``65530 → 5``는 역방향 65525틱이 아니라 정방향 11틱일 수 있습니다. 두 샘플 사이의 실제 이동이 반 범위(``32768``)보다 작다는 전제 아래 modular difference를 사용합니다.
 
 [source,text]
 ----
@@ -42,17 +79,134 @@ delta = ((new - old + 32768) mod 65536) - 32768
 전제: 한 샘플 주기 동안 |실제 delta| < 32768
 ----
 
-=== 부팅 캘리브레이션
+이 전제가 얼마나 넉넉한지 계산해 봅시다. 바퀴 지름 ``60 mm``(둘레 ``188.5 mm``), 1회전 ``600``틱 엔코더(``0.314 mm/tick``), 제어 주기 ``20 ms``라면, 한 주기 동안 ``32768``틱을 채우려면 바퀴가 초당 ``514 m``로 돌아야 합니다. 소형 탁상 로버(최대 ``1 m/s``, 주기당 약 ``64``틱)에서는 전제가 500배 이상 여유 있게 성립합니다.
 
-로봇이 정지한 첫 ``N``개 자이로 샘플의 평균을 bias로 사용하되, 분산이 임계값보다 크면 “정지 상태” 전제가 깨졌으므로 ``ARMED``로 넘어가면 안 됩니다. 캘리브레이션 값에는 센서 ID와 온도 범위를 함께 저장해야 다른 장치나 환경에 잘못 재사용하지 않습니다.
+[source,lean]
+----
+namespace Nand2AI.Robotics
+
+/-- 16비트 부호 없는 엔코더 카운터의 모듈러 차분. -/
+def wrapDelta16 (oldVal newVal : Nat) : Int :=
+  (((newVal : Int) - (oldVal : Int) + 32768) % 65536) - 32768
+
+/-- 실제 이동량 d가 [-32768, 32767] 안에 있으면 wrapDelta16은 d를 정확히 복원한다. -/
+theorem wrapDelta16_exact (oldVal : Nat) (d : Int)
+    (hlo : -32768 ≤ d) (hhi : d ≤ 32767) :
+    wrapDelta16 oldVal (((oldVal : Int) + d) % 65536).toNat = d := by
+  unfold wrapDelta16
+  have hnonneg : 0 ≤ ((oldVal : Int) + d) % 65536 :=
+    Int.emod_nonneg _ (by omega)
+  have htoNat : ((((oldVal : Int) + d) % 65536).toNat : Int) =
+      ((oldVal : Int) + d) % 65536 :=
+    Int.toNat_of_nonneg hnonneg
+  rw [htoNat]
+  omega
+
+/-- 정방향 wrap 예시: 65530에서 5로 넘어가면 +11틱으로 복원된다. -/
+theorem wrapDelta16_forward_ex : wrapDelta16 65530 5 = 11 := by decide
+
+/-- 역방향 wrap 예시: 5에서 65530으로 돌아가면 -11틱으로 복원된다. -/
+theorem wrapDelta16_backward_ex : wrapDelta16 5 65530 = -11 := by decide
+
+end Nand2AI.Robotics
+----
+
+=== 수치 예제: 자이로 bias 보정과 3중 건전성 검사
+
+정지 상태에서 수집한 8개 자이로 원시 샘플(단위 ``0.1°/s``)이 ``[14, 12, 13, 15, 11, 13, 14, 12]``라고 가정합니다.
+
+1. 합계: ``14+12+13+15+11+13+14+12 = 104`` → 평균 ``bias = 104 / 8 = 13``(``1.3°/s``).
+2. 편차 제곱합: ``(+1)²+(-1)²+0²+(+2)²+(-2)²+0²+(+1)²+(-1)² = 12`` → 분산 ``12 / 8 = 1.5``.
+3. 정지 분산 임계값 ``maxVar = 4.0`` 이하이므로 캘리브레이션을 승인합니다.
+4. 이후 주행 중 ``raw = 213``, 스케일 ``scaleNum = 1002, scaleDen = 1000``이 들어오면:
+   ``calibrateGyro = (213 - 13) * 1002 / 1000 = 200400 / 1000 = 200``(``20.0°/s``).
+
+만약 부팅 시 로버가 책상 위에서 흔들려 샘플이 ``[14, 80, -30, 15, 12, 90, 13, -10]``이 들어오면 분산이 임계값 ``4.0``을 크게 초과하므로, 시스템은 ``bias``를 채택하지 않고 ``INIT`` 상태에 머물러야 합니다.
+
+=== C99 정수 3중 검증기 구현
+
+센서 값이 통신상 도착했더라도 **freshness(시각)**, **range(물리 범위)**, **slew(변화율)** 세 조건을 모두 통과해야 제어 루프에 투입합니다.
+
+[source,c]
+----
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef struct {
+    int32_t value;
+    uint32_t captured_ms;
+    uint32_t delivered_ms;
+} TimedSample;
+
+typedef struct {
+    int32_t min_val;
+    int32_t max_val;
+    int32_t max_step;
+    uint32_t max_age_ms;
+} SensorGuard;
+
+static inline int16_t enc_delta16(uint16_t prev, uint16_t curr) {
+    /* Modular wraparound for 16-bit counter: |delta| < 32768. */
+    return (int16_t)(curr - prev);
+}
+
+static inline bool sensor_sample_ok(const SensorGuard *g,
+                                    const TimedSample *s,
+                                    int32_t prev_val,
+                                    uint32_t now_ms,
+                                    bool has_prev) {
+    if (now_ms < s->captured_ms) {
+        return false;  /* Clock anomaly or future timestamp */
+    }
+    if ((now_ms - s->captured_ms) > g->max_age_ms) {
+        return false;  /* Stale sample */
+    }
+    if (s->value < g->min_val || s->value > g->max_val) {
+        return false;  /* Out of physical range */
+    }
+    if (has_prev) {
+        int32_t diff = s->value - prev_val;
+        if (diff < 0) diff = -diff;
+        if (diff > g->max_step) {
+            return false;  /* Impossible jump (spike) */
+        }
+    }
+    return true;
+}
+----
 
 [WARNING]
 ====
-freshness, 범위, 변화율 검사는 서로 대체할 수 없습니다. 값이 물리 범위 안이어도 오래된 샘플일 수 있고, 최신 샘플이어도 한 틱 만에 불가능한 거리로 뛸 수 있습니다.
+freshness, 범위, 변화율 검사는 서로 대체할 수 없습니다. 값이 물리 범위 안이어도 오래된 샘플일 수 있고, 최신 샘플이어도 한 틱 만에 불가능한 거리로 뛸 수 있습니다. 또한 ``s->delivered_ms``가 아니라 반드시 ``s->captured_ms``를 ``now_ms``와 비교해야 합니다.
 ====
+
+=== 부팅 캘리브레이션과 온도·ID 메타데이터
+
+로봇이 정지한 첫 ``N``개 자이로 샘플의 평균을 bias로 사용하되, 분산이 임계값보다 크면 “정지 상태” 전제가 깨졌으므로 ``ARMED``로 넘어가면 안 됩니다. 캘리브레이션 값에는 센서 ID와 온도 범위를 함께 저장해야 다른 장치나 환경에 잘못 재사용하지 않습니다.
+
+[cols="1.4,1.3,1.3,2.0",options="header"]
+|===
+| 메타데이터 필드 | 타입 | 예시 | 검사 규칙
+| ``sensor_id`` | ``uint32_t`` | ``0x1MU0_0042`` | 교체된 부품과 ID 불일치 시 재보정 요구
+| ``temp_c_min/max`` | ``int16_t`` | ``18..32 °C`` | 범위 이탈 시 drift 경고 플래그 세트
+| ``sample_count`` | ``uint16_t`` | ``256`` | 최소 표본 수(예: 64) 미만 거부
+| ``variance_x100`` | ``uint32_t`` | ``150`` | ``max_var`` 초과 시 ``ARMED`` 전이 차단
+|===
+
+=== 엣지 케이스와 흔한 실수
+
+* **카운터 ``now_ms`` wraparound**: 32비트 밀리초 타이머는 약 49.7일 만에 0으로 돌아갑니다. ``now_ms < s->captured_ms`` 비교 대신 부호 없는 모듈러 차분 ``(uint32_t)(now_ms - s->captured_ms) > max_age_ms``를 쓰면 wraparound 지점에서도 오검출을 피할 수 있습니다(단, 지연이 24.8일 미만일 때).
+* **부팅 직후 ``has_prev = false`` 처리**: 첫 샘플에는 이전 값이 없으므로 변화율 검사를 건너뛰어야 하지만, freshness와 범위 검사는 반드시 통과시켜야 합니다.
+* **연속 spike와 진짜 급회전 구분**: 1샘플 spike는 버리되, 연속 3회 이상 ``sensor_sample_ok == false``가 이어지면 “일시 노이즈”가 아니라 “센서 고착/단절”로 판정해 ``DEGRADED`` 또는 ``ESTOP``으로 전이합니다.
+
+=== 연습문제
+
+1. 바퀴 둘레가 ``204 mm``, 엔코더가 1회전 ``1200``틱, 제어 주기가 ``20 ms``일 때 16비트 ``wrapDelta16``의 전제(``{vbar}delta{vbar} < 32768``)를 깨뜨리는 최소 선속도 [m/s]를 구하십시오.
+2. 위 Lean 4의 ``calibrateGyro``가 ``raw = bias + 1``이고 ``scaleNum = 500, scaleDen = 1000``일 때 ``0``으로 절삭되는 현상을 확인하고, 반올림(round-half-away-from-zero) 버전을 작성해 보십시오.
+3. ``sensor_sample_ok``에서 ``prev_val``이 오염된 spike 값으로 덮어써지지 않도록 상태 갱신 규칙을 설계하고, 1-샘플 spike와 3연속 고장 시나리오의 단위 테스트를 작성해 보십시오.
 
 === 이 장에서 확정한 것
 
-* 측정 시각과 전달 시각을 분리했습니다.
-* 자이로 bias/scale 캘리브레이션과 엔코더 modular difference의 전제를 명시했습니다.
-* 센서 정상 여부를 통신 성공이 아니라 freshness·범위·변화율의 결합으로 확장했습니다.
+* 측정 시각(``capturedAt``)과 전달 시각(``deliveredAt``)을 분리하고 단조성 정리를 증명했습니다.
+* 자이로 bias/scale 캘리브레이션, 부팅 분산 검사, 엔코더 ``wrapDelta16`` 정확성 정리를 Lean 4로 확정했습니다.
+* 센서 정상 여부를 통신 성공이 아니라 freshness·범위·변화율의 3중 결합 검사(C99)로 확장했습니다.

@@ -1,0 +1,75 @@
+= NAND에서 AI까지 1: RV32I CPU · 컴파일러 편
+Lean 4로 증명하며 NAND 게이트에서 RISC-V CPU와 최소 OS까지 짓기
+:doctype: book
+:encoding: utf-8
+:lang: ko
+:stem: latexmath
+:imagesdir: images
+:icons: font
+:toc: left
+:toclevels: 3
+:toc-title: 목차
+:sectnums:
+:sectnumlevels: 3
+:sectanchors:
+:sectlinks:
+:chapter-signifier!:
+:appendix-caption: 부록
+:figure-caption: 그림
+:table-caption: 표
+:listing-caption: 코드
+:example-caption: 예제
+:note-caption: 참고
+:tip-caption: 팁
+:important-caption: 중요
+:warning-caption: 주의
+:caution-caption: 경고
+:xrefstyle: short
+:source-highlighter: rouge
+
+// ============================================================================
+// 앞부분 (Front Matter)
+// ============================================================================
+
+include::00-preface.adoc[]
+
+// ============================================================================
+// 1부: RISC-V(RV32I) CPU와 운영체제
+// ============================================================================
+
+[[part-cpu]]
+= 1부: RISC-V(RV32I) CPU와 운영체제
+
+include::part1-cpu/00-preface.adoc[]
+
+include::part1-cpu/01-boolean-logic-and-gates.adoc[]
+
+include::part1-cpu/02-boolean-arithmetic.adoc[]
+
+include::part1-cpu/03-sequential-logic.adoc[]
+
+include::part1-cpu/04-machine-language.adoc[]
+
+include::part1-cpu/05-computer-architecture.adoc[]
+
+include::part1-cpu/06-assembler.adoc[]
+
+include::part1-cpu/07-vm-stack-arithmetic.adoc[]
+
+include::part1-cpu/08-vm-program-control.adoc[]
+
+include::part1-cpu/09-compiler-syntax-analysis.adoc[]
+
+include::part1-cpu/10-compiler-code-generation.adoc[]
+
+include::part1-cpu/11-operating-system.adoc[]
+
+include::part1-cpu/12-bringing-it-together.adoc[]
+
+include::part1-cpu/13-what-verification-bought-us.adoc[]
+
+// ============================================================================
+// 부록 (Appendix)
+// ============================================================================
+
+include::appendix-rv32i-and-exercises.adoc[]

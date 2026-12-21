@@ -35,7 +35,7 @@ y_{k+1} = y_k + v \sin(\theta_k)\,\Delta t, \quad
 
 === 고정소수점 단위계와 ``sin``/``cos`` 룩업 테이블
 
-``RV32I`` 코어에는 부동소수점 유닛(FPU)과 삼각함수 회로가 없습니다. 제1권 4부 2장의 ``approxExp``가 지수 함수를 **구간별 상수 룩업 테이블(LUT)**로 근사했던 패턴을 그대로 재사용해, ``sin``과 ``cos``를 정수 테이블 ``TrigLUT``로 계산합니다. 각도를 **0.1° 단위 정수**로 잡으면 latexmath:[\pi]는 ``1800``, latexmath:[2\pi]는 ``3600``이 됩니다.
+``RV32I`` 코어에는 부동소수점 유닛(FPU)과 삼각함수 회로가 없습니다. 제2권 4부 2장의 ``approxExp``가 지수 함수를 **구간별 상수 룩업 테이블(LUT)**로 근사했던 패턴을 그대로 재사용해, ``sin``과 ``cos``를 정수 테이블 ``TrigLUT``로 계산합니다. 각도를 **0.1° 단위 정수**로 잡으면 latexmath:[\pi]는 ``1800``, latexmath:[2\pi]는 ``3600``이 됩니다.
 
 [cols="1.3,1.2,1.2,2.3",options="header"]
 |===
@@ -57,7 +57,7 @@ namespace Nand2AI.Robotics
 def piScaled : Int := 1800
 def twoPiScaled : Int := 3600
 
-/-- 제1권 4부 2장의 ExpLUT 패턴을 재사용한 삼각함수 LUT.
+/-- 제2권 4부 2장의 ExpLUT 패턴을 재사용한 삼각함수 LUT.
     각도 경계(0.1도 단위, 오름차순)와 스케일된 값([-1000, 1000])의 쌍 목록. -/
 def TrigLUT := List (Int × Int)
 
@@ -202,7 +202,7 @@ end Nand2AI.Robotics
 
 === 이 장에서 확정한 것
 
-* 좌·우 엔코더 속도에서 ``(v, ω)``와 ``SE(2)`` 자세를 갱신하는 고정소수점 오도메트리를 제1권 4부 2장의 ``approxExp`` LUT 패턴으로 구현했습니다.
+* 좌·우 엔코더 속도에서 ``(v, ω)``와 ``SE(2)`` 자세를 갱신하는 고정소수점 오도메트리를 제2권 4부 2장의 ``approxExp`` LUT 패턴으로 구현했습니다.
 * **``wrapAngle_in_bounds``**와 **``wrapAngle_idempotent``**로 각도가 항상 ``[-1800, 1800)`` 안에 머무름을 증명했습니다.
 * **``straight_motion_zero_omega``**, **``pure_rotation_zero_v``**, **``straight_step_preserves_theta``**로 대칭 구동 조건에서의 물리적 성질을 보장했습니다.
 * 매 ``Δt``마다 발생하는 작은 정수 절삭 오차는 시간이 지날수록 누적되므로, 다음 장에서는 **GPU 비전 파이프라인**으로 외부 카메라에서 차선과 장애물을 직접 관측해 보정 단서를 얻습니다.

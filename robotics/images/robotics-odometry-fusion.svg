@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 310" font-family="KoPubWorldDotum, sans-serif">
+  <defs>
+    <marker id="arr-s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
+    </marker>
+    <marker id="arr-t" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f766e"/>
+    </marker>
+    <marker id="arr-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#be123c"/>
+    </marker>
+  </defs>
+
+  <rect width="820" height="310" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="410" y="28" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0f172a">바퀴 엔코더 SE(2) 오도메트리와 IMU 자이로 상보 필터 융합 데이터플로</text>
+
+  <!-- Sensor 1: Wheel Encoders -->
+  <rect x="28" y="60" width="142" height="68" rx="7" fill="#fef3c7" stroke="#b45309" stroke-width="1.4"/>
+  <text x="99" y="83" text-anchor="middle" font-size="11" font-weight="700" fill="#78350f">좌/우 바퀴 엔코더</text>
+  <text x="99" y="100" text-anchor="middle" font-size="8.8" font-family="D2Coding, monospace" fill="#92400e">16-bit wrap 차분</text>
+  <text x="99" y="114" text-anchor="middle" font-size="8.6" font-family="D2Coding, monospace" fill="#92400e">Δs_L, Δs_R [mm]</text>
+
+  <!-- Differential Drive Kinematics -->
+  <rect x="200" y="60" width="148" height="68" rx="7" fill="#ccfbf1" stroke="#0f766e" stroke-width="1.4"/>
+  <text x="274" y="82" text-anchor="middle" font-size="10.8" font-weight="700" fill="#115e59">차동구동 운동학</text>
+  <text x="274" y="99" text-anchor="middle" font-size="8.6" font-family="D2Coding, monospace" fill="#0f766e">Δs = (Δs_R+Δs_L)/2</text>
+  <text x="274" y="114" text-anchor="middle" font-size="8.6" font-family="D2Coding, monospace" fill="#0f766e">Δθ_enc = (Δs_R-Δs_L)/b</text>
+
+  <!-- Sensor 2: IMU Gyro -->
+  <rect x="28" y="168" width="142" height="68" rx="7" fill="#fef3c7" stroke="#b45309" stroke-width="1.4"/>
+  <text x="99" y="191" text-anchor="middle" font-size="11" font-weight="700" fill="#78350f">6축 IMU 자이로</text>
+  <text x="99" y="208" text-anchor="middle" font-size="8.8" font-family="D2Coding, monospace" fill="#92400e">raw gyro_z [0.1°/s]</text>
+  <text x="99" y="222" text-anchor="middle" font-size="8.6" font-family="D2Coding, monospace" fill="#92400e">capturedAt 검증</text>
+
+  <!-- Gyro Calibration & Integration -->
+  <rect x="200" y="168" width="148" height="68" rx="7" fill="#e0f2fe" stroke="#0369a1" stroke-width="1.4"/>
+  <text x="274" y="190" text-anchor="middle" font-size="10.8" font-weight="700" fill="#0c4a6e">바이어스 보정 · 적분</text>
+  <text x="274" y="207" text-anchor="middle" font-size="8.6" font-family="D2Coding, monospace" fill="#075985">ω = (raw - bias)·k</text>
+  <text x="274" y="222" text-anchor="middle" font-size="8.6" font-family="D2Coding, monospace" fill="#075985">yaw_gyro += ω · dt</text>
+
+  <!-- Complementary Filter -->
+  <rect x="396" y="106" width="176" height="82" rx="8" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.6"/>
+  <text x="484" y="130" text-anchor="middle" font-size="11.2" font-weight="700" fill="#4c1d95">상보 필터 (yaw 융합)</text>
+  <text x="484" y="148" text-anchor="middle" font-size="8.8" font-family="D2Coding, monospace" fill="#4c1d95">α · yaw_gyro</text>
+  <text x="484" y="162" text-anchor="middle" font-size="8.8" font-family="D2Coding, monospace" fill="#4c1d95">+ (1 - α) · yaw_enc</text>
+  <text x="484" y="178" text-anchor="middle" font-size="8.4" fill="#6d28d9">예: α = 0.98 (고주파 자이로)</text>
+
+  <!-- Innovation / Slip Watch -->
+  <rect x="396" y="216" width="176" height="60" rx="7" fill="#fff1f2" stroke="#be123c" stroke-width="1.5"/>
+  <text x="484" y="237" text-anchor="middle" font-size="10.4" font-weight="700" fill="#881337">Innovation 감시</text>
+  <text x="484" y="253" text-anchor="middle" font-size="8.5" font-family="D2Coding, monospace" fill="#9f1239">|yaw_gyro - yaw_enc| &gt; τ</text>
+  <text x="484" y="267" text-anchor="middle" font-size="8.4" fill="#9f1239">지속 시 DEGRADED 전이</text>
+
+  <!-- SE(2) Pose Integrator -->
+  <rect x="614" y="74" width="178" height="84" rx="8" fill="#ecfdf5" stroke="#047857" stroke-width="1.6"/>
+  <text x="703" y="98" text-anchor="middle" font-size="11.2" font-weight="700" fill="#065f46">SE(2) 자세 갱신</text>
+  <text x="703" y="116" text-anchor="middle" font-size="8.6" font-family="D2Coding, monospace" fill="#047857">x += Δs · cos(yaw)</text>
+  <text x="703" y="131" text-anchor="middle" font-size="8.6" font-family="D2Coding, monospace" fill="#047857">y += Δs · sin(yaw)</text>
+  <text x="703" y="146" text-anchor="middle" font-size="8.6" font-family="D2Coding, monospace" fill="#047857">θ = wrap(yaw)</text>
+
+  <!-- Downstream control box -->
+  <rect x="614" y="216" width="178" height="60" rx="7" fill="#f1f5f9" stroke="#475569" stroke-width="1.4"/>
+  <text x="703" y="238" text-anchor="middle" font-size="10.4" font-weight="700" fill="#0f172a">제어 · HUD · 블랙박스</text>
+  <text x="703" y="254" text-anchor="middle" font-size="8.6" fill="#334155">속도 제한 / slip 플래그</text>
+  <text x="703" y="268" text-anchor="middle" font-size="8.6" fill="#334155">HUD 경고 · CRC 기록</text>
+
+  <!-- Arrows -->
+  <line x1="170" y1="94" x2="198" y2="94" stroke="#334155" stroke-width="1.5" marker-end="url(#arr-s)"/>
+  <line x1="170" y1="202" x2="198" y2="202" stroke="#334155" stroke-width="1.5" marker-end="url(#arr-s)"/>
+
+  <!-- Δs top bypass from kinematics to SE(2) -->
+  <path d="M 348 80 L 612 80" fill="none" stroke="#0f766e" stroke-width="1.5" marker-end="url(#arr-t)"/>
+  <text x="484" y="73" text-anchor="middle" font-size="8.8" font-weight="700" fill="#0f766e">Δs (병진 변위)</text>
+
+  <!-- yaw_enc to complementary filter & innovation -->
+  <path d="M 348 112 L 372 112 L 372 132 L 394 132" fill="none" stroke="#334155" stroke-width="1.4" marker-end="url(#arr-s)"/>
+  <text x="372" y="106" text-anchor="middle" font-size="8" font-family="D2Coding, monospace" fill="#334155">yaw_enc</text>
+  <path d="M 372 132 L 372 238 L 394 238" fill="none" stroke="#be123c" stroke-width="1.3" stroke-dasharray="4 2" marker-end="url(#arr-r)"/>
+
+  <!-- yaw_gyro to complementary filter & innovation -->
+  <path d="M 348 202 L 382 202 L 382 166 L 394 166" fill="none" stroke="#334155" stroke-width="1.4" marker-end="url(#arr-s)"/>
+  <path d="M 382 202 L 382 256 L 394 256" fill="none" stroke="#be123c" stroke-width="1.3" stroke-dasharray="4 2" marker-end="url(#arr-r)"/>
+  <text x="366" y="218" text-anchor="middle" font-size="8" font-family="D2Coding, monospace" fill="#334155">yaw_gyro</text>
+
+  <!-- Complementary filter to SE(2) -->
+  <path d="M 572 138 L 612 138" fill="none" stroke="#334155" stroke-width="1.6" marker-end="url(#arr-s)"/>
+  <text x="593" y="131" text-anchor="middle" font-size="8.2" font-weight="700" fill="#4c1d95">yaw</text>
+
+  <!-- Feedback yaw to prev -->
+  <path d="M 703 158 L 703 190 L 484 190 L 484 188" fill="none" stroke="#64748b" stroke-width="1.2" stroke-dasharray="3 3"/>
+  <path d="M 484 190 L 484 188" fill="none" stroke="#64748b" stroke-width="1.2"/>
+
+  <!-- Innovation to alpha gain adjustment & downstream -->
+  <line x1="484" y1="216" x2="484" y2="190" stroke="#be123c" stroke-width="1.3" marker-end="url(#arr-r)"/>
+  <text x="524" y="206" text-anchor="middle" font-size="8" fill="#be123c">slip 시 α 상향</text>
+  <line x1="572" y1="246" x2="612" y2="246" stroke="#be123c" stroke-width="1.5" marker-end="url(#arr-r)"/>
+  <line x1="703" y1="158" x2="703" y2="214" stroke="#334155" stroke-width="1.4" marker-end="url(#arr-s)"/>
+
+  <!-- Footer -->
+  <text x="410" y="296" text-anchor="middle" font-size="9.4" fill="#64748b">※ wheelBaseMm &gt; 0 불변식 및 정지 분산 검사 통과 시에만 오도메트리 융합 결과를 ARMED/RUNNING 제어에 사용</text>
+</svg>

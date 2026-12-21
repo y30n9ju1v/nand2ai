@@ -1,46 +1,221 @@
 [[rob-ch04b-rta]]
 == 고정 우선순위 응답시간 분석
 
-4장의 정리는 제어 태스크가 다음 1 ms 틱에 디스패치됨을 보였습니다. 마감시간을 말하려면 실행 중 더 높은 우선순위 태스크가 몇 번 간섭하는지까지 계산해야 합니다. 여기서는 고전적인 고정 우선순위 응답시간 분석(RTA)을 별도 분석 계약으로 둡니다.
+4장의 정리는 제어 태스크가 다음 1 ms 틱에 디스패치됨을 보였습니다. 마감시간을 말하려면 실행 중 더 높은 우선순위 태스크가 몇 번 간섭하는지까지 계산해야 합니다. 여기서는 고전적인 고정 우선순위 응답시간 분석(RTA)을 별도 분석 계약으로 두고, 선점 타임라인과 Lean 4 고정점 검증 술어를 결합합니다.
 
-=== 반복식
+=== 반복식과 수렴 조건
 
-태스크 ``i``의 응답시간은 다음 고정점으로 계산합니다.
+태스크 ``i``의 최악 응답시간은 다음 고정점으로 계산합니다.
 
 [stem]
 ++++
 R_i^{(k+1)} = C_i + B_i + \sum_{j \in hp(i)} \left\lceil \frac{R_i^{(k)}}{T_j} \right\rceil C_j
 ++++
 
-``C``는 WCET, ``T``는 주기, ``B``는 낮은 우선순위 임계구역 때문에 생기는 blocking입니다. 반복 중 ``R_i > D_i``가 되면 실패로 종료합니다.
+``C``는 최악 실행시간(WCET), ``T``는 주기, ``B``는 낮은 우선순위 임계구역 때문에 생기는 blocking입니다. 초기값 ``R_i^{(0)} = C_i + B_i``에서 출발해 ``R_i^{(k+1)} = R_i^{(k)}``가 되면 종료하고, 중간에 ``R_i^{(k+1)} > D_i``가 되면 스케줄 불가능(마감시간 위반)으로 판정합니다.
 
 [cols="1,1,1,1,1",options="header"]
 |===
-| 태스크 | ``T`` | ``C`` | 이상적 4단계 우선순위의 ``R`` | 판정
-| control | 20 | 4 | 4 | ``4 ≤ 20``
-| sensor | 20 | 3 | 7 | ``7 ≤ 20``
-| hud | 33 | 6 | 13 | ``13 ≤ 33``
-| ai | 100 | 40 | 93 | ``93 ≤ 100``
+| 태스크 | ``T`` [ms] | ``C`` [ms] | 이상적 4단계 우선순위의 ``R`` [ms] | 판정
+| ``control`` | 20 | 4 | 4 | ``4 ≤ 20`` (여유 16 ms)
+| ``sensor`` | 20 | 3 | 7 | ``7 ≤ 20`` (여유 13 ms)
+| ``hud`` | 33 | 6 | 13 | ``13 ≤ 33`` (여유 20 ms)
+| ``ai`` | 100 | 40 | 93 | ``93 ≤ 100`` (여유 7 ms)
 |===
+
+[[fig-robotics-rta-timeline]]
+.50 Hz 실시간 태스크 4단계 고정 우선순위 선점 타임라인과 WDT 마감선
+image::robotics-rta-timeline.svg[control, sensor, hud, ai 네 태스크가 t=0에서 동시에 릴리즈될 때 선점 간섭과 ai 응답시간 93ms를 보여주는 타임라인,width=96%,align=center]
+
+=== ``ai`` 태스크 고정점 손계산 추적
+
+위 타임라인에서 가장 낮은 우선순위인 ``ai``(``C=40, T=100, D=100, B=0``)가 왜 정확히 ``93 ms``에 끝나는지 단계별로 추적합니다.
+
+[cols="0.8,1.0,1.4,1.4,1.3,1.0",options="header"]
+|===
+| 반복 ``k`` | ``R^{(k)}`` | ``control`` 간섭 | ``sensor`` 간섭 | ``hud`` 간섭 | ``R^{(k+1)}``
+| 0 | 40 | ``⌈40/20⌉·4 = 8`` | ``⌈40/20⌉·3 = 6`` | ``⌈40/33⌉·6 = 12`` | 66
+| 1 | 66 | ``⌈66/20⌉·4 = 16`` | ``⌈66/20⌉·3 = 12`` | ``⌈66/33⌉·6 = 12`` | 80
+| 2 | 80 | ``⌈80/20⌉·4 = 16`` | ``⌈80/20⌉·3 = 12`` | ``⌈80/33⌉·6 = 18`` | 86
+| 3 | 86 | ``⌈86/20⌉·4 = 20`` | ``⌈86/20⌉·3 = 15`` | ``⌈86/33⌉·6 = 18`` | 93
+| 4 | 93 | ``⌈93/20⌉·4 = 20`` | ``⌈93/20⌉·3 = 15`` | ``⌈93/33⌉·6 = 18`` | **93 (수렴)**
+|===
+
+``k=4``에서 ``R^{(5)} = 93 = R^{(4)}``로 수렴하며 마감시간 ``100 ms``보다 ``7 ms`` 앞서 끝납니다. 이때 CPU 전체 이용률은 ``4/20 + 3/20 + 6/33 + 40/100 = 0.20 + 0.15 + 0.1818 + 0.40 = 93.18%``입니다. 만약 ``ai``의 WCET가 ``40 ms``에서 ``48 ms``로만 늘어나도 ``R``이 ``100 ms``를 초과해 마감시간을 놓치게 됩니다.
 
 [IMPORTANT]
 ====
-위 표는 sensor와 hud가 서로 다른 우선순위이며, fully preemptive이고, blocking과 release jitter가 0이라는 **분석용 구성**입니다. 현재 4장 구현은 sensor와 hud를 같은 ``normalQ``에 넣으므로 표를 그 코드의 증명 결과로 읽으면 안 됩니다.
+위 표와 타임라인은 ``sensor``와 ``hud``가 서로 다른 우선순위이며, fully preemptive이고, blocking과 release jitter가 0이라는 **분석용 구성**입니다. 현재 4장 구현은 ``sensor``와 ``hud``를 같은 ``normalQ``에 넣으므로 표를 그 코드의 증명 결과로 읽으면 안 됩니다.
 ====
+
+=== Lean 4로 RTA 고정점과 마감시간 여유 검증
+
+아래 명세는 천장 나눗셈(``ceilDiv``)을 이용해 RTA 식 ``rtaStep``을 정의하고, 실제 로버 태스크 집합이 고정점과 마감시간 조건을 만족함을 커널 계산(``decide``)으로 검증합니다.
+
+[source,lean]
+----
+-- Robotics/Rta.lean
+namespace Nand2AI.Robotics
+
+structure RtTask where
+  wcet     : Nat
+  period   : Nat
+  deadline : Nat
+  blocking : Nat
+  jitter   : Nat
+  deriving Repr
+
+/-- 양의 분모 b에 대한 천장 나눗셈 ⌈a / b⌉ (b = 0이면 0). -/
+def ceilDiv (a b : Nat) : Nat :=
+  if b = 0 then 0 else (a + b - 1) / b
+
+/-- 단일 태스크 j가 구간 r 동안 유발하는 선점 간섭 시간. -/
+def interferenceFrom (r : Nat) (j : RtTask) : Nat :=
+  ceilDiv (r + j.jitter) j.period * j.wcet
+
+/-- 고정 우선순위 응답시간 반복 함수: 한 스텝 계산. -/
+def rtaStep (self : RtTask) (hp : List RtTask) (r : Nat) : Nat :=
+  self.wcet + self.blocking +
+    hp.foldl (fun acc j => acc + interferenceFrom r j) 0
+
+/-- r이 고정점이면서 마감시간 이하임을 뜻하는 판정 술어. -/
+def IsValidRtaBound (self : RtTask) (hp : List RtTask) (r : Nat) : Prop :=
+  rtaStep self hp r = r ∧ r ≤ self.deadline
+
+/-- 유효한 RTA 고정점 r이 있으면 응답시간 상한이 마감시간 이하임은 즉시 따른다. -/
+theorem valid_rta_meets_deadline (self : RtTask) (hp : List RtTask) (r : Nat)
+    (h : IsValidRtaBound self hp r) : r ≤ self.deadline :=
+  h.2
+
+def tControl : RtTask := ⟨4,  20,  20, 0, 0⟩
+def tSensor  : RtTask := ⟨3,  20,  20, 0, 0⟩
+def tHud     : RtTask := ⟨6,  33,  33, 0, 0⟩
+def tAi      : RtTask := ⟨40, 100, 100, 0, 0⟩
+
+theorem rta_control_ok :
+    rtaStep tControl [] 4 = 4 ∧ 4 ≤ tControl.deadline := by decide
+
+theorem rta_sensor_ok :
+    rtaStep tSensor [tControl] 7 = 7 ∧ 7 ≤ tSensor.deadline := by decide
+
+theorem rta_hud_ok :
+    rtaStep tHud [tControl, tSensor] 13 = 13 ∧ 13 ≤ tHud.deadline := by decide
+
+theorem rta_ai_ok :
+    rtaStep tAi [tControl, tSensor, tHud] 93 = 93 ∧ 93 ≤ tAi.deadline := by decide
+
+end Nand2AI.Robotics
+----
+
+=== RV32I 실리콘 기반 WCET 예산표
+
+위 분석의 ``C`` 값은 막연한 추정이 아니라 제1권 ``RV32I`` 코어(``50 MHz``, IPC ≈ 0.85, 즉 약 ``42.5 MIPS``)에서 각 태스크의 명령어 수와 MMIO 대기 사이클을 합산한 최악 예산입니다.
+
+[cols="1.1,1.2,1.2,1.2,1.6",options="header"]
+|===
+| 태스크 | 명령어 예산 | 버스/가속기 대기 | 측정 WCET ``C`` | 여유 계수(×1.25)
+| ``control`` | ``18k`` (PID+PWM) | MMIO ``240`` cyc | ``0.5 ms`` (논리 ``4 ms``) | ``0.63 ms`` (안전 여유)
+| ``sensor`` | ``35k`` (IMU+엔코더) | SPI/폴링 ``1.5 ms`` | ``2.3 ms`` (예산 ``3 ms``) | ``2.88 ms``
+| ``hud`` | ``140k`` (HUD 합성) | 프레임버퍼 쓰기 ``2 ms`` | ``5.3 ms`` (예산 ``6 ms``) | ``6.63 ms``
+| ``ai`` | ``220k`` (전처리) | NPU 추론 ``32 ms`` | ``37.2 ms`` (예산 ``40 ms``) | ``40.0 ms`` (경계)
+|===
+
+표에서 볼 수 있듯 제어·센서·HUD는 CPU 자체 연산보다 **MMIO/DMA 대기 시간**이 지배적이며, ``ai``는 제2권 NPU 추론 완료 IRQ 대기 시간이 대부분을 차지합니다. CPU가 NPU를 폴링하지 않고 인터럽트/스케줄러에 양보하면 ``ai``의 실제 CPU 점유율은 크게 낮아지지만, RTA 보수적 모델에서는 가속기 공유 자원 경합까지 포함해 ``C_ai = 40 ms``를 유지합니다.
 
 === 구현과 분석 모델을 맞추는 두 선택
 
 1. 실제 스케줄러도 ``sensorQ``와 ``hudQ``로 분리해 네 단계 우선순위를 구현합니다.
-2. 세 단계 큐를 유지하고 sensor/hud를 하나의 서버로 묶어 공급률과 최악 대기시간을 다시 분석합니다.
+2. 세 단계 큐를 유지하고 ``sensor``/``hud``를 하나의 서버로 묶어 공급률과 최악 대기시간을 다시 분석합니다.
 
 문서의 우선순위 표만 네 단계로 두고 코드는 세 단계로 두는 것은 허용되지 않습니다. 분석 대상과 배포 코드는 같은 정책이어야 합니다.
 
-=== 지터와 blocking
+[cols="1.3,1.2,1.2,1.2,1.6",options="header"]
+|===
+| 3단계 ``normalQ`` 병합 시 | ``T`` [ms] | ``C`` [ms] | 자기 ``B`` [ms] | 병합 응답시간 ``R`` [ms]
+| ``control`` (최우선) | 20 | 4 | 0 | ``4 ≤ 20`` (불변)
+| ``sensor`` (``normalQ``) | 20 | 3 | ``6`` (hud 비선점) | ``4 + 3 + 6 = 13 ≤ 20``
+| ``hud`` (``normalQ``) | 33 | 6 | ``3`` (sensor 비선점) | ``4 + 6 + 3 = 13 ≤ 33``
+| ``ai`` (최하위) | 100 | 40 | 0 | ``93 ≤ 100`` (총 부하 동일)
+|===
 
-인터럽트 비활성 임계구역의 최대 길이를 ``B_control``에 포함하고, 센서 DMA 완료가 흔들리는 폭은 release jitter로 포함해야 합니다. 측정하지 않은 WCET나 무제한 임계구역을 넣은 RTA는 안전 근거가 아닙니다.
+즉 4장처럼 FIFO ``normalQ``로 ``sensor``와 ``hud``를 묶어 **각 태스크의 최악 비선점 지연**을 blocking ``B``로 반영해도 ``sensor``의 응답시간은 ``7 ms → 13 ms``로 늘어나지만 마감시간(``20 ms``) 안에 들어옵니다. 단, ``normalQ``에 제3의 저속 태스크(예: UART 덤프 ``12 ms``)를 추가하면 ``sensor``가 ``25 ms > 20 ms``가 되어 **즉시 마감시간 위반**이 발생합니다.
+
+=== Lean 4 보조정리: 병합 큐의 Blocking 안전성
+
+[source,lean]
+----
+namespace Nand2AI.Robotics
+
+def tSensorMerged : RtTask := ⟨3, 20, 20, 6, 0⟩
+def tHudMerged    : RtTask := ⟨6, 33, 33, 3, 0⟩
+
+/-- normalQ 병합 모델에서도 control 단독 선점 하에 sensor와 hud는 마감시간 충족. -/
+theorem rta_sensor_merged_ok :
+    rtaStep tSensorMerged [tControl] 13 = 13 ∧ 13 ≤ tSensorMerged.deadline := by decide
+
+theorem rta_hud_merged_ok :
+    rtaStep tHudMerged [tControl] 13 = 13 ∧ 13 ≤ tHudMerged.deadline := by decide
+
+end Nand2AI.Robotics
+----
+
+=== 지터·blocking과 Python 민감도 계산기
+
+인터럽트 비활성 임계구역의 최대 길이를 ``B_control``에 포함하고, 센서 DMA 완료가 흔들리는 폭은 release jitter ``J``로 포함해야 합니다. 예를 들어 ``ai``의 WCET가 같더라도 ``control``에 ``J = 2 ms``가 추가되면 간섭 계산의 분자가 ``r + J``로 커집니다. 아래 스크립트는 후보 파라미터를 빠르게 스윕해 마감시간 여유를 확인하는 도구입니다.
+
+[source,python]
+----
+import math
+
+def rta(c, b, d, hp):
+    """hp: list of (wcet, period, jitter) for higher-priority tasks."""
+    r = c + b
+    while True:
+        nxt = c + b + sum(math.ceil((r + j) / t) * cj for cj, t, j in hp)
+        if nxt == r:
+            return r, r <= d
+        if nxt > d:
+            return nxt, False
+        r = nxt
+
+tasks = [
+    ("control", 4,  20, 0, 0),
+    ("sensor",  3,  20, 0, 0),
+    ("hud",     6,  33, 0, 0),
+    ("ai",     40, 100, 0, 0),
+]
+
+hp = []
+for name, c, t, b, j in tasks:
+    r, ok = rta(c, b, t, hp)
+    print(f"{name:8s}: R={r:3d} ms, D={t:3d} ms, slack={t - r:3d} ms, ok={ok}")
+    hp.append((c, t, j))
+----
+
+[cols="1.5,1.2,1.2,2.1",options="header"]
+|===
+| 변형 시나리오 | ``R_control`` | ``R_ai`` | 판정 및 해석
+| 기준 (``B=0, J=0``) | 4 ms | 93 ms | 모두 통과 (``ai`` 여유 7 ms)
+| ``B_control = 2 ms`` (IRQ 비활성) | 6 ms | 93 ms | ``control`` 여유 감소, ``ai`` 불변
+| ``ai`` WCET ``40 → 44 ms`` | 4 ms | **97 ms** | 간신히 통과 (여유 3 ms, 위험)
+| ``hud`` WCET ``6 → 10 ms`` | 4 ms | **113 ms** | **실패** (``ai`` 마감시간 위반)
+| ``control`` jitter ``J = 2 ms`` | 4 ms | **97 ms** | 간신히 통과 (``r+J`` 효과)
+|===
+
+=== 엣지 케이스와 실무 주의점
+
+* **Rate-Monotonic 역전**: ``control``과 ``sensor``는 주기가 같으므로(``T=20 ms``) tie-break 규칙을 반드시 제어 우선으로 고정해야 합니다. 만약 ``sensor``가 앞서면 ``control`` 응답시간이 7 ms로 늘어나고 지터가 커집니다.
+* **우선순위 역전(Priority Inversion)**: ``ai``와 ``control``이 동일한 뮤텍스를 공유하면 ``hud``가 중간에서 끼어들어 ``control``이 무기한 지연될 수 있습니다. 2륜 로버에서는 락 대신 **더블 버퍼 또는 lock-free SPSC 링 버퍼**(<<rob-ch11c-blackbox>>)를 써서 blocking 자체를 제거합니다.
+* **WDT와 RTA의 결합**: 제어 태스크가 10틱(``200 ms``) 연속 실패하기 전에 하드웨어 워치독이 만료되도록 ``wdtLimit``을 잡아야 하며, ``B_control`` 측정 시에는 캐시 미스·DMA 버스 경합 최악치를 포함해야 합니다.
+
+=== 연습문제
+
+1. ``sensor``와 ``hud``를 동일한 우선순위로 묶어 서로의 WCET만큼 blocking을 준다고 가정할 때(``B_sensor = 6, B_hud = 3``), 두 태스크의 응답시간 ``R``을 계산하십시오.
+2. 위 Python 스크립트를 수정해 ``ai``의 WCET가 1 ms씩 증가할 때 최초로 마감시간을 위반하는 최소 WCET를 찾으십시오.
+3. Lean 4의 ``rtaStep``에서 ``r₁ ≤ r₂``이면 ``rtaStep self hp r₁ ≤ rtaStep self hp r₂``임을 보이는 단조성 보조정리를 설계해 보십시오.
 
 === 이 장에서 확정한 것
 
-* 1 ms 디스패치와 종단간 응답시간을 분리했습니다.
-* 네 태스크의 이상적 RTA 예시를 계산하고 그 전제를 명시했습니다.
-* 세 단계 구현과 네 단계 분석 중 하나를 선택해 일치시켜야 함을 설계 의무로 남겼습니다.
+* 1 ms 디스패치와 종단간 응답시간을 분리하고, 50 Hz 타임라인으로 선점 구조를 시각화했습니다.
+* 네 태스크의 RTA 고정점 손계산과 Lean 4(``decide``) 검증을 완료하고 전제를 명시했습니다.
+* blocking·jitter·WCET 증가에 따른 민감도 표와 세 단계 구현/네 단계 분석 일치 의무를 확정했습니다.

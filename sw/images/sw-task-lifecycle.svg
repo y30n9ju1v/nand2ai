@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 330" font-family="KoPubWorldDotum, sans-serif">
+  <defs>
+    <marker id="atl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
+    </marker>
+    <marker id="atl-g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#047857"/>
+    </marker>
+    <marker id="atl-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b45309"/>
+    </marker>
+    <marker id="atl-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#be123c"/>
+    </marker>
+  </defs>
+
+  <rect width="820" height="330" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="410" y="28" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0f172a">태스크 생명주기 상태 전이와 전역 큐 PID 유일성 불변식</text>
+
+  <!-- spawn pill -->
+  <rect x="26" y="101" width="70" height="30" rx="15" fill="#0f172a"/>
+  <text x="61" y="120" text-anchor="middle" font-size="10" font-weight="700" fill="#f8fafc">spawn</text>
+  <line x1="96" y1="116" x2="128" y2="116" stroke="#334155" stroke-width="1.6" marker-end="url(#atl)"/>
+
+  <!-- READY -->
+  <rect x="130" y="82" width="144" height="68" rx="9" fill="#e0f2fe" stroke="#0369a1" stroke-width="1.6"/>
+  <text x="202" y="110" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0c4a6e">Ready</text>
+  <text x="202" y="130" text-anchor="middle" font-size="9.5" font-family="D2Coding, monospace" fill="#075985">q.ready (FIFO)</text>
+
+  <!-- RUNNING -->
+  <rect x="338" y="66" width="152" height="72" rx="9" fill="#ecfdf5" stroke="#047857" stroke-width="1.8"/>
+  <text x="414" y="95" text-anchor="middle" font-size="12.5" font-weight="700" fill="#065f46">Running</text>
+  <text x="414" y="116" text-anchor="middle" font-size="9.5" font-family="D2Coding, monospace" fill="#047857">q.current = some pid</text>
+
+  <!-- EXITED -->
+  <rect x="612" y="82" width="174" height="68" rx="9" fill="#ffe4e6" stroke="#be123c" stroke-width="1.6"/>
+  <text x="699" y="110" text-anchor="middle" font-size="12.5" font-weight="700" fill="#9f1239">Exited</text>
+  <text x="699" y="130" text-anchor="middle" font-size="9.5" font-family="D2Coding, monospace" fill="#881337">q.exited (+ inDoubt 대기)</text>
+
+  <!-- BLOCKED -->
+  <rect x="330" y="182" width="168" height="66" rx="9" fill="#fef3c7" stroke="#b45309" stroke-width="1.6"/>
+  <text x="414" y="209" text-anchor="middle" font-size="12.5" font-weight="700" fill="#78350f">Blocked</text>
+  <text x="414" y="229" text-anchor="middle" font-size="9.5" font-family="D2Coding, monospace" fill="#92400e">q.blocked : (pid, event)</text>
+
+  <!-- READY -> RUNNING (dispatch) -->
+  <path d="M 274 96 L 336 96" stroke="#047857" stroke-width="1.6" fill="none" marker-end="url(#atl-g)"/>
+  <text x="305" y="88" text-anchor="middle" font-size="8.8" font-weight="700" fill="#065f46">dispatch</text>
+
+  <!-- RUNNING -> READY (quantum expire) -->
+  <path d="M 338 122 L 276 122" stroke="#0369a1" stroke-width="1.6" fill="none" marker-end="url(#atl)"/>
+  <text x="307" y="136" text-anchor="middle" font-size="8.4" font-weight="700" fill="#0c4a6e">tick / 만료</text>
+
+  <!-- RUNNING -> BLOCKED (blockCurrent) -->
+  <line x1="414" y1="138" x2="414" y2="180" stroke="#b45309" stroke-width="1.6" marker-end="url(#atl-a)"/>
+  <text x="466" y="163" text-anchor="middle" font-size="8.8" font-weight="700" fill="#78350f">blockCurrent(ev)</text>
+
+  <!-- BLOCKED -> READY (wakeEvent) -->
+  <path d="M 330 215 L 202 215 L 202 152" stroke="#0369a1" stroke-width="1.6" fill="none" marker-end="url(#atl)"/>
+  <text x="266" y="232" text-anchor="middle" font-size="8.8" font-weight="700" fill="#0c4a6e">wakeEvent(ev) (이동)</text>
+
+  <!-- RUNNING -> EXITED -->
+  <path d="M 490 104 L 610 104" stroke="#be123c" stroke-width="1.6" fill="none" marker-end="url(#atl-r)"/>
+  <text x="550" y="95" text-anchor="middle" font-size="8.8" font-weight="700" fill="#9f1239">exit / fault</text>
+
+  <!-- Global Nodup Bar -->
+  <rect x="30" y="264" width="760" height="50" rx="8" fill="#ffffff" stroke="#0f766e" stroke-width="1.4"/>
+  <text x="410" y="284" text-anchor="middle" font-size="10.2" font-weight="700" fill="#0f172a">전역 PID 유일성 불변식:  allPids(q) = current.toList ++ ready ++ blocked.map fst ++ exited</text>
+  <rect x="130" y="292" width="120" height="16" rx="4" fill="#ecfdf5" stroke="#047857" stroke-width="1"/>
+  <text x="190" y="303" text-anchor="middle" font-size="8.4" font-family="D2Coding, monospace" fill="#065f46">current (0..1)</text>
+  <text x="261" y="303" text-anchor="middle" font-size="9" font-weight="700" fill="#334155">∩</text>
+  <rect x="272" y="292" width="112" height="16" rx="4" fill="#e0f2fe" stroke="#0369a1" stroke-width="1"/>
+  <text x="328" y="303" text-anchor="middle" font-size="8.4" font-family="D2Coding, monospace" fill="#0c4a6e">ready</text>
+  <text x="395" y="303" text-anchor="middle" font-size="9" font-weight="700" fill="#334155">∩</text>
+  <rect x="406" y="292" width="120" height="16" rx="4" fill="#fef3c7" stroke="#b45309" stroke-width="1"/>
+  <text x="466" y="303" text-anchor="middle" font-size="8.4" font-family="D2Coding, monospace" fill="#78350f">blocked</text>
+  <text x="537" y="303" text-anchor="middle" font-size="9" font-weight="700" fill="#334155">∩</text>
+  <rect x="548" y="292" width="104" height="16" rx="4" fill="#ffe4e6" stroke="#be123c" stroke-width="1"/>
+  <text x="600" y="303" text-anchor="middle" font-size="8.4" font-family="D2Coding, monospace" fill="#9f1239">exited</text>
+  <text x="698" y="303" text-anchor="middle" font-size="8.8" font-weight="700" fill="#047857">= ∅  (Nodup)</text>
+</svg>

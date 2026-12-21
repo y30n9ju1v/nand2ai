@@ -1,11 +1,15 @@
 [[sw-ch03b-boot]]
 == 리셋부터 첫 사용자 태스크까지: 부팅 경로를 한 줄로 잇다
 
-앞의 세 장은 메모리 맵, CSR, 트랩을 각각 정의했습니다. 하지만 OS가 실제로 시작하려면 이 부품을 **순서대로** 활성화해야 합니다. 인터럽트를 먼저 켜고 스택을 나중에 만들거나, 사용자 ``mepc``를 검증하기 전에 ``mret``하면 개별 부품이 옳아도 시스템은 실패합니다.
+앞의 세 장은 메모리 맵, CSR, 트랩을 각각 정의했습니다. 하지만 OS가 실제로 시작하려면 이 부품을 **순서대로** 활성화해야 합니다. 인터럽트를 먼저 켜고 스택을 나중에 만들거나, 사용자 ``mepc``를 검증하기 전에 ``mret``하면 개별 부품이 옳아도 시스템은 실패합니다. 이 장은 리셋 벡터에서 첫 ``U-mode`` 명령 실행까지를 **여덟 단계 상태 기계**로 묶고, 쓰기 순서 불변식과 초기 ``TrapFrame`` 구성·어셈블리 부트 스텁·오류 시나리오를 끝까지 검증합니다.
+
+[[fig-sw-trap-frame]]
+.리셋에서 CSR 초기화, 128B ``TrapFrame`` 구성, ``mret`` 첫 ``U-mode`` 진입까지의 전체 부팅 경로
+image::sw-trap-frame.svg[리셋, 메모리 초기화, CSR 및 타이머 설정, 첫 TrapFrame 구성, mret U-mode 진입 흐름과 128바이트 TrapFrame 레이아웃,width=96%,align=center]
 
 === 부팅 단계와 의존성
 
-[cols="1,2,3",options="header"]
+[cols="0.7,2.1,3.2",options="header"]
 |===
 | 단계 | 설정 | 다음 단계 전에 성립해야 하는 조건
 | 0 | reset vector, 인터럽트 비활성 | PC가 ROM 범위, ``sp``는 아직 사용하지 않음
@@ -15,11 +19,16 @@
 | 4 | 메모리 보호·장치 초기화 | 사용자 영역과 MMIO 권한이 분리
 | 5 | 타이머 비교값 설정 후 인터럽트 활성 | 첫 인터럽트가 미래 시각에 예약됨
 | 6 | 첫 트랩 프레임 구성 | 사용자 PC·SP가 검증된 영역에 있음
-| 7 | ``mret`` | U-mode 첫 명령 실행
+| 7 | ``mret`` | ``U-mode`` 첫 명령 실행
 |===
+
+=== 부팅 상태 기계와 선행조건 증명
+
+부팅 실패는 대개 "값은 맞는데 **순서가 틀린** 경우"에 일어납니다. 아래 Lean 4 모델은 ``BootPhase`` 여덟 단계를 명시하고, ``enableTimerIrq``·``installTrapVector``·``enterFirstUser`` 각 전이가 앞 단계 완료를 강제하여 ``BootState.safe``를 보존함을 증명합니다.
 
 [source,lean]
 ----
+-- Os/Boot.lean
 namespace Nand2AI.Os
 
 inductive BootPhase where
@@ -28,30 +37,177 @@ inductive BootPhase where
   deriving DecidableEq, Repr
 
 structure BootState where
-  phase : BootPhase
-  irqEnabled : Bool
+  phase           : BootPhase
+  irqEnabled      : Bool
   kernelSpAligned : Bool
-  mtvecInstalled : Bool
-  userPcValid : Bool
+  bssCleared      : Bool
+  mtvecInstalled  : Bool
+  mpuReady        : Bool
+  timerArmed      : Bool
+  userPcValid     : Bool
+  userSpAligned   : Bool
+  deriving DecidableEq, Repr
 
 def BootState.safe (s : BootState) : Prop :=
-  (s.irqEnabled = true → s.phase = .timerReady ∨ s.phase = .userFrameReady ∨ s.phase = .userRunning) ∧
-  (s.phase = .userRunning → s.kernelSpAligned = true ∧
-    s.mtvecInstalled = true ∧ s.userPcValid = true)
+  (s.irqEnabled = true →
+    (s.phase = .timerReady ∨ s.phase = .userFrameReady ∨ s.phase = .userRunning) ∧
+    s.timerArmed = true ∧ s.mtvecInstalled = true ∧ s.kernelSpAligned = true) ∧
+  (s.phase = .userRunning →
+    s.kernelSpAligned = true ∧ s.bssCleared = true ∧
+    s.mtvecInstalled = true ∧ s.mpuReady = true ∧
+    s.userPcValid = true ∧ s.userSpAligned = true)
+
+def bootReset : BootState :=
+  { phase := .reset, irqEnabled := false, kernelSpAligned := false
+  , bssCleared := false, mtvecInstalled := false, mpuReady := false
+  , timerArmed := false, userPcValid := false, userSpAligned := false }
+
+theorem bootReset_safe : bootReset.safe := by
+  simp [bootReset, BootState.safe]
+
+def setupStack (s : BootState) (spAddr : Nat) : Option BootState :=
+  if s.phase = .reset ∧ spAddr % 16 = 0 then
+    some { s with phase := .stackReady, kernelSpAligned := true }
+  else none
+
+def clearMemory (s : BootState) : Option BootState :=
+  if s.phase = .stackReady then
+    some { s with phase := .memoryReady, bssCleared := true }
+  else none
+
+def installTrapVector (s : BootState) (mtvec : Nat) : Option BootState :=
+  if s.phase = .memoryReady ∧ mtvec % 4 = 0 then
+    some { s with phase := .trapReady, mtvecInstalled := true }
+  else none
+
+def initDevices (s : BootState) : Option BootState :=
+  if s.phase = .trapReady then
+    some { s with phase := .devicesReady, mpuReady := true }
+  else none
+
+def armTimer (s : BootState) (mtime mtimecmp : Nat) : Option BootState :=
+  if s.phase = .devicesReady ∧ mtime < mtimecmp then
+    some { s with phase := .timerReady, timerArmed := true }
+  else none
 
 def enableTimerIrq (s : BootState) : Option BootState :=
-  if s.phase = .timerReady then some { s with irqEnabled := true } else none
+  if s.phase = .timerReady ∧ s.timerArmed ∧ s.mtvecInstalled ∧
+     s.kernelSpAligned then
+    some { s with irqEnabled := true }
+  else none
+
+def buildUserFrame (s : BootState) (entry userSp : Nat)
+    (userBase userLimit : Nat) : Option BootState :=
+  if s.phase = .timerReady ∧ entry % 4 = 0 ∧ userSp % 16 = 0 ∧
+     userBase ≤ entry ∧ entry < userLimit ∧
+     userBase < userSp ∧ userSp ≤ userLimit then
+    some { s with
+      phase := .userFrameReady, userPcValid := true, userSpAligned := true }
+  else none
+
+def enterFirstUser (s : BootState) : Option BootState :=
+  if s.phase = .userFrameReady then
+    some { s with phase := .userRunning }
+  else none
 
 theorem early_irq_rejected (s : BootState) (h : s.phase ≠ .timerReady) :
     enableTimerIrq s = none := by
   simp [enableTimerIrq, h]
 
+theorem unarmed_timer_irq_rejected (s : BootState) (h : s.timerArmed = false) :
+    enableTimerIrq s = none := by
+  simp [enableTimerIrq, h]
+
+theorem misalign_sp_rejected (s : BootState) (sp : Nat) (h : sp % 16 ≠ 0) :
+    setupStack s sp = none := by
+  simp [setupStack, h]
+
+theorem enableTimerIrq_safe {s s' : BootState}
+    (hs : s.safe) (h : enableTimerIrq s = some s') : s'.safe := by
+  unfold enableTimerIrq at h
+  split at h
+  · rename_i hc
+    injection h with hs'
+    subst hs'
+    rcases hc with ⟨hp, ht, hm, hk⟩
+    refine ⟨fun _ => ⟨Or.inl hp, ht, hm, hk⟩, fun hrun => ?_⟩
+    rw [hp] at hrun; cases hrun
+  · cases h
+
 end Nand2AI.Os
 ----
 
-=== 첫 사용자 프레임
+[IMPORTANT]
+====
+*단조 누적 불변식이 필요한 이유*: ``BootState.safe``만으로는 ``s.phase = .userFrameReady``일 때 이전 단계(``bssCleared``, ``mpuReady``, ``userPcValid``)가 이미 끝났음을 유도할 수 없습니다. 실제 커널 명세에서는 ``phase``가 진행할수록 참 조건이 누적되는 **단조 불변식 ``BootState.inv``**를 함께 유지해야 ``enterFirstUser``의 안전성 정리가 닫힙니다.
+====
 
-첫 태스크는 일반적인 문맥 전환의 특수한 경우입니다. 저장할 이전 사용자 문맥이 없을 뿐, 복귀 형식은 3장의 트랩 프레임과 같아야 합니다.
+아래는 ``BootState.inv``를 도입해 ``enterFirstUser``의 안전성을 빈틈없이 증명한 코드입니다.
+
+[source,lean]
+----
+namespace Nand2AI.Os
+
+def BootState.inv (s : BootState) : Prop :=
+  (s.phase ≠ .reset → s.kernelSpAligned = true) ∧
+  (s.phase ∈ [.memoryReady, .trapReady, .devicesReady,
+              .timerReady, .userFrameReady, .userRunning] →
+    s.bssCleared = true) ∧
+  (s.phase ∈ [.trapReady, .devicesReady,
+              .timerReady, .userFrameReady, .userRunning] →
+    s.mtvecInstalled = true) ∧
+  (s.phase ∈ [.devicesReady, .timerReady, .userFrameReady, .userRunning] →
+    s.mpuReady = true) ∧
+  (s.phase ∈ [.timerReady, .userFrameReady, .userRunning] →
+    s.timerArmed = true) ∧
+  (s.phase ∈ [.userFrameReady, .userRunning] →
+    s.userPcValid = true ∧ s.userSpAligned = true)
+
+theorem bootReset_inv : bootReset.inv := by
+  simp [bootReset, BootState.inv]
+
+theorem enterFirstUser_preserves_inv {s s' : BootState}
+    (hi : s.inv) (h : enterFirstUser s = some s') : s'.inv := by
+  unfold enterFirstUser at h
+  split at h
+  · rename_i hp
+    injection h with hs'
+    subst hs'
+    rcases hi with ⟨hsp, hbss, hmt, hmpu, htm, huf⟩
+    refine ⟨fun _ => hsp (by simp [hp]),
+            fun _ => hbss (by simp [hp]),
+            fun _ => hmt (by simp [hp]),
+            fun _ => hmpu (by simp [hp]),
+            fun _ => htm (by simp [hp]),
+            fun _ => huf (by simp [hp])⟩
+  · cases h
+
+theorem enterFirstUser_safe {s s' : BootState}
+    (hs : s.safe) (hi : s.inv) (h : enterFirstUser s = some s') :
+    s'.safe := by
+  have hi' := enterFirstUser_preserves_inv hi h
+  unfold enterFirstUser at h
+  split at h
+  · rename_i hp
+    injection h with hs'
+    subst hs'
+    rcases hi' with ⟨hsp, hbss, hmt, hmpu, _, huf⟩
+    refine ⟨fun hirq => ?_, fun _ => ?_⟩
+    · have hprev := hs.1 hirq
+      exact ⟨Or.inr (Or.inr rfl), hprev.2⟩
+    · have hrun : ({ s with phase := .userRunning } : BootState).phase = .userRunning := rfl
+      have huf' := huf (by simp [hrun])
+      exact ⟨hsp (by simp [hrun]), hbss (by simp [hrun]),
+             hmt (by simp [hrun]), hmpu (by simp [hrun]),
+             huf'.1, huf'.2⟩
+  · cases h
+
+end Nand2AI.Os
+----
+
+=== 첫 사용자 프레임과 레지스터 추적표
+
+첫 태스크는 일반적인 문맥 전환의 특수한 경우입니다. 저장할 이전 사용자 문맥이 없을 뿐, 복귀 형식은 3장의 ``TrapFrame``(128바이트)과 같아야 합니다.
 
 [source,text]
 ----
@@ -60,18 +216,75 @@ kernel_main
   -> installPmp(userRegion)
   -> frame.mepc = entry
   -> frame.x2   = userStackTop
-  -> frame.mstatus.MPP = U
+  -> frame.mstatus.MPP = U, frame.mstatus.MPIE = 1
   -> restore frame
   -> mret
 ----
 
-[IMPORTANT]
+아래 표는 부팅 중 핵심 CSR과 스택 포인터가 각 단계에서 어떻게 변하는지 추적합니다.
+
+[cols="0.7,1.4,1.3,1.2,1.4",options="header"]
+|===
+| 단계 | ``pc`` | ``sp`` | ``mstatus.MIE`` | ``mtvec`` / ``mepc``
+| 0 | ``0x00000000`` | 미정 | ``0`` | 미정 / 미정
+| 1 | ``_start+8`` | ``0x0000FFF0`` | ``0`` | 미정 / 미정
+| 2 | ``clear_bss`` | ``0x0000FFF0`` | ``0`` | 미정 / 미정
+| 3 | ``trap_init`` | ``0x0000FFF0`` | ``0`` | ``trap_entry`` / ``0``
+| 4 | ``mpu_init`` | ``0x0000FFF0`` | ``0`` | ``trap_entry`` / ``0``
+| 5 | ``timer_init`` | ``0x0000FFF0`` | ``0`` → ``1`` | ``trap_entry`` / ``0``
+| 6 | ``launch_init`` | ``0x0000FF70`` | ``0`` (진입 준비) | ``trap_entry`` / ``0x00100000``
+| 7 | ``0x00100000`` | ``0x001FFFF0`` | ``1`` (``MPIE`` 복원) | ``trap_entry`` / ``0x00100000``
+|===
+
+=== 최소 ``RV32I`` 부트 어셈블리 스텁(``boot.s``)
+
+아래 설계 스케치는 1장의 메모리 맵(커널 RAM ``0x00000000``–``0x0000FFFF``, 타이머 ``0x00050100``–``0x00050104``)을 기준으로 0~3단계와 ``mret``을 연결합니다.
+
+[source,asm]
+----
+# 설계 스케치: boot.s (리셋 -> 스택 -> .bss -> mtvec -> kernel_main)
+.section .text.boot
+.globl _start
+_start:
+    csrrw zero, mstatus, zero       # 0단계: MIE=0, MPP=0 보장
+    li    sp, 0x0000FFF0            # 1단계: 16B 정렬 커널 스택 상단
+    la    t0, __bss_start           # 2단계: .bss 구간 0 초기화
+    la    t1, __bss_end
+1:  bge   t0, t1, 2f
+    sw    zero, 0(t0)
+    addi  t0, t0, 4
+    jal   zero, 1b
+2:  la    t0, trap_entry            # 3단계: 4B 정렬 트랩 벡터 등록
+    csrrw zero, mtvec, t0
+    csrrw zero, mscratch, sp        # 커널 스택 예비 슬롯 저장
+    jal   ra, kernel_main           # 4~7단계 실행 (복귀하지 않음)
+3:  jal   zero, 3b                  # 방어용 정지 루프
+----
+
+[NOTE]
 ====
-``mstatus.MIE``를 켜는 것과 ``mtimecmp``를 미래 값으로 설정하는 순서를 바꾸면 즉시 타이머 트랩이 발생할 수 있습니다. 부팅 증명은 각 레지스터의 값뿐 아니라 **쓰기 순서**를 포함해야 합니다.
+*교육용 17종 코어 호환성 주의*: ``li``·``la``는 어셈블러 의사명령(pseudo-instruction)으로 ``lui`` + ``addi`` 또는 ``auipc`` + ``addi``로 확장됩니다. 실제 17종 서브셋에서는 <<sw-ch10b-toolchain,10b장>>의 ISA 게이트로 확장 결과를 점검해 ``auipc``가 섞이지 않았는지 확인해야 합니다.
 ====
+
+=== 대표적인 부팅 순서 오류와 증상
+
+[cols="1.5,1.8,2.7",options="header"]
+|===
+| 잘못된 순서 | 즉시 나타나는 증상 | 예방 불변식
+| ``MIE=1`` → ``mtimecmp`` 설정 | 첫 명령 전에 타이머 트랩 폭주 | ``armTimer``가 ``mtime < mtimecmp`` 확인 후 ``timerReady`` 진입
+| ``.bss`` 초기화 전 C 호출 | 전역 큐 포인터에 쓰레기 값 | ``clearMemory`` 이전 ``installTrapVector`` 거부
+| ``userSp = 0x001FFFF4`` | ``U-mode`` 첫 프롤로그 ABI 위반 | ``buildUserFrame``에서 ``userSp % 16 = 0`` 강제
+| ``mtvec`` 하위 2비트 비정렬 | 트랩 진입 시 PC 정렬 예외 연쇄 | ``installTrapVector``에서 ``mtvec % 4 = 0`` 강제
+|===
+
+=== 연습 문제
+
+. 위 ``BootState.inv``에서 ``setupStack``·``clearMemory``·``installTrapVector``·``initDevices``·``armTimer``·``buildUserFrame``이 모두 ``inv``를 보존함을 Lean 4 정리 6개로 증명해 보세요.
+. ``mscratch``를 사용하지 않고 ``trap_entry``가 사용자 ``sp``에 프레임을 저장할 때, 악의적인 사용자 프로그램이 ``sp = 0x0000FFF0``으로 ``ecall``을 호출하면 어떤 일이 벌어지는지 메모리 맵으로 추적하세요.
+. ``mtime``과 ``mtimecmp``를 64비트(``mtimeh``/``mtimecmph``)로 초기화할 때, 상위·하위 워드를 쓰는 순서가 잘못되면 왜 "가짜 즉시 인터럽트"가 발생하는지 설명하고 안전한 3회 쓰기 순서를 적으세요.
 
 === 이 장에서 확정한 것
 
-* 리셋부터 첫 ``mret``까지를 여덟 단계로 연결했습니다.
-* 인터럽트 활성화, 트랩 벡터, 커널 스택, 사용자 진입점 사이의 선행조건을 명시했습니다.
-* 첫 사용자 실행을 별도 마법이 아니라 “초기 트랩 프레임 복원”으로 통일했습니다.
+* 리셋부터 첫 ``mret``까지를 여덟 단계와 단조 누적 불변식 ``BootState.inv``로 고정했습니다.
+* 인터럽트 활성화, 트랩 벡터, 커널 스택, 사용자 진입점 사이의 선행조건 위반이 ``none``으로 거부됨을 증명했습니다.
+* 초기 ``TrapFrame`` 구성, 단계별 CSR 추적표, ``boot.s`` 설계 스케치, 네 가지 전형적 부팅 버그를 한 장으로 연결했습니다.
