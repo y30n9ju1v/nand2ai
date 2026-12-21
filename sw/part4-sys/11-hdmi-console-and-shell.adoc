@@ -1,0 +1,190 @@
+[[sw-ch11-shell]]
+== HDMI 텍스트 콘솔과 최소 대화형 셸
+
+10장에서 사용자 프로그램을 안전하게 적재할 수 있게 됐지만, 결과를 보려면 여전히 Verilator 로그를 들여다봐야 합니다. 이 장에서는 3부의 **HDMI 더블 버퍼(``frontBuf`` / ``backBuf``)** 위에 **``8×8`` 비트맵 폰트 텍스트 콘솔**을 얹고, 키보드 MMIO(``0x00050000``) 입력을 읽어 ``ecall`` 시스템 콜로 커널과 가속기를 부르는 **최소 대화형 셸**을 완성합니다.
+
+=== 프레임버퍼 격자와 ``8×8`` 비트맵 글리프
+
+제2권 더블 버퍼 맵(``sw-double-buffer.svg``)에서 ``frontBuf``는 ``0x00010000 ~ 0x0002FFFF``, ``backBuf``는 ``0x00030000 ~ 0x0004FFFF``(각 ``128 KB``)에 놓입니다. 제1권 2부 8b장의 정수배 업스케일(``scaleShift = 3``)을 결합하면 작은 버퍼로도 선명한 텍스트 화면을 얻을 수 있습니다.
+
+[cols="1.4,1.1,1.3,1.3,1.4",options="header"]
+|===
+| 출력 타이밍 | 내부 버퍼 | ``scaleShift`` | 문자 격자 (``8×8``) | 버퍼 크기
+| ``1280×720`` (720p) | ``160×120`` | ``3`` (8×8 확대) | ``20 × 15`` (300자) | RGBA32 ``76,800 B`` (``< 128 KB``)
+| ``640×480`` (VGA) | ``320×240`` | ``1`` (2×2 확대) | ``40 × 30`` (1200자) | 1bpp ``9,600 B``
+|===
+
+각 문자는 8바이트 배열(한 행당 1바이트, MSB가 왼쪽 픽셀)로 표현합니다. 문자 ``'A'``(``0x41``)의 글리프는 다음과 같습니다.
+
+[source,text]
+----
+row 0: 0x18  ...##...    row 4: 0x7E  .######.
+row 1: 0x3C  ..####..    row 5: 0x66  .##..##.
+row 2: 0x66  .##..##.    row 6: 0x66  .##..##.
+row 3: 0x66  .##..##.    row 7: 0x00  ........
+----
+
+``writeGlyph``는 현재 커서 ``(cursorCol, cursorRow)``에서 기준 좌표 ``(cursorCol * 8, cursorRow * 8)``를 구한 뒤 각 비트가 ``1``이면 전경색, ``0``이면 배경색을 **``backBuf``에만** 씁니다. 실제 쓰기 직전에 ``px < fbWidth ∧ py < fbHeight``를 확인하므로 버퍼 바깥을 건드릴 수 없습니다.
+
+=== 콘솔 상태 기계와 스크롤 불변식
+
+콘솔의 핵심 위험은 **커서 이탈**입니다. 줄바꿈, 캐리지 리턴, 맨 끝 열 줄감기(wrap), 맨 아래 행 스크롤이 겹칠 때도 항상 ``cursorCol < cols ∧ cursorRow < rows``가 성립해야 화면 버퍼 밖 쓰기가 원천 차단됩니다.
+
+[source,lean]
+----
+-- Sys/Console.lean
+namespace Nand2AI.Sys
+
+structure ConsoleState where
+  cols      : Nat
+  rows      : Nat
+  cursorCol : Nat
+  cursorRow : Nat
+  scrollCnt : Nat
+  deriving DecidableEq, Repr
+
+/-- 핵심 불변식: 격자가 비어 있지 않으며 커서가 항상 화면 안에 있습니다. -/
+def ConsoleState.wf (c : ConsoleState) : Prop :=
+  0 < c.cols ∧ 0 < c.rows ∧ c.cursorCol < c.cols ∧ c.cursorRow < c.rows
+
+def newline (c : ConsoleState) : ConsoleState :=
+  if c.cursorRow + 1 < c.rows then
+    { c with cursorCol := 0, cursorRow := c.cursorRow + 1 }
+  else
+    { c with cursorCol := 0, cursorRow := c.rows - 1,
+             scrollCnt := c.scrollCnt + 1 }
+
+/-- 문자 1개 출력 전이: LF(0x0A), CR(0x0D), 일반 출력 및 자동 줄감기. -/
+def putc (c : ConsoleState) (ch : UInt8) : ConsoleState :=
+  if ch == 0x0A then newline c
+  else if ch == 0x0D then { c with cursorCol := 0 }
+  else if c.cursorCol + 1 < c.cols then { c with cursorCol := c.cursorCol + 1 }
+  else newline c
+
+def clear (c : ConsoleState) : ConsoleState :=
+  { c with cursorCol := 0, cursorRow := 0 }
+
+theorem newline_preserves_wf (c : ConsoleState) (h : c.wf) :
+    (newline c).wf := by
+  rcases h with ⟨hc, hr, _, _⟩
+  unfold newline ConsoleState.wf
+  split <;> refine ⟨hc, hr, hc, ?_⟩ <;> omega
+
+theorem putc_preserves_wf (c : ConsoleState) (ch : UInt8) (h : c.wf) :
+    (putc c ch).wf := by
+  unfold putc
+  split
+  · exact newline_preserves_wf c h
+  · split
+    · rcases h with ⟨hc, hr, _, hcr⟩; exact ⟨hc, hr, hc, hcr⟩
+    · split
+      · rcases h with ⟨hc, hr, _, hcr⟩
+        refine ⟨hc, hr, ?_, hcr⟩; omega
+      · exact newline_preserves_wf c h
+
+theorem clear_preserves_wf (c : ConsoleState) (h : c.wf) :
+    (clear c).wf := by
+  rcases h with ⟨hc, hr, _, _⟩
+  exact ⟨hc, hr, hc, hr⟩
+
+/-- 임의 길이의 문자열 출력도 커서 범위 불변식을 절대 깨지 않습니다. -/
+theorem puts_preserves_wf (cs : List UInt8) (c : ConsoleState) (h : c.wf) :
+    (cs.foldl putc c).wf := by
+  induction cs generalizing c with
+  | nil => exact h
+  | cons ch rest ih => exact ih (putc c ch) (putc_preserves_wf c ch h)
+
+theorem scroll_at_bottom (c : ConsoleState) (h : c.wf)
+    (hbot : c.cursorRow = c.rows - 1) :
+    (newline c).cursorRow = c.rows - 1 ∧
+    (newline c).scrollCnt = c.scrollCnt + 1 := by
+  rcases h with ⟨_, hr, _, _⟩
+  have hnot : ¬ (c.cursorRow + 1 < c.rows) := by omega
+  simp [newline, hnot]
+
+def glyphPixelCoord (c : ConsoleState) (dx dy : Fin 8) : Nat × Nat :=
+  (c.cursorCol * 8 + dx.val, c.cursorRow * 8 + dy.val)
+
+theorem glyphPixelCoord_in_bounds (c : ConsoleState) (dx dy : Fin 8)
+    (h : c.wf) :
+    (glyphPixelCoord c dx dy).1 < c.cols * 8 ∧
+    (glyphPixelCoord c dx dy).2 < c.rows * 8 := by
+  rcases h with ⟨_, _, hcc, hcr⟩
+  have hx := dx.isLt
+  have hy := dy.isLt
+  simp only [glyphPixelCoord]
+  constructor <;> omega
+
+end Nand2AI.Sys
+----
+
+``glyphPixelCoord_in_bounds``는 ``c.wf``가 유지되는 한 어떤 글리프의 어떤 픽셀 ``(dx, dy)``도 ``(cols * 8) × (rows * 8)`` 버퍼 경계를 넘지 못함을 보장합니다. 출력 완료 뒤에는 ``SYS_VSYNC_SWAP`` 시스템 콜로 ``vsync`` 타이밍에 맞춰 ``frontBuf``와 ``backBuf``를 교체합니다.
+
+=== 키보드 MMIO와 최소 대화형 셸
+
+셸은 ``U-mode``에서 실행되므로 하드웨어 레지스터를 직접 만지지 않고 **``ecall``**로 커널에 요청합니다. 키보드 MMIO(``0x00050000``)의 하위 8비트는 ASCII 코드이고 비트 8은 입력 준비 플래그(``valid``)입니다. 커널은 ``SYS_GETC`` 안에서 ``0x00050000``을 폴링해 ``valid = 1``일 때 문자 1바이트를 반환합니다.
+
+[cols="0.9,1.1,1.6,2.4",options="header"]
+|===
+| 명령 | 토큰 | ``ecall`` 번호 (``a7``) | 동작 설명
+| ``help`` | ``.help`` | ``SYS_WRITE`` (``1``) | 사용 가능한 셸 명령 목록 출력
+| ``ps`` | ``.ps`` | ``SYS_PS`` (``3``) | ``Nand2AI.Os.Scheduler`` PID 목록 조회
+| ``mem`` | ``.mem`` | ``SYS_MEMINFO`` (``4``) | 힙 가용 블록·``Region`` 경계 출력
+| ``edge`` | ``.edge`` | ``SYS_SPAWN_EDGE`` (``5``) | PID 1(GPU 에지 검출 → ``backBuf``) 기동
+| ``llm`` | ``.llm`` | ``SYS_SPAWN_LLM`` (``6``) | PID 2(NPU+GPU 트랜스포머 생성) 기동
+| ``clear`` | ``.clear`` | ``SYS_CLEAR`` (``7``) | ``backBuf`` 초기화 + ``clear`` + ``vsync`` 스왑
+|===
+
+실행 중 키보드에서 **``Ctrl+C``(``0x03``)**가 들어오면 셸은 ``SYS_CANCEL``(``8``)을 발행해 활성 추론 작업을 안전하게 중단하고 프롬프트(``n2ai> ``)로 돌아옵니다.
+
+[source,lean]
+----
+-- Sys/Shell.lean
+namespace Nand2AI.Sys
+
+def kbdMmioAddr : Nat := 0x00050000
+
+inductive ShellCmd where
+  | help | ps | mem | edge | llm | clear | unknown
+  deriving DecidableEq, Repr
+
+/-- 앞뒤 공백·개행을 제거한 명령 문자열을 내부 명령으로 분류합니다. -/
+def parseCmd (s : String) : ShellCmd :=
+  match s with
+  | "help"  => .help
+  | "ps"    => .ps
+  | "mem"   => .mem
+  | "edge"  => .edge
+  | "llm"   => .llm
+  | "clear" => .clear
+  | _       => .unknown
+
+/-- Ctrl+C(ETX, 0x03) 취소 신호 판별. -/
+def isCancelByte (b : UInt8) : Bool := b == 0x03
+
+theorem parseCmd_help : parseCmd "help" = .help := by rfl
+theorem isCancelByte_etx : isCancelByte 0x03 = true := by rfl
+theorem isCancelByte_lf : isCancelByte 0x0A = false := by rfl
+
+end Nand2AI.Sys
+----
+
+[source,text]
+----
+; 설계 스케치 — U-mode 셸의 ecall 호출 스텁 (RV32I)
+sys_getc:                     ; 0x00050000 폴링은 M-mode 커널이 대행
+    li   a7, 2                ; SYS_GETC
+    ecall                     ; 반환값: a0 = ASCII (없으면 -1)
+    ret
+
+sys_spawn_llm:
+    li   a7, 6                ; SYS_SPAWN_LLM
+    ecall                     ; 반환값: a0 = pid (2) 또는 오류 코드
+    ret
+----
+
+=== 이 장에서 얻은 것
+
+* ``8×8`` 비트맵 폰트를 ``backBuf``에 그리는 구조와 ``720p``(``160×120`` 확대) / ``VGA`` 격자 계산을 정리했습니다.
+* ``putc_preserves_wf``, ``puts_preserves_wf``, ``scroll_at_bottom``, ``glyphPixelCoord_in_bounds``로 커서·픽셀 경계를 증명했습니다.
+* ``0x00050000`` 키보드 MMIO와 ``ecall`` 경계 위에서 ``help``/``ps``/``mem``/``edge``/``llm``/``clear`` 셸을 설계했습니다.

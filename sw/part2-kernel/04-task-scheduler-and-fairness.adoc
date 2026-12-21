@@ -1,0 +1,219 @@
+[[sw-ch04-scheduler]]
+== 태스크 스케줄러와 공정성 증명
+
+1부에서 ``RV32I`` 위에 ``M/U`` 특권 모드와 트랩 진입·복귀를 올렸고, 타이머 인터럽트 시 **``x0 = 0``과 레지스터 컨텍스트가 완전히 보존**되는 ``TrapFrame`` 계약을 확정했습니다. 이제 2부 첫 장에서는 여러 사용자 태스크가 단일 CPU를 번갈아 쓰도록 제어하는 **라운드 로빈(round-robin) 스케줄러**를 설계하고, **준비 큐 중복 없음**, **현재 태스크 분리**, **유계 공정성(기아 없음)**을 Lean 4로 증명합니다.
+
+=== 태스크 상태와 태스크 제어 블록(TCB)
+
+각 태스크는 고유 식별자 ``TaskId``를 가지며 ``ready``(대기), ``running``(실행 중), ``blocked``(IPC·가속기 완료 대기) 세 상태 중 하나에 놓입니다. 제1권(``hw/``)의 32비트 ``RV32I`` 메모리 계약을 따라 메모리 경계는 반드시 **4바이트 워드 정렬(``base % 4 = 0``, ``limit % 4 = 0``)**을 만족합니다.
+
+[source,lean]
+----
+-- Os/Scheduler.lean
+namespace Nand2AI.Os
+
+abbrev TaskId := Nat
+
+inductive TaskState where
+  | ready
+  | running
+  | blocked
+  deriving DecidableEq, Repr
+
+/-- 32비트 RV32I 워드 정렬이 강제된 태스크 메모리 영역 [base, limit) -/
+structure MemBounds where
+  base        : Nat
+  limit       : Nat
+  hBaseAlign  : base % 4 = 0
+  hLimitAlign : limit % 4 = 0
+  hOrder      : base ≤ limit
+
+/-- 태스크 제어 블록(TCB): PID, 상태, TrapFrame(1부), 메모리 경계, 타임 슬라이스 -/
+structure TCB where
+  pid     : TaskId
+  state   : TaskState
+  frame   : TrapFrame
+  mem     : MemBounds
+  quantum : Nat
+  hQuant  : quantum > 0
+
+end Nand2AI.Os
+----
+
+``quantum > 0``을 타입에 묶으면 타임 슬라이스가 0이라 선점이 불가능한 TCB는 구성 자체가 불가능합니다. 1부의 트랩 핸들러는 ``M-mode`` 진입 시 현재 ``TrapFrame``을 TCB에 저장하고, 아래 스케줄러가 고른 다음 태스크의 ``TrapFrame``을 복원한 뒤 ``mret``으로 ``U-mode``에 복귀합니다.
+
+=== 라운드 로빈 스케줄러 상태 기계
+
+스케줄러는 실행 중인 ``current``, FIFO 준비 큐 ``ready``, 대기 큐 ``blocked`` 세 필드로 표현합니다. 타이머 인터럽트마다 ``Scheduler.tick``이 한 번 실행되어 실행 중이던 태스크를 큐 꼬리로 보내고 머리 태스크를 올립니다.
+
+[source,text]
+----
+tick 이전:  current = some p1,  ready = [p2, p3, p4]   (p1 → 꼬리 이동)
+tick 이후:  current = some p2,  ready = [p3, p4, p1]
+----
+
+[source,lean]
+----
+namespace Nand2AI.Os
+
+structure Scheduler where
+  current : Option TaskId
+  ready   : List TaskId
+  blocked : List TaskId
+  deriving Repr
+
+/-- 타이머 틱(타임 슬라이스 만료) 시 한 번의 라운드 로빈 문맥 교환 -/
+def Scheduler.tick (s : Scheduler) : Scheduler :=
+  match s.current, s.ready with
+  | none, []               => s
+  | none, next :: rest     => { s with current := some next, ready := rest }
+  | some _, []             => s
+  | some cur, next :: rest => { s with current := some next, ready := rest ++ [cur] }
+
+def Scheduler.tickN : Nat → Scheduler → Scheduler
+  | 0, s     => s
+  | n + 1, s => Scheduler.tickN n s.tick
+
+/-- 현재 태스크를 대기(blocked)로 옮기고 다음 준비 태스크 실행 -/
+def Scheduler.blockCurrent (s : Scheduler) : Scheduler :=
+  match s.current, s.ready with
+  | none, _              => s
+  | some cur, []         => { s with current := none, blocked := s.blocked ++ [cur] }
+  | some cur, next :: rs =>
+    { current := some next, ready := rs, blocked := s.blocked ++ [cur] }
+
+/-- 대기 태스크를 준비 큐 꼬리에 중복 없이 복귀 -/
+def Scheduler.unblock (s : Scheduler) (pid : TaskId) : Scheduler :=
+  if pid ∈ s.ready || s.current == some pid then s
+  else { s with ready := s.ready ++ [pid], blocked := s.blocked.filter (· ≠ pid) }
+
+end Nand2AI.Os
+----
+
+=== 핵심 불변식: 중복 없음과 현재 태스크 분리
+
+같은 PID가 ``ready``에 두 번 들어가거나 이미 실행 중인 태스크가 ``ready``에 남아 있으면 이중 실행 사고가 납니다. 이 두 성질을 ``WellFormed``로 묶고 ``tick``이 영구히 보존함을 증명합니다.
+
+[source,lean]
+----
+namespace Nand2AI.Os
+
+structure Scheduler.WellFormed (s : Scheduler) : Prop where
+  nodup_ready_queue    : s.ready.Nodup
+  current_not_in_ready : ∀ pid, s.current = some pid → pid ∉ s.ready
+
+theorem tick_preserves_nodup (s : Scheduler) (hwf : s.WellFormed) :
+    s.tick.ready.Nodup := by
+  cases hc : s.current with
+  | none =>
+    cases hr : s.ready with
+    | nil => simp [Scheduler.tick, hc, hr]
+    | cons next rest =>
+      have hnd := hwf.nodup_ready_queue
+      rw [hr, List.nodup_cons] at hnd; simp [Scheduler.tick, hc, hr, hnd.2]
+  | some cur =>
+    cases hr : s.ready with
+    | nil => simp [Scheduler.tick, hc, hr]
+    | cons next rest =>
+      have hnd := hwf.nodup_ready_queue
+      have hnot := hwf.current_not_in_ready cur hc
+      rw [hr, List.nodup_cons] at hnd; rw [hr] at hnot
+      have hcur_rest : cur ∉ rest := fun h => hnot (List.mem_cons_of_mem next h)
+      simp only [Scheduler.tick, hc, hr, List.nodup_append]
+      refine ⟨hnd.2, List.nodup_singleton cur, fun a ha b hb hEq => ?_⟩
+      simp only [List.mem_singleton] at hb
+      subst hb; subst hEq; exact hcur_rest ha
+
+theorem tick_preserves_current_not_in_ready (s : Scheduler) (hwf : s.WellFormed) :
+    ∀ pid, s.tick.current = some pid → pid ∉ s.tick.ready := by
+  intro pid hp
+  cases hc : s.current with
+  | none =>
+    cases hr : s.ready with
+    | nil => simp [Scheduler.tick, hc, hr] at hp
+    | cons next rest =>
+      simp only [Scheduler.tick, hc, hr, Option.some.injEq] at hp ⊢
+      subst hp; have hnd := hwf.nodup_ready_queue
+      rw [hr, List.nodup_cons] at hnd; exact hnd.1
+  | some cur =>
+    cases hr : s.ready with
+    | nil => simp [Scheduler.tick, hc, hr]
+    | cons next rest =>
+      simp only [Scheduler.tick, hc, hr, Option.some.injEq] at hp ⊢
+      subst hp
+      have hnd := hwf.nodup_ready_queue; have hnot := hwf.current_not_in_ready cur hc
+      rw [hr, List.nodup_cons] at hnd; rw [hr] at hnot
+      intro hmem
+      rcases List.mem_append.mp hmem with hrest | hsing
+      · exact hnd.1 hrest
+      · rw [List.mem_singleton] at hsing; subst hsing; exact hnot (by simp)
+
+theorem tick_preserves_wellFormed (s : Scheduler) (hwf : s.WellFormed) :
+    s.tick.WellFormed :=
+  ⟨tick_preserves_nodup s hwf, tick_preserves_current_not_in_ready s hwf⟩
+
+theorem tickN_preserves_wellFormed :
+    ∀ n (s : Scheduler), s.WellFormed → (Scheduler.tickN n s).WellFormed
+  | 0, _, hwf     => hwf
+  | n + 1, s, hwf =>
+    tickN_preserves_wellFormed n s.tick (tick_preserves_wellFormed s hwf)
+
+end Nand2AI.Os
+----
+
+=== 유계 공정성: ``ready.length`` 틱 안의 실행 보장
+
+``ready = pre ++ pid {two-colons} post``로 쪼개면 매 틱마다 ``pre``의 원소가 하나씩 소비되므로 정확히 ``pre.length + 1``틱 뒤에 ``pid``가 ``current``가 됩니다. 따라서 **어떤 준비 태스크도 최대 ``ready.length`` 틱 안에 반드시 실행**되어 기아(starvation)가 원천 차단됩니다.
+
+[source,lean]
+----
+namespace Nand2AI.Os
+
+theorem ready_runs_at_pos :
+    ∀ (pre post : List TaskId) (pid : TaskId) (s : Scheduler),
+      s.ready = pre ++ pid :: post →
+      (Scheduler.tickN (pre.length + 1) s).current = some pid := by
+  intro pre; induction pre with
+  | nil =>
+    intro post pid s hr
+    cases hc : s.current <;> simp [Scheduler.tickN, Scheduler.tick, hc, hr]
+  | cons x xs ih =>
+    intro post pid s hr
+    cases hc : s.current with
+    | none =>
+      have hstep : s.tick.ready = xs ++ pid :: post := by simp [Scheduler.tick, hc, hr]
+      simpa [Scheduler.tickN, List.length_cons] using ih post pid s.tick hstep
+    | some cur =>
+      have hstep : s.tick.ready = xs ++ pid :: (post ++ [cur]) := by
+        simp [Scheduler.tick, hc, hr, List.append_assoc]
+      simpa [Scheduler.tickN, List.length_cons] using ih (post ++ [cur]) pid s.tick hstep
+
+theorem mem_split {α : Type} {x : α} :
+    ∀ {l : List α}, x ∈ l → ∃ pre post, l = pre ++ x :: post
+  | [], h => nomatch h
+  | a :: as, h => by
+    cases h with
+    | head => exact ⟨[], as, rfl⟩
+    | tail _ ht =>
+      obtain ⟨pre, post, heq⟩ := mem_split ht; exact ⟨a :: pre, post, by simp [heq]⟩
+
+/-- 유계 공정성: ready에 있는 모든 태스크는 1..ready.length 틱 안에 실행된다 -/
+theorem bounded_fairness (s : Scheduler) (pid : TaskId) (hmem : pid ∈ s.ready) :
+    ∃ k, 1 ≤ k ∧ k ≤ s.ready.length ∧ (Scheduler.tickN k s).current = some pid := by
+  obtain ⟨pre, post, heq⟩ := mem_split hmem
+  refine ⟨pre.length + 1, by omega, ?_, ready_runs_at_pos pre post pid s heq⟩
+  rw [heq]; simp only [List.length_append, List.length_cons]; omega
+
+end Nand2AI.Os
+----
+
+[TIP]
+====
+*가속기 대기와의 연결*: 3부 NPU 드라이버가 장시간 추론 대기를 ``blockCurrent``로 넘기고 완료 인터럽트에서 ``unblock``으로 복귀시켜도, ``ready``에 들어온 시점부터는 동일한 ``ready.length`` 상한이 성립합니다.
+====
+
+=== 이 장에서 확정한 것
+
+* ``TaskState``, 4바이트 정렬 ``MemBounds``, 1부 ``TrapFrame``을 묶은 ``TCB``를 정의했습니다.
+* ``tick``이 ``nodup_ready_queue``와 ``current_not_in_ready``를 임의의 ``n``틱에 걸쳐 보존함을 증명했습니다(``axiom`` 0, ``sorry`` 0).
+* 모든 준비 태스크가 ``1 ≤ k ≤ ready.length`` 틱 안에 실행되는 **유계 공정성(``bounded_fairness``)**을 증명했습니다.

@@ -1,0 +1,188 @@
+[[sw-ch10-loader]]
+== RV32I 호출 규약과 최소 바이너리 로더
+
+3부까지 이종 가속기 드라이버와 ``M/U`` 특권 경계가 갖춰졌습니다. 이제 커널 위에서 **독립된 사용자 프로그램**을 실제로 띄우려면 두 가지 시스템 약속이 필요합니다. 하나는 함수끼리 레지스터와 스택을 주고받는 **``RV32I`` 호출 규약**이고, 다른 하나는 제1권(``hw/``)의 4바이트 정렬 ``.hex`` 산출물을 사용자 영역(``Region``) 안에 안전하게 적재하는 **최소 로더**입니다.
+
+이 장은 ``Nand2AI.Sys`` 네임스페이스에서 두 계약을 정의하고, 핵심 불변식(피호출자 보존 레지스터 복원, 16바이트 스택 정렬, 로더 적재 영역 경계·정렬·무오버플로·무충돌)을 Lean 4로 직접 증명합니다.
+
+=== RV32I ``ilp32`` 호출 규약과 스택 프레임
+
+``RV32I``는 32개 범용 레지스터(``x0``~``x31``, 각 32비트)를 가지며, ``hw/``가 보장하듯 ``x0``은 항상 ``0``입니다. ``ilp32`` ABI는 레지스터를 **호출자 보존(caller-saved)**과 **피호출자 보존(callee-saved)**으로 나눕니다.
+
+[cols="1.2,1.0,1.3,2.5",options="header"]
+|===
+| 레지스터 | ABI 별칭 | 보존 책임 | 용도
+| ``x0`` | ``zero`` | 하드웨어 고정 | 항상 ``0`` (쓰기 무시)
+| ``x1`` | ``ra`` | 호출자 보존 | 복귀 주소 (``jal``/``jalr``, 중첩 시 저장)
+| ``x2`` | ``sp`` | **피호출자 보존** | 스택 포인터 (16바이트 정렬 유지)
+| ``x3`` / ``x4`` | ``gp`` / ``tp`` | 고정/플랫폼 | 전역·스레드 포인터
+| ``x5``~``x7``, ``x28``~``x31`` | ``t0``~``t6`` | 호출자 보존 | 임시 계산용
+| ``x8``~``x9``, ``x18``~``x27`` | ``s0``~``s11`` | **피호출자 보존** | 호출을 넘어 유지할 지역 상태 (``s0``=``fp``)
+| ``x10``~``x17`` | ``a0``~``a7`` | 호출자 보존 | 인자·반환값 (``a7``: ``ecall`` 번호)
+|===
+
+스택은 높은 주소에서 낮은 주소로 자라며, 진입 시점에 ``sp``는 **16바이트 배수**에 맞춥니다. ``ra``, ``s0``, ``s1``을 저장하는 전형적인 16바이트 프레임 레이아웃은 다음과 같습니다.
+
+[source,text]
+----
+높은 주소  +-------------------------+  <- old sp (16B 정렬)
+  sp + 12  | 저장된 ra (4B)           |  sw ra, 12(sp)
+  sp +  8  | 저장된 s0 / fp (4B)      |  sw s0,  8(sp)
+  sp +  4  | 저장된 s1 (4B)           |  sw s1,  4(sp)
+  sp +  0  | 예비 슬롯 / 정렬 패딩(4B) |  addi sp, sp, -16
+낮은 주소  +-------------------------+
+----
+
+==== 레지스터 보존과 ``x0 = 0`` 증명
+
+프롤로그가 저장한 ``ra``, ``sp``, ``s0``, ``s1``을 에필로그가 그대로 되살리면, 함수 본문이 임시·인자 레지스터를 자유롭게 덮어써도 호출자의 복귀 상태와 ``x0 = 0`` 불변식은 깨지지 않습니다.
+
+[source,lean]
+----
+-- Sys/CallingConv.lean
+namespace Nand2AI.Sys
+
+abbrev RegIdx := Fin 32
+abbrev RegFile := RegIdx → Nat
+
+def regZero : RegIdx := ⟨0, by omega⟩
+def regRa   : RegIdx := ⟨1, by omega⟩
+def regSp   : RegIdx := ⟨2, by omega⟩
+def regS0   : RegIdx := ⟨8, by omega⟩
+def regS1   : RegIdx := ⟨9, by omega⟩
+
+/-- RV32I ilp32 피호출자 보존 레지스터 판별 (sp, s0-s1, s2-s11). -/
+def isCalleeSaved (r : RegIdx) : Bool :=
+  r.val == 2 || r.val == 8 || r.val == 9 || (18 <= r.val && r.val <= 27)
+
+/-- 16바이트 경계 내림 정렬. -/
+def align16 (n : Nat) : Nat := (n / 16) * 16
+
+theorem align16_mod (n : Nat) : align16 n % 16 = 0 := by
+  unfold align16; omega
+
+/-- x0 = 0 하드웨어 불변식을 유지하는 레지스터 쓰기. -/
+def writeReg (rf : RegFile) (r : RegIdx) (v : Nat) : RegFile :=
+  fun i => if i = regZero then 0 else if i = r then v else rf i
+
+structure FrameSnap where
+  (savedRa savedSp savedS0 savedS1 : Nat)
+  deriving DecidableEq, Repr
+
+def saveFrame (rf : RegFile) : FrameSnap :=
+  { savedRa := rf regRa, savedSp := rf regSp
+  , savedS0 := rf regS0, savedS1 := rf regS1 }
+
+def restoreFrame (rf : RegFile) (snap : FrameSnap) : RegFile :=
+  let r1 := writeReg rf regRa snap.savedRa
+  let r2 := writeReg r1 regSp snap.savedSp
+  let r3 := writeReg r2 regS0 snap.savedS0
+  writeReg r3 regS1 snap.savedS1
+
+/-- 에필로그 복원 후 x0=0과 ra/sp/s0/s1이 호출 전 값으로 보존됩니다. -/
+theorem callee_saved_preserved (rf body : RegFile) :
+    let out := restoreFrame body (saveFrame rf)
+    out regZero = 0 ∧ out regRa = rf regRa ∧ out regSp = rf regSp ∧
+    out regS0 = rf regS0 ∧ out regS1 = rf regS1 := by
+  simp [restoreFrame, saveFrame, writeReg,
+        regZero, regRa, regSp, regS0, regS1]
+
+end Nand2AI.Sys
+----
+
+[NOTE]
+====
+*``s2``~``s11`` 확장*: 대형 함수는 사용하는 ``s`` 레지스터 수에 맞춰 프레임을 ``16 * k``바이트로 늘립니다. 위 ``FrameSnap``은 최소 모형이며, ``s2``~``s11``을 추가해도 증명 전술은 동일한 ``simp`` 한 줄입니다.
+====
+
+=== 최소 플랫 바이너리 로더
+
+사용자 프로그램은 복잡한 ELF 동적 링커 대신 **``.text``, ``.data``, ``.bss`` 세 구간**만 담은 플랫 이미지로 적재합니다. ``hw/`` 어셈블러의 32비트 리틀엔디언 ``.hex`` 워드가 그대로 ``.text``와 ``.data``에 들어가고, ``.bss``는 적재 직후 ``0``으로 채웁니다.
+
+[source,lean]
+----
+-- Sys/Loader.lean
+namespace Nand2AI.Sys
+
+/-- 2부(Nand2AI.Os.Region)와 동일한 U-mode 메모리 영역 서술자. -/
+structure Region where
+  (base size : Nat)
+  deriving DecidableEq, Repr
+
+/-- 플랫 사용자 프로그램 이미지. bss는 data 직후(dataBase+dataSize)에 배치. -/
+structure ProgramImage where
+  (entry textBase textSize dataBase dataSize bssSize : Nat)
+  deriving DecidableEq, Repr
+
+def u32Limit : Nat := 0x100000000
+
+def ProgramImage.bssBase (img : ProgramImage) : Nat :=
+  img.dataBase + img.dataSize
+
+/-- 4바이트 정렬, 32비트 오버플로 없음, U-mode Region 포함 여부 검사. -/
+def fitsInRegion (r : Region) (base size : Nat) : Bool :=
+  decide (base % 4 = 0) && decide (size % 4 = 0) &&
+  decide (base + size ≤ u32Limit) &&
+  decide (r.base ≤ base) && decide (base + size ≤ r.base + r.size)
+
+def disjoint (b1 s1 b2 s2 : Nat) : Bool :=
+  decide (b1 + s1 ≤ b2) || decide (b2 + s2 ≤ b1)
+
+/-- 커널 로더 검증기: 적재 전 모든 안전 조건을 한 번에 검사합니다. -/
+def validateImage (u : Region) (img : ProgramImage) : Bool :=
+  fitsInRegion u img.textBase img.textSize &&
+  fitsInRegion u img.dataBase img.dataSize &&
+  fitsInRegion u img.bssBase  img.bssSize  &&
+  disjoint img.textBase img.textSize img.dataBase img.dataSize &&
+  disjoint img.textBase img.textSize img.bssBase  img.bssSize  &&
+  decide (0 < img.textSize) && decide (img.entry % 4 = 0) &&
+  decide (img.textBase ≤ img.entry) &&
+  decide (img.entry < img.textBase + img.textSize)
+
+theorem validateImage_entry_valid (u : Region) (img : ProgramImage)
+    (h : validateImage u img = true) :
+    img.entry % 4 = 0 ∧ img.textBase ≤ img.entry ∧
+    img.entry < img.textBase + img.textSize := by
+  simp only [validateImage, Bool.and_eq_true, decide_eq_true_eq] at h
+  rcases h with ⟨_, _, _, _, _, _, hAlign, hLo, hHi⟩
+  exact ⟨hAlign, hLo, hHi⟩
+
+theorem validateImage_text_in_region (u : Region) (img : ProgramImage)
+    (h : validateImage u img = true) :
+    u.base ≤ img.textBase ∧
+    img.textBase + img.textSize ≤ u.base + u.size ∧
+    img.textBase + img.textSize ≤ u32Limit := by
+  simp only [validateImage, Bool.and_eq_true, decide_eq_true_eq] at h
+  rcases h with ⟨hText, _, _, _, _, _, _, _, _⟩
+  simp only [fitsInRegion, Bool.and_eq_true, decide_eq_true_eq] at hText
+  rcases hText with ⟨_, _, hOv, hLo, hHi⟩
+  exact ⟨hLo, hHi, hOv⟩
+
+theorem validateImage_text_data_disjoint (u : Region) (img : ProgramImage)
+    (h : validateImage u img = true) :
+    img.textBase + img.textSize ≤ img.dataBase ∨
+    img.dataBase + img.dataSize ≤ img.textBase := by
+  simp only [validateImage, Bool.and_eq_true, decide_eq_true_eq] at h
+  rcases h with ⟨_, _, _, hTD, _, _, _, _, _⟩
+  simp only [disjoint, Bool.or_eq_true, decide_eq_true_eq] at hTD
+  exact hTD
+
+end Nand2AI.Sys
+----
+
+=== 커널 적재 절차와 ``mret`` 진입
+
+검증기 ``validateImage``가 ``true``를 돌려준 뒤에만 커널은 아래 순서로 사용자 프로세스를 기동합니다.
+
+. **``.hex`` 워드 복사**: ``textSize / 4``개 및 ``dataSize / 4``개 워드를 ``textBase``, ``dataBase``에 순서대로 씁니다.
+. **``.bss`` 0 초기화**: ``bssBase``부터 ``bssSize``바이트를 ``0``으로 채웁니다.
+. **초기 컨텍스트 설정**: ``mepc ← img.entry``, ``sp ← align16 (u.base + u.size)``, ``a0/a1``에 인자를 놓습니다.
+. **특권 전환**: ``mstatus.MPP ← U-mode``로 설정하고 ``mret``을 실행해 사용자 공간으로 점프합니다.
+
+검증이 실패하면(정렬이 어긋난 ``entry``, 영역 밖 ``bssSize``, 32비트 주소 감싸기 등) 커널은 메모리를 건드리지 않고 즉시 오류 코드를 반환합니다. 덕분에 잘못된 바이너리가 커널이나 다른 프로세스 영역을 덮어쓰는 사고가 **적재 전 단계에서** 차단됩니다.
+
+=== 이 장에서 얻은 것
+
+* ``RV32I`` ``ilp32`` 호출 규약의 caller/callee-saved 경계와 16바이트 스택 프레임을 고정했습니다.
+* ``callee_saved_preserved``로 에필로그 복원 후 ``x0 = 0``과 ``ra``/``sp``/``s0``/``s1`` 보존을, ``align16_mod``로 16바이트 정렬을 증명했습니다.
+* ``ProgramImage``와 ``validateImage``로 4바이트 정렬·오버플로 방지·``U-mode`` ``Region`` 격리·세그먼트 무충돌을 확인했습니다.

@@ -1,5 +1,5 @@
-= NAND에서 AI까지
-Lean 4로 증명하며 만드는 RISC-V CPU, GPU, NPU, 그리고 Transformer
+= NAND에서 AI까지: 하드웨어 편
+Lean 4로 증명하며 만드는 RISC-V CPU, GPU(+HDMI), NPU, 그리고 Transformer
 :doctype: book
 :encoding: utf-8
 :lang: ko
@@ -41,18 +41,31 @@ include::00-preface.adoc[]
 = 1부: RISC-V(RV32I) CPU와 운영체제
 
 include::part1-cpu/00-preface.adoc[]
+
 include::part1-cpu/01-boolean-logic-and-gates.adoc[]
+
 include::part1-cpu/02-boolean-arithmetic.adoc[]
+
 include::part1-cpu/03-sequential-logic.adoc[]
+
 include::part1-cpu/04-machine-language.adoc[]
+
 include::part1-cpu/05-computer-architecture.adoc[]
+
 include::part1-cpu/06-assembler.adoc[]
+
 include::part1-cpu/07-vm-stack-arithmetic.adoc[]
+
 include::part1-cpu/08-vm-program-control.adoc[]
+
 include::part1-cpu/09-compiler-syntax-analysis.adoc[]
+
 include::part1-cpu/10-compiler-code-generation.adoc[]
+
 include::part1-cpu/11-operating-system.adoc[]
+
 include::part1-cpu/12-bringing-it-together.adoc[]
+
 include::part1-cpu/13-what-verification-bought-us.adoc[]
 
 // ============================================================================
@@ -63,15 +76,25 @@ include::part1-cpu/13-what-verification-bought-us.adoc[]
 = 2부: 프로그램 가능한 병렬 코어(GPU)
 
 include::part2-gpu/00-preface.adoc[]
+
 include::part2-gpu/01-simt-lane.adoc[]
+
 include::part2-gpu/02-divergence-and-predication.adoc[]
+
 include::part2-gpu/03-warp-scheduler.adoc[]
+
 include::part2-gpu/04-shared-memory.adoc[]
+
 include::part2-gpu/05-tiling.adoc[]
+
 include::part2-gpu/06-multicore.adoc[]
+
 include::part2-gpu/07-compiler-kernels.adoc[]
+
 include::part2-gpu/08-edge-detection-capstone.adoc[]
+
 include::part2-gpu/08b-hdmi-display-output.adoc[]
+
 include::part2-gpu/09-retrospective.adoc[]
 
 // ============================================================================
@@ -82,15 +105,25 @@ include::part2-gpu/09-retrospective.adoc[]
 = 3부: NPU와 비전 추론
 
 include::part3-npu/00-preface.adoc[]
+
 include::part3-npu/01-npu-architecture-and-mac.adoc[]
+
 include::part3-npu/02-systolic-array.adoc[]
+
 include::part3-npu/03-npu-isa-and-coprocessor.adoc[]
+
 include::part3-npu/04-quantization-fixed-point.adoc[]
+
 include::part3-npu/05-compiler-extension-and-integration.adoc[]
+
 include::part3-npu/06-image-processing-pipeline.adoc[]
+
 include::part3-npu/07-mario-policy-inference.adoc[]
+
 include::part3-npu/08-quantization-error-propagation.adoc[]
+
 include::part3-npu/09-mario-playthrough.adoc[]
+
 include::part3-npu/10-what-npu-verification-bought-us.adoc[]
 
 // ============================================================================
@@ -101,14 +134,23 @@ include::part3-npu/10-what-npu-verification-bought-us.adoc[]
 = 4부: 트랜스포머 추론
 
 include::part4-transformer/00-preface.adoc[]
+
 include::part4-transformer/01-attention-as-matmul.adoc[]
+
 include::part4-transformer/02-softmax-approximation.adoc[]
+
 include::part4-transformer/03-multihead-and-layernorm.adoc[]
+
 include::part4-transformer/04-dynamic-sequence-length.adoc[]
+
 include::part4-transformer/05-kv-cache.adoc[]
+
 include::part4-transformer/06-error-propagation-deep.adoc[]
+
 include::part4-transformer/07-compiler-extension-attention.adoc[]
+
 include::part4-transformer/08-capstone-tiny-transformer.adoc[]
+
 include::part4-transformer/09-retrospective.adoc[]
 
 // ============================================================================

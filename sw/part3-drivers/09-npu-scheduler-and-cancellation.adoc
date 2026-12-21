@@ -1,0 +1,229 @@
+[[sw-ch09-npu-driver]]
+== NPU 작업 스케줄러와 취소 안전성
+
+제1권 3부에서 만든 시스톨릭 어레이 NPU는 고정 크기 행렬 곱셈을 고속으로 실행하며, **한 번 시작(``NPU.START``)하면 완료될 때까지 중간에 멈추거나 입력 레지스터를 덮어쓸 수 없는** 하드웨어(``controller_busy_ignores_writes``)입니다. 이 장에서는 여러 프로세스가 NPU를 공유할 때 필요한 작업 스케줄러와, **프로세스 종료·취소 요청이 날아왔을 때 기기 소유권과 결과 신뢰성을 망가뜨리지 않는 취소 안전성(cancellation safety)**을 Lean 4로 명세하고 증명합니다.
+
+=== 통합 MMIO 재매핑과 ``custom-0`` 대응
+
+제1권 3부 3장의 단독 시스템에서는 NPU 레지스터가 ``0x00014004``~``0x00014074``에 놓여 있었습니다. 제2권 OS에서는 ``0x00010000``~``0x0004FFFF`` 대역을 HDMI 더블 버퍼(<<sw-ch08-hdmi-driver>>)가 사용하므로, NPU MMIO 창을 **``0x00054100``~``0x000541FF``**로 평행 이동합니다. 레지스터 순서와 ``custom-0``(``opcode = 0b0001011``) 1:1 매핑은 제1권과 동일합니다.
+
+[cols="1.5,1.1,1.0,2.4",options="header"]
+|===
+| OS MMIO 주소 | ``custom-0`` | ``funct3`` | 동작
+| ``0x00054100``~``0x00054120`` | ``NPU.SETA`` | ``0b000`` | ``aRegs[0..8]`` 쓰기 (3×3 행렬 ``A``)
+| ``0x00054124``~``0x00054144`` | ``NPU.SETB`` | ``0b001`` | ``bRegs[0..8]`` 쓰기 (3×3 행렬 ``B``)
+| ``0x00054148`` | ``NPU.START`` | ``0b010`` | ``1`` 쓰기 → 시스톨릭 연산 시작
+| ``0x0005414C`` | ``NPU.STAT`` | ``0b011`` | ``0``=idle, ``1``=busy, ``2``=done
+| ``0x00054150``~``0x00054170`` | ``NPU.GETC`` | ``0b100`` | ``cRegs[0..8]`` 읽기 (결과 행렬 ``C``)
+| ``0x00054174``~``0x000541FF`` | (예약) | — | 타일 제어·OS 상태 확장 영역
+|===
+
+=== 왜 실행 중인 행렬 곱셈 취소는 "없던 일"로 만들 수 없는가
+
+CPU 스레드 선점과 달리, **가속기에 이미 발행(``NPU.START``)한 행렬 곱셈은 소프트웨어에서 즉시 롤백할 수 없습니다.** 제1권 ``ControllerState.step``이 증명했듯 ``busy`` 상태에서는 CPU가 입력을 고쳐도 무시되며, 3×3 파이프라인(``totalCyclesFor 3 = 8`` 클록)은 끝까지 돌아 ``cRegs``에 결과를 채웁니다. 따라서 취소 요청은 **두 갈래로 반드시 구분**해야 합니다.
+
+[cols="1.3,1.7,0.9,2.1",options="header"]
+|===
+| 취소 시점 | 전이 | ``inDoubt`` | 이유와 드라이버 동작
+| ``queued`` (``START`` 전) | ``queued`` → ``cancelled`` | ``false`` | 하드웨어 미접근 — 즉시 깔끔히 제거
+| ``running`` (``START`` 후) | ``running`` → ``cancelling`` → ``cancelled`` | ``true`` | 배출(drain) 완료까지 소유권 유지 후 ``cRegs`` 스크럽 및 해제
+|===
+
+[WARNING]
+====
+**잘못된 설계("즉시 ``cancelled`` + ``owner := none``")가 부르는 버그**: 프로세스 A가 ``running`` 상태에서 취소되었을 때 커널이 곧바로 ``owner := none``으로 풀고 프로세스 B에게 NPU를 넘기면, B는 A의 연산이 끝날 때 올라오는 ``NPU_STAT = done``을 자기 완료로 오판해 **A의 행렬 결과 ``C``를 읽어 갑니다.** 정확성 버그이자 프로세스 간 보안 누수입니다.
+====
+
+=== Lean 4 명세: 다중 프로세스 NPU 스케줄러
+
+작업 상태는 ``queued | running | cancelling | done | cancelled`` 다섯 가지입니다. 기기를 실제로 잡고 있는 상태(``holdsDevice``)는 **``running``과 ``cancelling``뿐**이며, ``NpuSchedState``는 이를 만족하는 작업이 항상 현재 ``owner``와 일치한다는 ``h_unique`` 불변식을 들고 다닙니다.
+
+[source,lean]
+----
+-- Driver/NpuScheduler.lean
+namespace Nand2AI.Driver
+
+inductive JobState where
+  | queued | running | cancelling | done | cancelled
+  deriving DecidableEq, Repr
+
+structure NpuJob where
+  jobId : Nat; pid : Nat; state : JobState; inDoubt : Bool
+  deriving DecidableEq, Repr
+
+def JobState.holdsDevice : JobState → Bool
+  | .running    => true
+  | .cancelling => true
+  | _           => false
+
+def updateJob (id : Nat) (f : NpuJob → NpuJob) (xs : List NpuJob) :
+    List NpuJob :=
+  xs.map (fun j => if j.jobId = id then f j else j)
+
+/-- 취소 요청: START 전이면 즉시 cancelled, 실행 중이면 cancelling(inDoubt). -/
+def cancelJob (j : NpuJob) : NpuJob :=
+  match j.state with
+  | .queued  => { j with state := .cancelled, inDoubt := false }
+  | .running => { j with state := .cancelling, inDoubt := true }
+  | _        => j
+
+/-- 하드웨어 완료(NPU.STAT = done) 수신 시 전이. -/
+def finishJob (j : NpuJob) : NpuJob :=
+  match j.state with
+  | .running    => { j with state := .done }
+  | .cancelling => { j with state := .cancelled }
+  | _           => j
+
+theorem cancelJob_id (j : NpuJob) : (cancelJob j).jobId = j.jobId := by
+  cases hs : j.state <;> simp [cancelJob, hs]
+
+theorem cancelJob_holds_imp (j : NpuJob)
+    (h : (cancelJob j).state.holdsDevice = true) :
+    j.state.holdsDevice = true := by
+  cases hs : j.state <;> simp [cancelJob, hs, JobState.holdsDevice] at h ⊢
+
+theorem finishJob_never_holds (j : NpuJob) :
+    (finishJob j).state.holdsDevice = false := by
+  cases hs : j.state <;> simp [finishJob, hs, JobState.holdsDevice]
+
+structure NpuSchedState where
+  owner    : Option Nat
+  queue    : List NpuJob
+  hwBusy   : Bool
+  hwDone   : Bool
+  h_unique : ∀ j ∈ queue, j.state.holdsDevice = true → owner = some j.jobId
+
+def NpuSchedState.init : NpuSchedState :=
+  { owner := none, queue := [], hwBusy := false, hwDone := false
+  , h_unique := by intro j hj; cases hj }
+
+def NpuSchedState.enqueue (s : NpuSchedState) (jobId pid : Nat) :
+    NpuSchedState :=
+  { s with
+    queue := s.queue ++ [{ jobId := jobId, pid := pid
+                         , state := .queued, inDoubt := false }]
+    h_unique := by
+      intro j hj hd
+      rw [List.mem_append] at hj
+      rcases hj with hj | hj
+      · exact s.h_unique j hj hd
+      · simp at hj; subst hj; simp [JobState.holdsDevice] at hd }
+
+def NpuSchedState.dispatch (s : NpuSchedState) (targetId : Nat) :
+    Option NpuSchedState :=
+  if hown : s.owner = none ∧ s.hwBusy = false ∧ s.hwDone = false then
+    some { owner  := some targetId
+         , queue  := updateJob targetId
+             (fun j => if j.state = .queued then { j with state := .running }
+                       else j) s.queue
+         , hwBusy := true, hwDone := false
+         , h_unique := by
+             intro j hj hd
+             simp only [updateJob, List.mem_map] at hj
+             rcases hj with ⟨j0, hj0, rfl⟩
+             by_cases heq : j0.jobId = targetId
+             · rw [if_pos heq]; split <;> simp [heq]
+             · rw [if_neg heq] at hd
+               have ho := s.h_unique j0 hj0 hd
+               rw [hown.1] at ho; cases ho }
+  else none
+
+def NpuSchedState.requestCancel (s : NpuSchedState) (targetId : Nat) :
+    NpuSchedState :=
+  { s with
+    queue := updateJob targetId cancelJob s.queue
+    h_unique := by
+      intro j hj hd
+      simp only [updateJob, List.mem_map] at hj
+      rcases hj with ⟨j0, hj0, rfl⟩
+      by_cases heq : j0.jobId = targetId
+      · rw [if_pos heq] at hd ⊢
+        rw [cancelJob_id]
+        exact s.h_unique j0 hj0 (cancelJob_holds_imp j0 hd)
+      · rw [if_neg heq] at hd ⊢; exact s.h_unique j0 hj0 hd }
+
+def NpuSchedState.onHwDone (s : NpuSchedState) : NpuSchedState :=
+  match hown : s.owner with
+  | none => s
+  | some oid =>
+      { owner := none, queue := updateJob oid finishJob s.queue
+      , hwBusy := false, hwDone := false
+      , h_unique := by
+          intro j hj hd
+          simp only [updateJob, List.mem_map] at hj
+          rcases hj with ⟨j0, hj0, rfl⟩
+          by_cases heq : j0.jobId = oid
+          · rw [if_pos heq] at hd
+            rw [finishJob_never_holds j0] at hd; cases hd
+          · rw [if_neg heq] at hd
+            have ho := s.h_unique j0 hj0 hd
+            rw [hown] at ho
+            exact absurd (Option.some.inj ho).symm heq }
+
+/-- 핵심 정리 1: 두 작업이 동시에 NPU 하드웨어를 소유할 수 없다. -/
+theorem no_double_ownership (s : NpuSchedState) (j1 j2 : NpuJob)
+    (h1 : j1 ∈ s.queue) (h2 : j2 ∈ s.queue)
+    (d1 : j1.state.holdsDevice = true) (d2 : j2.state.holdsDevice = true) :
+    j1.jobId = j2.jobId := by
+  have o1 := s.h_unique j1 h1 d1
+  have o2 := s.h_unique j2 h2 d2
+  rw [o1] at o2; exact Option.some.inj o2
+
+/-- 핵심 정리 2: 취소 요청만으로는 running 작업의 소유권을 빼앗지 않는다. -/
+theorem cancel_preserves_owner (s : NpuSchedState) (targetId : Nat) :
+    (s.requestCancel targetId).owner = s.owner := rfl
+
+/-- 핵심 정리 3: 배출 완료(onHwDone) 시점에 NPU 소유권이 반드시 해제된다. -/
+theorem cancel_releases_device (s : NpuSchedState) (oid : Nat)
+    (hown : s.owner = some oid) : s.onHwDone.owner = none := by
+  simp [NpuSchedState.onHwDone, hown]
+
+theorem queued_cancel_is_clean (j : NpuJob) (h : j.state = .queued) :
+    (cancelJob j).state = .cancelled ∧ (cancelJob j).inDoubt = false := by
+  simp [cancelJob, h]
+
+theorem running_cancel_marks_inDoubt (j : NpuJob) (h : j.state = .running) :
+    (cancelJob j).state = .cancelling ∧ (cancelJob j).inDoubt = true := by
+  simp [cancelJob, h]
+
+theorem cancelling_drains_to_cancelled (j : NpuJob) (h : j.state = .cancelling) :
+    (finishJob j).state = .cancelled ∧ (finishJob j).inDoubt = j.inDoubt := by
+  simp [finishJob, h]
+
+end Nand2AI.Driver
+----
+
+=== 커널 드라이버 배출·스크럽 절차
+
+``onHwDone`` 직후 커널이 다음 프로세스에 NPU를 넘기기 전에, 이전 작업이 ``cancelling``이었다면 **잔류 입력 레지스터를 0으로 스크럽(scrub)**해 프로세스 간 데이터 누수를 막습니다(**설계 스케치**).
+
+[source,c]
+----
+void npu_on_hw_done(NpuJob* cur) {
+    if (cur->state == JOB_RUNNING) {
+        for (int i = 0; i < 9; ++i)
+            cur->out_c[i] = mmio_read(0x00054150 + 4 * i); // NPU_C[i]
+        cur->state = JOB_DONE;
+    } else if (cur->state == JOB_CANCELLING) {
+        for (int i = 0; i < 9; ++i) {
+            mmio_write(0x00054100 + 4 * i, 0);             // NPU_A[i] 지우기
+            mmio_write(0x00054124 + 4 * i, 0);             // NPU_B[i] 지우기
+        }
+        cur->state = JOB_CANCELLED;                        // inDoubt=true 유지
+    }
+    sched.owner = NONE;                                    // cancel_releases_device
+}
+----
+
+[TIP]
+====
+**4부 통합 데모와의 연결**: 제3부의 세 드라이버(GPU 제출 큐, HDMI 더블 버퍼, NPU 스케줄러)는 모두 동일한 M-모드 커널 위에서 돌아갑니다. 4부 캡스톤에서는 에지 검출 프로세스가 GPU + HDMI를 쓰는 동안, 미니 트랜스포머 추론 프로세스가 NPU 스케줄러를 거쳐 행렬 곱셈을 나란히 실행하고, 추론 프로세스를 강제 종료해도 화면 출력과 다음 추론이 오염되지 않음을 확인합니다.
+====
+
+=== 이 장에서 확정한 것
+
+* HDMI 더블 버퍼와 충돌하지 않도록 NPU MMIO를 ``0x00054100``~``0x000541FF``로 재배치하고 ``custom-0``(``NPU.SETA``/``SETB``/``START``/``STAT``/``GETC``) 1:1 매핑을 유지했습니다.
+* ``START`` 이전(``queued`` → ``cancelled``, ``inDoubt = false``)과 이후(``running`` → ``cancelling`` → ``cancelled``, ``inDoubt = true``)의 취소를 구분해 하드웨어 현실에 맞는 취소 의미론을 정의했습니다.
+* ``no_double_ownership``, ``cancel_preserves_owner``, ``cancel_releases_device``를 공리·미완성 증명 없이 증명했습니다.
+
+**연습 문제**: ``NpuSchedState.dispatch`` 성공 직후 ``s'.hwBusy = true``이고 ``s'.owner = some targetId``임을 증명하고, 동일 ``jobId`` 중복을 막는 ``NoDup`` 불변식을 추가해 보십시오.

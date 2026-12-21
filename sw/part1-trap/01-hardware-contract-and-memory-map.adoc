@@ -1,0 +1,186 @@
+[[sw-ch01-contract]]
+== 하드웨어 계약과 통합 메모리 맵
+
+제1권(``hw/``)에서 우리는 ``RV32I`` CPU, SIMT GPU(+DVI/HDMI), 시스톨릭 NPU를 하나의 검증된 실리콘으로 완성했습니다. 이제 제2권(``sw/``)은 하드웨어 게이트를 다시 열지 않고, 그 실리콘이 보장하는 **고정 계약(Hardware Contract)** 위에 운영체제(OS)와 드라이버를 쌓습니다. 이 장에서는 소프트웨어 전체가 전제하는 하드웨어 사양을 Lean 4 구조체로 못 박고, **서로 겹치지 않는 7개 통합 메모리 영역**과 부트로더 초기화 순서를 확정합니다.
+
+=== 제1권(``hw/``)에서 상속받는 하드웨어 계약
+
+제2권 커널이 ``hw/`` 코어에 요구하는 최소 계약은 **``RV32I`` 핵심 17종 + ``custom-0``(``0b0001011``)**, 항상 ``0``인 **``x0 = 0`` 불변식**, 바이트 주소 지정 32비트 워드(**``addr % 4 == 0``** 정렬), GPU/HDMI/NPU MMIO 제어 창, 그리고 128 KB HDMI 더블 버퍼(``160×120`` RGBA 또는 ``640×480`` 2bpp 업스케일)입니다. 이를 ``Nand2AI.Os``의 ``HwContract`` 구조체로 명세합니다.
+
+[source,lean]
+----
+-- Os/HwContract.lean
+namespace Nand2AI.Os
+
+abbrev Addr   := BitVec 32
+abbrev Word   := BitVec 32
+abbrev RegIdx := BitVec 5
+
+/-- 제1권(hw/) 실리콘이 제2권(sw/) 커널에 제공하는 고정 하드웨어 계약. -/
+structure HwContract where
+  xlen            : Nat
+  baseInstrCount  : Nat
+  custom0Opcode   : BitVec 7
+  wordBytes       : Nat
+  x0HardwiredZero : Bool
+  hdmiBufferBytes : Nat
+  hdmiSrcWidth    : Nat
+  hdmiSrcHeight   : Nat
+  userBase        : Nat
+  userSize        : Nat
+  deriving DecidableEq, Repr
+
+def nand2aiHw : HwContract :=
+  { xlen := 32, baseInstrCount := 17, custom0Opcode := 0b0001011#7
+  , wordBytes := 4, x0HardwiredZero := true, hdmiBufferBytes := 128 * 1024
+  , hdmiSrcWidth := 160, hdmiSrcHeight := 120
+  , userBase := 0x00100000, userSize := 0x00100000 }
+
+/-- 32비트 워드 접근의 4바이트 정렬 조건 (addr % 4 == 0). -/
+def isAligned4 (addr : Addr) : Bool := (addr.extractLsb' 0 2) == 0#2
+
+/-- 160x120 RGBA 프레임버퍼(76,800 B)가 128 KB 버퍼 안에 수용됨. -/
+theorem nand2aiHw_fb_fits :
+    nand2aiHw.hdmiSrcWidth * nand2aiHw.hdmiSrcHeight * 4 ≤ nand2aiHw.hdmiBufferBytes := by
+  decide
+
+theorem nand2aiHw_contract_ok :
+    nand2aiHw.xlen = 32 ∧ nand2aiHw.baseInstrCount = 17 ∧
+    nand2aiHw.custom0Opcode = 0b0001011#7 ∧ nand2aiHw.wordBytes = 4 ∧
+    nand2aiHw.x0HardwiredZero = true := by decide
+
+end Nand2AI.Os
+----
+
+``160×120×4 = 76,800 B``는 128 KB(``131,072 B``) 버퍼에 여유 있게 들어갑니다. ``640×480`` 2bpp 인덱스 모드(``640×480/4 = 76,800 B``)도 정확히 같은 크기이므로, 3부 디스플레이 드라이버는 메모리 맵 변경 없이 두 포맷을 모두 다룹니다.
+
+=== 통합 메모리 맵과 영역 분리
+
+멀티태스킹 커널과 더블 버퍼 그래픽을 함께 올리려면 커널 스택·프레임버퍼·MMIO·사용자 힙이 절대 겹치지 않아야 합니다. 물리 주소 공간은 아래 7개 영역으로 분할합니다.
+
+[cols="2.1,0.9,1.2,3.2",options="header"]
+|===
+| 주소 범위 (포함) | 크기 | 접근 권한 | 용도
+
+| ``0x00000000``–``0x0000FFFF`` | 64 KB | ``M-mode`` | 커널 코드, 전역 데이터, 트랩 스택
+| ``0x00010000``–``0x0002FFFF`` | 128 KB | ``M-mode`` | HDMI ``Buffer A`` (``160×120`` RGBA / ``640×480`` 2bpp)
+| ``0x00030000``–``0x0004FFFF`` | 128 KB | ``M-mode`` | HDMI ``Buffer B`` (더블 버퍼)
+| ``0x00050000``–``0x00053FFF`` | 16 KB | ``M-mode`` | 키보드 및 타이머(``mtime`` / ``mtimecmp``) MMIO
+| ``0x00054000``–``0x000540FF`` | 256 B | ``M-mode`` | GPU 커맨드 큐 / 상태 MMIO
+| ``0x00054100``–``0x000541FF`` | 256 B | ``M-mode`` | NPU 제어 / 데이터 MMIO (``custom-0`` 미러)
+| ``0x00100000``–``0x001FFFFF`` | 1 MB | ``U``/``M-mode`` | 사용자 프로세스 코드, 데이터, 힙
+|===
+
+[NOTE]
+====
+*제1권 MMIO 주소의 재배치*: 제1권 단일 프로그램 프로토타입에서는 화면 버퍼(``0x10000``–``0x13FFF``) 뒤에 키보드·NPU MMIO(``0x14000``~)를 배치했습니다. 제2권은 128 KB 더블 버퍼 두 장을 연속으로 두기 위해 MMIO 창을 ``0x00050000``–``0x000541FF``로 옮겼습니다. ``0x00054200``–``0x000FFFFF`` 구간은 미매핑 가드 갭으로 비워 두어 잘못된 MMIO 오프셋이 사용자 RAM을 침범하지 못하게 합니다.
+====
+
+=== 영역 비중첩(``no_region_overlap``)과 4바이트 정렬 증명
+
+각 영역을 반열림 구간 ``[base, base + size)``로 모델링하고, 불리언 검사기의 건전성(soundness) 보조정리를 통해 **쌍별 비중첩**과 **4바이트 워드 정렬**을 Lean 4로 직접 증명합니다.
+
+[source,lean]
+----
+-- Os/MemoryMap.lean
+namespace Nand2AI.Os
+
+structure MemRegion where
+  name : String
+  base : Nat
+  size : Nat
+  deriving DecidableEq, Repr
+
+def MemRegion.disjoint (a b : MemRegion) : Prop :=
+  a.base + a.size ≤ b.base ∨ b.base + b.size ≤ a.base
+
+def MemRegion.disjointB (a b : MemRegion) : Bool :=
+  (a.base + a.size ≤ b.base) || (b.base + b.size ≤ a.base)
+
+def allDisjointFrom (r : MemRegion) : List MemRegion → Prop
+  | [] => True | x :: xs => r.disjoint x ∧ allDisjointFrom r xs
+
+def allDisjointFromB (r : MemRegion) : List MemRegion → Bool
+  | [] => true | x :: xs => r.disjointB x && allDisjointFromB r xs
+
+def pairwiseDisjoint : List MemRegion → Prop
+  | [] => True | x :: xs => allDisjointFrom x xs ∧ pairwiseDisjoint xs
+
+def pairwiseDisjointB : List MemRegion → Bool
+  | [] => true | x :: xs => allDisjointFromB x xs && pairwiseDisjointB xs
+
+theorem disjointB_sound {a b : MemRegion} (h : a.disjointB b = true) : a.disjoint b := by
+  unfold MemRegion.disjointB MemRegion.disjoint at *
+  simp only [Bool.or_eq_true, decide_eq_true_eq] at h
+  exact h
+
+theorem allDisjointFromB_sound (r : MemRegion) : ∀ xs,
+    allDisjointFromB r xs = true → allDisjointFrom r xs
+  | [], _ => trivial
+  | x :: xs, h => by
+      simp only [allDisjointFromB, Bool.and_eq_true] at h
+      exact ⟨disjointB_sound h.1, allDisjointFromB_sound r xs h.2⟩
+
+theorem pairwiseDisjointB_sound : ∀ xs,
+    pairwiseDisjointB xs = true → pairwiseDisjoint xs
+  | [], _ => trivial
+  | x :: xs, h => by
+      simp only [pairwiseDisjointB, Bool.and_eq_true] at h
+      exact ⟨allDisjointFromB_sound x xs h.1, pairwiseDisjointB_sound xs h.2⟩
+
+/-- 제2권 통합 메모리 맵 7개 영역. -/
+def osMemoryMap : List MemRegion :=
+  [ { name := "kernel",   base := 0x00000000, size := 0x00010000 }
+  , { name := "hdmi_a",   base := 0x00010000, size := 0x00020000 }
+  , { name := "hdmi_b",   base := 0x00030000, size := 0x00020000 }
+  , { name := "kbd_tim",  base := 0x00050000, size := 0x00004000 }
+  , { name := "gpu_mmio", base := 0x00054000, size := 0x00000100 }
+  , { name := "npu_mmio", base := 0x00054100, size := 0x00000100 }
+  , { name := "user_ram", base := 0x00100000, size := 0x00100000 } ]
+
+/-- 핵심 정리: 7개 영역은 단 한 바이트도 겹치지 않는다. -/
+theorem no_region_overlap : pairwiseDisjoint osMemoryMap :=
+  pairwiseDisjointB_sound osMemoryMap (by decide)
+
+def allAligned4 : List MemRegion → Prop
+  | [] => True | r :: rs => (r.base % 4 = 0 ∧ r.size % 4 = 0) ∧ allAligned4 rs
+
+def allAligned4B : List MemRegion → Bool
+  | [] => true | r :: rs => (r.base % 4 == 0) && (r.size % 4 == 0) && allAligned4B rs
+
+theorem allAligned4B_sound : ∀ rs, allAligned4B rs = true → allAligned4 rs
+  | [], _ => trivial
+  | r :: rs, h => by
+      simp only [allAligned4B, Bool.and_eq_true, beq_iff_eq] at h
+      exact ⟨⟨h.1.1, h.1.2⟩, allAligned4B_sound rs h.2⟩
+
+theorem regions_aligned4 : allAligned4 osMemoryMap :=
+  allAligned4B_sound osMemoryMap (by decide)
+
+end Nand2AI.Os
+----
+
+나중에 DMA 버퍼나 새 가속기 영역을 ``osMemoryMap``에 추가할 때 주소를 1바이트라도 겹쳐 적으면 ``by decide``가 그 자리에서 컴파일을 거부합니다.
+
+=== 리셋 직후 부트로더 시퀀스
+
+전원이 켜지면 코어는 ``M-mode``, ``PC = 0x00000000``에서 출발합니다. 첫 사용자 프로세스로 넘어가기까지의 5단계는 (1) 커널 트랩 스택(``0x0000FFFC``) 설정, (2) ``.bss`` 0 초기화, (3) ``mtvec``에 ``trap_entry`` 등록, (4) ``mtimecmp = mtime + TICK`` 선점 타이머 예약, (5) ``mepc = 0x00100000``과 ``mstatus.MPP = U-mode`` 설정 후 ``mret`` 강하입니다.
+
+[source,asm]
+----
+# 설계 스케치: boot.s (RV32I 리셋 진입부)
+_start:
+    lui   sp, 0x10              # sp = 0x00010000
+    addi  sp, sp, -4            # sp = 0x0000FFFC (커널 트랩 스택 최상단)
+    jal   ra, zero_bss          # 커널 .bss 영역 0 초기화
+    lui   t0, %hi(trap_entry)
+    addi  t0, t0, %lo(trap_entry)
+    csrrw zero, mtvec, t0       # mtvec = trap_entry
+    jal   ra, timer_init_tick   # mtimecmp = mtime + TICK
+    lui   t1, 0x100             # t1 = 0x00100000 (사용자 영역 시작)
+    csrrw zero, mepc, t1        # mepc = user_entry
+    csrrw zero, mstatus, zero   # MPP = 00(U-mode), MIE = 0
+    mret                        # U-mode로 강하하여 첫 작업 시작
+----
+
+부트로더가 설정한 ``mtvec``, ``mepc``, ``mstatus``와 ``mret``의 권한 경계는 <<sw-ch02-csr,다음 장>>에서 다룹니다.

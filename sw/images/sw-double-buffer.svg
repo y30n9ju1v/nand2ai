@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 245" font-family="KoPubWorldDotum, sans-serif">
+  <defs>
+    <marker id="adb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f766e"/>
+    </marker>
+    <marker id="adb2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#6d28d9"/>
+    </marker>
+  </defs>
+
+  <rect width="820" height="245" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="410" y="28" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0f172a">HDMI 더블 버퍼링: vsync 기반 소유권 교체와 찢어짐(Tearing) 방지</text>
+
+  <!-- Buffer A -->
+  <rect x="48" y="64" width="210" height="106" rx="8" fill="#ccfbf1" stroke="#0f766e" stroke-width="1.6"/>
+  <text x="153" y="90" text-anchor="middle" font-size="12" font-weight="700" fill="#115e59">Buffer A (frontBuf)</text>
+  <text x="153" y="112" text-anchor="middle" font-size="10" fill="#134e4a">소유자: HDMI Scanout (읽기 전용)</text>
+  <text x="153" y="132" text-anchor="middle" font-size="9.5" font-family="D2Coding, monospace" fill="#0f766e">0x00010000 ~ 0x0002FFFF</text>
+  <text x="153" y="152" text-anchor="middle" font-size="9.2" fill="#065f46">de=true 구간 쓰기 금지</text>
+
+  <!-- Swap Engine -->
+  <rect x="312" y="76" width="196" height="82" rx="8" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
+  <text x="410" y="100" text-anchor="middle" font-size="11.2" font-weight="700" fill="#78350f">VSync Swap Latch</text>
+  <text x="410" y="120" text-anchor="middle" font-size="9.4" font-family="D2Coding, monospace" fill="#92400e">if vsync &amp;&amp; pendingSwap</text>
+  <text x="410" y="138" text-anchor="middle" font-size="9.4" font-family="D2Coding, monospace" fill="#92400e">then swap(front, back)</text>
+
+  <!-- Buffer B -->
+  <rect x="562" y="64" width="210" height="106" rx="8" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.6"/>
+  <text x="667" y="90" text-anchor="middle" font-size="12" font-weight="700" fill="#4c1d95">Buffer B (backBuf)</text>
+  <text x="667" y="112" text-anchor="middle" font-size="10" fill="#5b21b6">소유자: GPU / 앱 (쓰기 가능)</text>
+  <text x="667" y="132" text-anchor="middle" font-size="9.5" font-family="D2Coding, monospace" fill="#6d28d9">0x00030000 ~ 0x0004FFFF</text>
+  <text x="667" y="152" text-anchor="middle" font-size="9.2" fill="#4c1d95">렌더링 완료 후 swap 요청</text>
+
+  <!-- Arrows -->
+  <line x1="258" y1="117" x2="310" y2="117" stroke="#0f766e" stroke-width="1.6" marker-end="url(#adb)"/>
+  <line x1="562" y1="117" x2="510" y2="117" stroke="#6d28d9" stroke-width="1.6" marker-end="url(#adb2)"/>
+
+  <!-- Invariant box -->
+  <rect x="48" y="190" width="724" height="36" rx="7" fill="#ecfdf5" stroke="#047857" stroke-width="1.3"/>
+  <text x="410" y="212" text-anchor="middle" font-size="10.8" font-weight="700" fill="#065f46">핵심 불변식 (Lean 4 정리):   front ≠ back  ∧  (de = true ⇒ swap 금지)  ⇒  한 프레임 안의 화면 찢어짐(Tearing) 불가능</text>
+</svg>

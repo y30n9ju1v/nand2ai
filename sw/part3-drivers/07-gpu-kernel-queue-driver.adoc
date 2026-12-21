@@ -1,0 +1,206 @@
+[[sw-ch07-gpu-driver]]
+== GPU 커널 제출 큐 드라이버와 완료 펜스
+
+제1권(``hw/``) 2부에서 만든 SIMT GPU는 에지 검출 같은 분기형 병렬 연산을 수행하고, 완료 결과를 메모리에 기록합니다. 하지만 제2권의 멀티태스킹 OS에서는 **여러 사용자 프로세스가 GPU에 동시에 작업을 던질 수** 있으므로, CPU가 GPU 레지스터를 직접 두드리면 작업이 중간에 덮어씌워지거나 결과를 놓칩니다. 이 장에서는 M-모드 커널이 GPU를 안전하게 공유하기 위한 **고정 크기 링 버퍼 제출 큐**, **완료 펜스(fence)**, 그리고 사용자 공간 **``ecall`` 래퍼**를 Lean 4로 명세하고 핵심 불변식을 증명합니다.
+
+=== MMIO 레지스터 맵과 SIMT 커널 작업 기술자
+
+제2권 통합 메모리 맵에서 GPU 제어 영역은 **``0x00054000``~``0x000540FF``**에 배치됩니다(뒤쪽 ``0x00054080``~``0x0005408F``는 다음 장의 HDMI 디스플레이 교체 래치가 사용합니다). ``custom-0`` 확장으로 GPU 런치 명령을 추가할 수도 있지만, 제1권 NPU와 마찬가지로 MMIO를 쓰면 ``RV32I`` 코어 증명을 수정하지 않고 드라이버만 분리해 검증할 수 있습니다.
+
+[cols="1.3,1.2,2.5",options="header"]
+|===
+| 주소 | 레지스터 | 역할
+| ``0x00054000`` | ``GPU_CMD_BASE`` | 커맨드 링 버퍼 시작 주소 (RAM 물리 주소)
+| ``0x00054004`` | ``GPU_CMD_HEAD`` | GPU가 소비 중인 슬롯 인덱스 (읽기 전용)
+| ``0x00054008`` | ``GPU_CMD_TAIL`` | 드라이버가 마지막으로 제출한 다음 슬롯 인덱스
+| ``0x0005400C`` | ``GPU_CMD_CAP`` | 링 버퍼 슬롯 총 개수 ``N`` (``0 < N``)
+| ``0x00054010`` | ``GPU_STATUS`` | ``0``=idle, ``1``=running, ``2``=error
+| ``0x00054014`` | ``GPU_FENCE_DONE`` | GPU가 완료를 확정한 최대 펜스 ID
+| ``0x00054018`` | ``GPU_DOORBELL`` | 쓰기 시 대기 중인 새 커널 작업 실행 트리거
+| ``0x0005401C``~``0x0005407F`` | ``GPU_PARAM_*`` | 타일 폭·높이, 임계값, 대상 버퍼 주소 등 예약
+|===
+
+=== 링 버퍼 제출 큐 상태 기계
+
+전형적인 링 버퍼는 ``(tail + 1) % cap == head``를 만원(full)으로 취급해 슬롯 하나를 비워 둡니다. 여기서는 ``count``를 명시적으로 두고 **``tail = (head + count) % cap`` 관계 불변식**을 타입 안에 잠가 두어, 슬롯을 낭비하지 않으면서도 **빈 상태(``count = 0``)**와 **가득 찬 상태(``count = cap``)**를 모호함 없이 구분합니다.
+
+[source,lean]
+----
+-- Driver/GpuQueue.lean
+namespace Nand2AI.Driver
+
+inductive KernelKind where
+  | edgeDetect | blitCopy | clearBuf
+  deriving DecidableEq, Repr
+
+structure GpuCmd where
+  fenceId : Nat; ownerPid : Nat; kind : KernelKind
+  srcAddr : Nat; dstAddr : Nat; width : Nat; height : Nat; threshold : Nat
+  deriving DecidableEq, Repr
+
+structure GpuQueue (cap : Nat) where
+  head : Nat; tail : Nat; count : Nat; nextFence : Nat; doneFence : Nat
+  slots   : Fin cap → Option GpuCmd
+  h_pos   : 0 < cap
+  h_head  : head < cap
+  h_tail  : tail < cap
+  h_count : count ≤ cap
+  h_rel   : tail = (head + count) % cap
+
+def GpuQueue.init (cap : Nat) (h_pos : 0 < cap) : GpuQueue cap :=
+  { head := 0, tail := 0, count := 0, nextFence := 1, doneFence := 0
+  , slots := fun _ => none
+  , h_pos := h_pos, h_head := h_pos, h_tail := h_pos
+  , h_count := Nat.zero_le cap, h_rel := by simp }
+
+def GpuQueue.isEmpty (q : GpuQueue cap) : Bool := q.count == 0
+def GpuQueue.isFull  (q : GpuQueue cap) : Bool := q.count == cap
+
+/-- 커맨드 제출: 큐가 가득 찼으면 none으로 거부해 기존 작업을 보호한다. -/
+def GpuQueue.submit (q : GpuQueue cap) (cmd : GpuCmd) :
+    Option (GpuQueue cap × Nat) :=
+  if h : q.count < cap then
+    let fid := q.nextFence
+    let c := { cmd with fenceId := fid }
+    let q' : GpuQueue cap :=
+      { head := q.head, tail := (q.tail + 1) % cap, count := q.count + 1
+      , nextFence := fid + 1, doneFence := q.doneFence
+      , slots := fun i =>
+          if i = ⟨q.tail, q.h_tail⟩ then some c else q.slots i
+      , h_pos := q.h_pos, h_head := q.h_head
+      , h_tail := Nat.mod_lt _ q.h_pos, h_count := by omega
+      , h_rel := by
+          rw [q.h_rel, Nat.add_mod, Nat.mod_mod, ← Nat.add_mod, Nat.add_assoc] }
+    some (q', fid)
+  else none
+
+/-- GPU 완료 처리: head 슬롯을 비우고 doneFence를 갱신한다. -/
+def GpuQueue.complete (q : GpuQueue cap) : Option (GpuQueue cap × GpuCmd) :=
+  if h : 0 < q.count then
+    match q.slots ⟨q.head, q.h_head⟩ with
+    | none => none
+    | some cmd =>
+        let q' : GpuQueue cap :=
+          { head := (q.head + 1) % cap, tail := q.tail, count := q.count - 1
+          , nextFence := q.nextFence, doneFence := cmd.fenceId
+          , slots := fun i =>
+              if i = ⟨q.head, q.h_head⟩ then none else q.slots i
+          , h_pos := q.h_pos, h_head := Nat.mod_lt _ q.h_pos
+          , h_tail := q.h_tail, h_count := by omega
+          , h_rel := by
+              rw [q.h_rel]; symm
+              rw [Nat.add_mod, Nat.mod_mod, ← Nat.add_mod]
+              congr 1; omega }
+        some (q', cmd)
+  else none
+
+end Nand2AI.Driver
+----
+
+=== 핵심 불변식 증명: 인덱스 유효성과 실행 중 슬롯 보존
+
+``GpuQueue``의 증명 필드가 모든 전이(``init``, ``submit``, ``complete``)에서 유지되므로, 외부 호출자가 임의의 상태를 받아도 아래 정리들이 즉시 성립합니다.
+
+[source,lean]
+----
+namespace Nand2AI.Driver
+
+/-- 불변식 1: head, tail, count의 모듈러 관계와 범위가 항상 유효하다. -/
+def GpuQueue.headTailValid (q : GpuQueue cap) : Prop :=
+  q.head < cap ∧ q.tail < cap ∧ q.count ≤ cap ∧
+  q.tail = (q.head + q.count) % cap
+
+theorem head_tail_valid (q : GpuQueue cap) : q.headTailValid :=
+  ⟨q.h_head, q.h_tail, q.h_count, q.h_rel⟩
+
+/-- 가득 찬 큐는 절대 빈 큐로 오인되지 않는다. -/
+theorem full_not_empty (q : GpuQueue cap) (hfull : q.isFull = true) :
+    q.isEmpty = false := by
+  simp [GpuQueue.isFull, GpuQueue.isEmpty] at hfull ⊢
+  have hp := q.h_pos; omega
+
+/-- 만원 상태에서 submit은 반드시 거부되어 head 덮어쓰기를 차단한다. -/
+theorem submit_full_none (q : GpuQueue cap) (cmd : GpuCmd)
+    (hfull : q.isFull = true) : q.submit cmd = none := by
+  simp only [GpuQueue.isFull, beq_iff_eq] at hfull
+  unfold GpuQueue.submit; simp [hfull]
+
+/-- 불변식 2: submit 성공 시 tail 이외의 모든 실행 중 슬롯은 불변이다. -/
+theorem no_overwrite_inflight (q q' : GpuQueue cap) (cmd : GpuCmd)
+    (fid : Nat) (hsub : q.submit cmd = some (q', fid)) (i : Fin cap)
+    (hi : i.val ≠ q.tail) : q'.slots i = q.slots i := by
+  unfold GpuQueue.submit at hsub
+  split at hsub
+  · simp only [Option.some.injEq, Prod.mk.injEq] at hsub
+    rcases hsub with ⟨rfl, _⟩
+    have hne : i ≠ ⟨q.tail, q.h_tail⟩ := fun heq =>
+      hi (congrArg Fin.val heq)
+    simp [hne]
+  · cases hsub
+
+/-- 비어 있지 않고 만원도 아닐 때 tail은 head와 반드시 다른 슬롯이다. -/
+theorem tail_ne_head_inflight (q : GpuQueue cap)
+    (hpos : 0 < q.count) (hlt : q.count < cap) : q.tail ≠ q.head := by
+  have hr := q.h_rel; have hh := q.h_head
+  by_cases hsum : q.head + q.count < cap
+  · rw [Nat.mod_eq_of_lt hsum] at hr; omega
+  · have hwrap : q.head + q.count = (q.head + q.count - cap) + cap := by omega
+    rw [hwrap, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)] at hr
+    omega
+
+end Nand2AI.Driver
+----
+
+[NOTE]
+====
+**``no_overwrite_inflight``와 ``tail_ne_head_inflight``의 결합 의미**: 큐가 가득 찼으면 ``submit_full_none``이 쓰기 자체를 막고, 여유가 있으면 새 작업은 ``q.tail``에만 기록되며 ``q.head``를 포함한 기존 슬롯은 한 바이트도 바뀌지 않습니다. GPU가 ``head`` 슬롯을 읽는 동안 CPU가 다음 에지 검출 작업을 밀어 넣어도 데이터 경합이 생기지 않습니다.
+====
+
+=== 완료 펜스 대기와 사용자 공간 ``ecall`` 래퍼
+
+사용자 프로세스(U-모드)는 MMIO ``0x00054000``에 직접 접근할 수 없으므로 **시스템 콜(``ecall``)**로 커널 드라이버에 작업을 제출하고 반환받은 펜스 ID로 완료를 기다립니다.
+
+[source,lean]
+----
+namespace Nand2AI.Driver
+
+/-- 펜스 완료 판정: doneFence가 요청 fid 이상이면 작업이 끝난 것이다. -/
+def GpuQueue.fenceReached (q : GpuQueue cap) (fid : Nat) : Bool :=
+  fid ≤ q.doneFence
+
+theorem fence_zero_always_reached (q : GpuQueue cap) :
+    q.fenceReached 0 = true := by simp [GpuQueue.fenceReached]
+
+theorem fence_monotone_id (q : GpuQueue cap) (a b : Nat)
+    (hab : a ≤ b) (hb : q.fenceReached b = true) :
+    q.fenceReached a = true := by
+  simp only [GpuQueue.fenceReached, decide_eq_true_eq] at hb ⊢; omega
+
+end Nand2AI.Driver
+----
+
+아래는 U-모드 프로세스가 에지 검출 커널을 제출하고 펜스로 대기하는 ``RV32I`` ``ecall`` 래퍼 **설계 스케치**입니다(``a7``=시스템 콜 번호, ``a0``=인자/반환 ``fid``).
+
+[source,text]
+----
+# SYS_GPU_SUBMIT = 20 (a0=cmd_ptr → a0=fence_id, 만원 시 -1)
+# SYS_GPU_WAIT   = 21 (a0=fence_id → GPU_FENCE_DONE >= fid 시 0 반환)
+gpu_submit_edge:
+    li    a7, 20          # SYS_GPU_SUBMIT
+    ecall                 # M-모드: MPU 검사 → submit → GPU_DOORBELL
+    ret
+gpu_wait_fence:
+    li    a7, 21          # SYS_GPU_WAIT
+    ecall                 # M-모드: GPU_FENCE_DONE(0x00054014) >= a0 대기
+    ret
+----
+
+커널의 ``SYS_GPU_SUBMIT`` 핸들러는 사용자 포인터가 해당 프로세스의 영역 보호(MPU) 범위 안에 있는지 검사한 뒤, ``cmd.dstAddr``가 다음 장의 HDMI **``back`` 버퍼**인지 확인하고 ``GpuQueue.submit``과 ``GPU_DOORBELL`` 쓰기를 순서대로 수행합니다.
+
+=== 이 장에서 확정한 것
+
+* ``0x00054000``~``0x0005407F`` MMIO 맵으로 GPU 커맨드 링 버퍼와 완료 펜스 레지스터를 정의했습니다.
+* ``count`` 기반 링 버퍼(``GpuQueue``)로 ``head_tail_valid``, ``full_not_empty``, ``submit_full_none``, ``no_overwrite_inflight``, ``tail_ne_head_inflight``를 공리·미완성 증명 없이 증명했습니다.
+* ``fenceReached`` 완료 판정과 U-모드 ``ecall`` 래퍼 규약을 연결했습니다.
+
+**연습 문제**: ``GpuQueue.complete`` 성공 시 ``q'.count + 1 = q.count``가 성립함을 증명하는 ``complete_decrements_count`` 정리를 작성해 보십시오.

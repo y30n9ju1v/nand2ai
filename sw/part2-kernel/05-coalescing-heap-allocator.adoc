@@ -1,0 +1,244 @@
+[[sw-ch05-heap]]
+== 분할·병합 힙 할당자와 무충돌·무누수 증명
+
+제1권(``hw/``)의 ``Memory.alloc``은 첫 번째로 맞는 자유 블록을 **분할도 병합도 없이 통째로 반환**했습니다. 덕분에 "겹치지 않는다"는 성질은 우연히 유지됐지만, 56KB(``0x2000``~``0xFFFF``) 힙이 한 번의 작은 요청으로 통째로 잠기는 내부 단편화가 생겼습니다. 이 장에서는 **블록 분할(``allocSplit``)**과 **인접 병합(``freeAndCoalesce``)**을 갖춘 커널 힙 할당자를 구현하고, **비겹침(무충돌)**과 **총 바이트 수 보존(무누수)**을 Lean 4로 증명합니다.
+
+[cols="1,2,2",options="header"]
+|===
+| 항목 | 제1권 ``hw/`` 단순 할당자 | 제2권 ``sw/`` 분할·병합 할당자
+
+| 할당 / 해제
+| 분할 없음, 단순 머리 삽입(병합 없음)
+| **``allocSplit``** 분할 + **``freeAndCoalesce``** 연쇄 병합
+
+| 검증 수준
+| 실행 테스트(``checkNoOverlap``)
+| 전칭 증명: ``WellFormed`` 보존 + ``totalBytes`` 보존
+|===
+
+제1권의 32비트 ``RV32I`` 메모리 맵을 그대로 이어받아 힙 범위는 ``0x2000``~``0xFFFF``(**57,344B = ``0xE000`` = 56KB = 14,336워드**)이며, 모든 요청 크기는 ``align4``로 4바이트 워드 경계에 맞춥니다.
+
+=== 블록 모델과 ``WellFormed`` 불변식
+
+할당자는 주소 순으로 정렬된 ``Block`` 리스트로 힙 전체를 분할해 표현합니다. 각 블록은 시작 주소 ``start``, 바이트 크기 ``size``, 자유 여부 ``free`` 세 필드를 가집니다.
+
+[source,lean]
+----
+-- Os/Heap.lean
+namespace Nand2AI.Os
+
+structure Block where
+  start : Nat
+  size  : Nat
+  free  : Bool
+  deriving DecidableEq, Repr
+
+/-- 32비트 RV32I 워드 정렬(4바이트 배수) 올림 -/
+def align4 (n : Nat) : Nat := ((n + 3) / 4) * 4
+
+theorem align4_mod4 (n : Nat) : align4 n % 4 = 0 := by simp [align4]
+
+def Block.endAddr (b : Block) : Nat := b.start + b.size
+
+/-- 두 블록이 빈틈이나 겹침 없이 정확히 맞닿아 있는지 판별 -/
+def adjacent (a b : Block) : Bool := a.endAddr == b.start
+
+def totalBytes : List Block → Nat
+  | []      => 0
+  | b :: bs => b.size + totalBytes bs
+
+def initialHeap : List Block := [{ start := 0x2000, size := 0xE000, free := true }]
+
+/-- 정렬 + 비겹침(non-overlapping) + 양수 크기 불변식 -/
+inductive WellFormed : List Block → Prop where
+  | nil : WellFormed []
+  | single (b : Block) (hpos : b.size > 0) : WellFormed [b]
+  | cons (a b : Block) (rest : List Block)
+      (hpos : a.size > 0) (hdisj : a.start + a.size ≤ b.start)
+      (htail : WellFormed (b :: rest)) : WellFormed (a :: b :: rest)
+
+def headStartOk (bound : Nat) : List Block → Prop
+  | []     => True
+  | b :: _ => bound ≤ b.start
+
+theorem wf_headStart {a : Block} {rest : List Block}
+    (hwf : WellFormed (a :: rest)) : headStartOk (a.start + a.size) rest := by
+  cases hwf with
+  | single _ _ => trivial
+  | cons _ _ _ _ hdisj _ => exact hdisj
+
+theorem wf_cons {a : Block} {rest : List Block} (hpos : a.size > 0)
+    (hhs : headStartOk (a.start + a.size) rest) (htail : WellFormed rest) :
+    WellFormed (a :: rest) := by
+  cases rest with
+  | nil => exact WellFormed.single a hpos
+  | cons b bs => exact WellFormed.cons a b bs hpos hhs htail
+
+end Nand2AI.Os
+----
+
+=== 분할 할당(``allocSplit``)과 비겹침 보존 증명
+
+``allocSplit``은 ``b.free && b.size ≥ req``인 첫 블록을 찾아 크기가 같으면 ``free := false``로 전환하고, 더 크면 ``[used, rem]`` 두 블록으로 나눕니다. 성공한 ``allocSplit``은 결과 리스트 머리 블록의 ``start`` 주소를 바꾸지 않으므로(``allocSplit_headStart``), 재귀 호출 뒤에도 앞선 블록과의 비겹침이 그대로 유지됩니다.
+
+[source,lean]
+----
+namespace Nand2AI.Os
+
+def allocSplit (req : Nat) : List Block → Option (Nat × List Block)
+  | [] => none
+  | b :: bs =>
+    if b.free && b.size ≥ req then
+      if b.size == req then
+        some (b.start, { b with free := false } :: bs)
+      else
+        let used : Block := { start := b.start, size := req, free := false }
+        let rem  : Block := { start := b.start + req, size := b.size - req, free := true }
+        some (b.start, used :: rem :: bs)
+    else
+      match allocSplit req bs with
+      | none            => none
+      | some (ptr, bs') => some (ptr, b :: bs')
+
+theorem allocSplit_headStart {req bound : Nat} :
+    ∀ {bs bs' : List Block} {ptr : Nat},
+      allocSplit req bs = some (ptr, bs') → headStartOk bound bs → headStartOk bound bs'
+  | [], _, _, h, _ => by simp [allocSplit] at h
+  | b :: bs, bs', ptr, h, hb => by
+    unfold allocSplit at h
+    split at h
+    · split at h
+      · simp only [Option.some.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨_, rfl⟩; simpa [headStartOk] using hb
+      · simp only [Option.some.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨_, rfl⟩; simpa [headStartOk] using hb
+    · cases hrec : allocSplit req bs with
+      | none => simp [hrec] at h
+      | some p =>
+        simp only [hrec, Option.some.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨_, rfl⟩; simpa [headStartOk] using hb
+
+/-- 분할 할당 후에도 모든 블록은 양수 크기이며 서로 겹치지 않는다 -/
+theorem alloc_preserves_disjoint {req : Nat} (hreq : req > 0) :
+    ∀ {bs bs' : List Block} {ptr : Nat},
+      WellFormed bs → allocSplit req bs = some (ptr, bs') → WellFormed bs'
+  | [], _, _, _, h => by simp [allocSplit] at h
+  | b :: bs, bs', ptr, hwf, h => by
+    have hb_pos : b.size > 0 := by
+      cases hwf with | single _ hp => exact hp | cons _ _ _ hp _ _ => exact hp
+    have hhs := wf_headStart hwf
+    have htail : WellFormed bs := by
+      cases hwf with | single _ _ => exact .nil | cons _ _ _ _ _ ht => exact ht
+    unfold allocSplit at h
+    split at h
+    · rename_i hfit
+      split at h
+      · simp only [Option.some.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨_, rfl⟩; exact wf_cons hb_pos hhs htail
+      · rename_i hne
+        simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨_, rfl⟩
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hfit
+        simp only [beq_iff_eq] at hne
+        let used : Block := { start := b.start, size := req, free := false }
+        let rem  : Block := { start := b.start + req, size := b.size - req, free := true }
+        have hrem_hs : headStartOk (rem.start + rem.size) bs := by
+          have heq : rem.start + rem.size = b.start + b.size := by dsimp [rem]; omega
+          rw [heq]; exact hhs
+        have hrem_wf := wf_cons (by dsimp [rem]; omega) hrem_hs htail
+        exact WellFormed.cons used rem bs hreq (by dsimp [used, rem]; omega) hrem_wf
+    · cases hrec : allocSplit req bs with
+      | none => simp [hrec] at h
+      | some p =>
+        simp only [hrec, Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨_, rfl⟩
+        exact wf_cons hb_pos (allocSplit_headStart hrec hhs)
+          (alloc_preserves_disjoint hreq htail hrec)
+
+theorem allocSplit_preserves_total_bytes {req : Nat} :
+    ∀ {bs bs' : List Block} {ptr : Nat},
+      allocSplit req bs = some (ptr, bs') → totalBytes bs' = totalBytes bs
+  | [], _, _, h => by simp [allocSplit] at h
+  | b :: bs, bs', ptr, h => by
+    unfold allocSplit at h
+    split at h
+    · rename_i hfit
+      split at h
+      · simp only [Option.some.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨_, rfl⟩; simp [totalBytes]
+      · simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨_, rfl⟩
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hfit
+        simp only [totalBytes]; omega
+    · cases hrec : allocSplit req bs with
+      | none => simp [hrec] at h
+      | some p =>
+        simp only [hrec, Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨_, rfl⟩
+        simp [totalBytes, allocSplit_preserves_total_bytes hrec]
+
+end Nand2AI.Os
+----
+
+=== 인접 병합(``freeAndCoalesce``)과 무누수 증명
+
+해제된 블록이 인접 자유 블록과 맞닿아 있으면(``adjacent a b``) 즉시 하나로 합치고, 합병 결과에서 다시 자기 자신을 호출해 3개 이상의 연쇄 자유 구간까지 통합합니다.
+
+[source,lean]
+----
+namespace Nand2AI.Os
+
+def coalesce (bs : List Block) : List Block :=
+  match bs with
+  | []  => []
+  | [b] => [b]
+  | a :: b :: rest =>
+    if a.free && b.free && adjacent a b then
+      coalesce ({ start := a.start, size := a.size + b.size, free := true } :: rest)
+    else
+      a :: coalesce (b :: rest)
+termination_by bs.length
+
+def markFree (addr : Nat) : List Block → List Block
+  | [] => []
+  | b :: bs => if b.start == addr then { b with free := true } :: bs else b :: markFree addr bs
+
+def freeAndCoalesce (addr : Nat) (bs : List Block) : List Block :=
+  coalesce (markFree addr bs)
+
+/-- 병합은 힙의 총 바이트 수를 정확히 보존한다(무누수) -/
+theorem coalesce_preserves_total_bytes (bs : List Block) :
+    totalBytes (coalesce bs) = totalBytes bs :=
+  match bs with
+  | []  => rfl
+  | [_] => rfl
+  | a :: b :: rest => by
+    unfold coalesce; split
+    · rw [coalesce_preserves_total_bytes]; simp [totalBytes, Nat.add_assoc]
+    · simp [totalBytes, coalesce_preserves_total_bytes (b :: rest)]
+termination_by bs.length
+
+theorem markFree_preserves_total_bytes (addr : Nat) :
+    ∀ bs : List Block, totalBytes (markFree addr bs) = totalBytes bs
+  | [] => rfl
+  | b :: bs => by unfold markFree; split <;> simp [totalBytes, markFree_preserves_total_bytes]
+
+theorem freeAndCoalesce_preserves_total_bytes (addr : Nat) (bs : List Block) :
+    totalBytes (freeAndCoalesce addr bs) = totalBytes bs := by
+  unfold freeAndCoalesce; rw [coalesce_preserves_total_bytes, markFree_preserves_total_bytes]
+
+end Nand2AI.Os
+----
+
+=== 실행 트레이스: 56KB 힙 분할과 연쇄 복구
+
+[source,text]
+----
+초기 상태       : [ (0x2000, 57344, free) ]
+allocSplit 100  : [ (0x2000,   100, used), (0x2064, 57244, free) ]
+allocSplit 200  : [ (0x2000,   100, used), (0x2064,   200, used), (0x212C, 57044, free) ]
+free 0x2000     : [ (0x2000,   100, free), (0x2064,   200, used), (0x212C, 57044, free) ]
+free 0x2064     : [ (0x2000, 57344, free) ]   ← 3개 자유 블록 연쇄 병합, 총 57344B 보존
+----
+
+=== 이 장에서 확정한 것
+
+* 제1권의 단순 ``first-fit`` 할당자를 ``allocSplit``과 ``freeAndCoalesce``를 갖춘 분할·병합 자유 목록 할당자로 발전시켰습니다.
+* ``alloc_preserves_disjoint``로 할당 후에도 정렬·비겹침·양수 크기 불변식이 유지됨을 증명했습니다.
+* ``coalesce_preserves_total_bytes``와 ``freeAndCoalesce_preserves_total_bytes``로 **단 1바이트의 누수도 없음**을 증명했습니다(``axiom`` 0, ``sorry`` 0).

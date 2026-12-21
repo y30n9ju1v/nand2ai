@@ -1,0 +1,179 @@
+[[sw-ch02-csr]]
+== 특권 모드와 최소 CSR 설계
+
+<<sw-ch01-contract,1장>>에서 커널과 사용자 영역을 물리 주소로 나누었지만, 주소 분리만으로는 보호가 완성되지 않습니다. 사용자 코드가 ``mtvec``를 덮어쓰거나 ``mret``, ``custom-0`` 특권 명령어를 직접 실행하면 커널이 무력화됩니다. 이 장에서는 ``RV32I`` 코어에 **최소 특권 모드(``M-mode`` / ``U-mode``)**와 **CSR 4종**을 얹고, 권한 위반이 반드시 **불법 명령어 트랩**으로 차단됨을 증명합니다.
+
+=== 최소 특권 모델: ``M-mode``와 ``U-mode``
+
+가상 메모리(MMU)를 범위 밖으로 두었으므로 ``S-mode``는 생략하고, 커널의 **``M-mode``**와 앱의 **``U-mode``** 2단계만 둡니다.
+
+[cols="1.3,1.0,1.2,1.2,1.2,1.3",options="header"]
+|===
+| 특권 모드 | ``MPP`` | 일반 ALU/메모리 | CSR 접근 | ``mret`` | ``custom-0`` 특권
+
+| **``U-mode``** | ``0b00`` | 허용 (영역 검사) | 불법 명령어 트랩 | 불법 명령어 트랩 | 불법 명령어 트랩
+| **``M-mode``** | ``0b11`` | 허용 | 허용 | 허용 | 허용
+|===
+
+=== 최소 CSR 4종: ``mstatus``, ``mtvec``, ``mepc``, ``mcause``
+
+트랩·타이머·시스템 콜·컨텍스트 전환에 필요한 최소 CSR은 아래 네 개뿐입니다.
+
+[cols="1.1,1.0,1.9,2.7",options="header"]
+|===
+| CSR | 주소 | 모델링 필드 | 역할
+
+| ``mstatus`` | ``0x300`` | ``mie``(bit 3), ``mpie``(bit 7), ``mpp``(12:11) | 인터럽트 허용 및 이전 특권 모드 백업
+| ``mtvec`` | ``0x305`` | 32비트 주소 (Direct 모드) | 트랩 발생 시 하드웨어가 점프할 진입 주소
+| ``mepc`` | ``0x341`` | 32비트 주소 | 트랩 직전 ``pc`` 저장 (``mret`` 복귀 대상)
+| ``mcause`` | ``0x342`` | MSB=인터럽트, 하위=원인 코드 | ``2``=불법 명령어, ``8``=``U`` ``ecall``, ``0x80000007``=타이머
+|===
+
+[source,lean]
+----
+-- Os/Privilege.lean
+namespace Nand2AI.Os
+
+/-- 최소 RISC-V 특권 모드: 사용자(U)와 머신(M) 2단계. -/
+inductive Privilege where
+  | user | machine
+  deriving DecidableEq, Repr
+
+def Privilege.toBits : Privilege → BitVec 2
+  | .user    => 0b00#2
+  | .machine => 0b11#2
+
+def Privilege.ofBits (b : BitVec 2) : Privilege :=
+  if b == 0b11#2 then .machine else .user
+
+theorem Privilege.ofBits_toBits (p : Privilege) :
+    Privilege.ofBits p.toBits = p := by
+  cases p <;> decide
+
+/-- 최소 mstatus: 전역 인터럽트(MIE), 이전 MIE(MPIE), 이전 모드(MPP). -/
+structure Mstatus where
+  mie  : Bool
+  mpie : Bool
+  mpp  : Privilege
+  deriving DecidableEq, Repr
+
+def Mstatus.init : Mstatus := { mie := false, mpie := false, mpp := .user }
+
+/-- 트랩 진입: 이전 모드와 MIE를 백업하고 인터럽트를 비활성화한다. -/
+def Mstatus.onTrapEnter (ms : Mstatus) (prevMode : Privilege) : Mstatus :=
+  { mie := false, mpie := ms.mie, mpp := prevMode }
+
+/-- mret 복귀: MPIE/MPP를 되살리고 MPP를 U-mode로 초기화한다. -/
+def Mstatus.onMret (ms : Mstatus) : Mstatus × Privilege :=
+  ({ mie := ms.mpie, mpie := true, mpp := .user }, ms.mpp)
+
+theorem trap_disables_mie (ms : Mstatus) (prev : Privilege) :
+    (ms.onTrapEnter prev).mie = false := rfl
+
+/-- 핵심 정리: 트랩 진입 후 mret 복귀하면 이전 특권 모드가 복원된다. -/
+theorem mstatus_mode_restore (ms : Mstatus) (prev : Privilege) :
+    (ms.onTrapEnter prev).onMret.2 = prev := rfl
+
+/-- 트랩 진입 후 mret 복귀하면 이전 MIE 비트도 정확히 복원된다. -/
+theorem mstatus_mie_restore (ms : Mstatus) (prev : Privilege) :
+    (ms.onTrapEnter prev).onMret.1.mie = ms.mie := rfl
+
+theorem mret_resets_mpie_and_mpp (ms : Mstatus) :
+    (ms.onMret).1.mpie = true ∧ (ms.onMret).1.mpp = .user := ⟨rfl, rfl⟩
+
+structure CsrFile where
+  mstatus : Mstatus
+  mtvec   : BitVec 32
+  mepc    : BitVec 32
+  mcause  : BitVec 32
+  deriving DecidableEq, Repr
+
+inductive TrapCause where
+  | illegalInstr | misalignedLoad | misalignedStore
+  | ecallFromU | ecallFromM | timerInterrupt
+  deriving DecidableEq, Repr
+
+def TrapCause.toMcause : TrapCause → BitVec 32
+  | .illegalInstr    => 0x00000002#32
+  | .misalignedLoad  => 0x00000004#32
+  | .misalignedStore => 0x00000006#32
+  | .ecallFromU      => 0x00000008#32
+  | .ecallFromM      => 0x0000000B#32
+  | .timerInterrupt  => 0x80000007#32
+
+end Nand2AI.Os
+----
+
+트랩 진입 순간에 **``mie := false``로 인터럽트를 끄면서 동시에 ``mpie := ms.mie``로 백업**하기 때문에, 핸들러 실행 중 중첩 타이머 인터럽트가 커널 스택을 망가뜨리는 사고를 하드웨어 차원에서 차단합니다.
+
+=== ``U-mode`` 권한 검사와 불법 명령어 트랩
+
+사용자 프로그램이 CSR, ``mret``, 또는 ``custom-0`` 특권 제어 명령어를 실행하려 하면 ``checkPrivilege``가 모두 **``TrapCause.illegalInstr``**로 차단합니다. 커널 서비스를 합법적으로 요청하는 유일한 창구는 **``ecall``**입니다.
+
+[source,lean]
+----
+-- Os/Privilege.lean (계속)
+namespace Nand2AI.Os
+
+inductive OsInstr where
+  | alu         -- 일반 RV32I 연산/분기/사용자 메모리
+  | csrrw       -- CSR 읽기/쓰기 (SYSTEM, funct3 = 001)
+  | mret        -- 트랩 복귀 (SYSTEM, 0x30200073)
+  | custom0Priv -- 특권 가속기 제어 (custom-0, 0b0001011)
+  | ecall       -- 환경 호출 / 시스템 콜 (SYSTEM, 0x00000073)
+  deriving DecidableEq, Repr
+
+def checkPrivilege (mode : Privilege) (instr : OsInstr) : Option TrapCause :=
+  match mode, instr with
+  | .user,    .csrrw       => some .illegalInstr
+  | .user,    .mret        => some .illegalInstr
+  | .user,    .custom0Priv => some .illegalInstr
+  | .user,    .ecall       => some .ecallFromU
+  | .machine, .ecall       => some .ecallFromM
+  | _,        _            => none
+
+theorem user_csr_traps : checkPrivilege .user .csrrw = some .illegalInstr := rfl
+theorem user_mret_traps : checkPrivilege .user .mret = some .illegalInstr := rfl
+theorem user_custom0_traps :
+    checkPrivilege .user .custom0Priv = some .illegalInstr := rfl
+theorem user_ecall_is_syscall :
+    checkPrivilege .user .ecall = some .ecallFromU := rfl
+
+theorem machine_priv_allowed :
+    checkPrivilege .machine .csrrw = none ∧
+    checkPrivilege .machine .mret = none ∧
+    checkPrivilege .machine .custom0Priv = none := ⟨rfl, rfl, rfl⟩
+
+/-- CSR 쓰기 래퍼: U-mode에서는 CSR 상태를 절대 변경하지 못한다. -/
+def execCsrWrite (mode : Privilege) (csrs : CsrFile)
+    (update : CsrFile → CsrFile) : CsrFile × Option TrapCause :=
+  match checkPrivilege mode .csrrw with
+  | some cause => (csrs, some cause)
+  | none       => (update csrs, none)
+
+theorem user_cannot_mutate_csr (csrs : CsrFile) (update : CsrFile → CsrFile) :
+    execCsrWrite .user csrs update = (csrs, some .illegalInstr) := rfl
+
+end Nand2AI.Os
+----
+
+=== RV32I 인코딩 확장 요약
+
+제1권의 17종 디코더를 크게 건드리지 않고 ``SYSTEM`` 명령어 3종과 ``custom-0`` 특권 게이트만 추가하면 권한 경계가 완성됩니다.
+
+[cols="1.4,1.2,2.1,1.6",options="header"]
+|===
+| 명령어 | opcode | 고정 인코딩 / funct3 | 특권 규칙
+
+| ``ECALL`` | ``0b1110011`` | ``0x00000073`` | ``U`` → 8, ``M`` → 11
+| ``MRET`` | ``0b1110011`` | ``0x30200073`` | ``M-mode`` 전용
+| ``CSRRW`` | ``0b1110011`` | ``funct3 = 0b001`` | ``M-mode`` 전용
+| ``custom-0`` 특권 | ``0b0001011`` | 가속기 제어 확장 슬롯 | ``M-mode`` 전용
+|===
+
+[TIP]
+====
+사용자 프로세스의 GPU/NPU 직접 접근을 막아 두면, 3부에서 다룰 **GPU 커맨드 큐 순서 보장**과 **NPU 취소 안전성**을 커널 드라이버 한 곳에서만 증명하면 됩니다.
+====
+
+다음 <<sw-ch03-trap,3장>>에서는 트랩 진입·복귀 시 31개 레지스터와 ``mepc``를 보존하는 ``TrapFrame``과 CLINT 방식 타이머 인터럽트를 구현합니다.

@@ -1,0 +1,86 @@
+= NAND에서 AI까지: OS · 소프트웨어 편
+Lean 4로 검증한 RV32I · GPU · NPU 위에 올리는 미니 커널과 런타임
+:doctype: book
+:encoding: utf-8
+:lang: ko
+:stem: latexmath
+:imagesdir: images
+:icons: font
+:toc: left
+:toclevels: 3
+:toc-title: 목차
+:sectnums:
+:sectnumlevels: 3
+:sectanchors:
+:sectlinks:
+:chapter-signifier!:
+:appendix-caption: 부록
+:figure-caption: 그림
+:table-caption: 표
+:listing-caption: 코드
+:example-caption: 예제
+:note-caption: 참고
+:tip-caption: 팁
+:important-caption: 중요
+:warning-caption: 주의
+:caution-caption: 경고
+:xrefstyle: short
+:source-highlighter: rouge
+
+// ============================================================================
+// 앞부분 (Front Matter)
+// ============================================================================
+
+include::00-preface.adoc[]
+
+// ============================================================================
+// 1부: 하드웨어 계약과 트랩/특권 모드
+// ============================================================================
+
+[[part-trap]]
+= 1부: 하드웨어 계약과 트랩/특권 모드
+
+include::part1-trap/01-hardware-contract-and-memory-map.adoc[]
+
+include::part1-trap/02-privilege-modes-and-csr.adoc[]
+
+include::part1-trap/03-trap-entry-exit-and-timer.adoc[]
+
+// ============================================================================
+// 2부: 증명된 미니 커널
+// ============================================================================
+
+[[part-kernel]]
+= 2부: 증명된 미니 커널
+
+include::part2-kernel/04-task-scheduler-and-fairness.adoc[]
+
+include::part2-kernel/05-coalescing-heap-allocator.adoc[]
+
+include::part2-kernel/06-memory-protection-and-ipc.adoc[]
+
+// ============================================================================
+// 3부: 이종 가속기 드라이버와 런타임
+// ============================================================================
+
+[[part-drivers]]
+= 3부: 이종 가속기 드라이버와 런타임
+
+include::part3-drivers/07-gpu-kernel-queue-driver.adoc[]
+
+include::part3-drivers/08-hdmi-double-buffer-driver.adoc[]
+
+include::part3-drivers/09-npu-scheduler-and-cancellation.adoc[]
+
+// ============================================================================
+// 4부: 시스템 소프트웨어와 통합 데모
+// ============================================================================
+
+[[part-sys]]
+= 4부: 시스템 소프트웨어와 통합 데모
+
+include::part4-sys/10-calling-convention-and-loader.adoc[]
+
+include::part4-sys/11-hdmi-console-and-shell.adoc[]
+
+include::part4-sys/12-capstone-heterogeneous-os.adoc[]

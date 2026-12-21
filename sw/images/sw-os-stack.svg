@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 325" font-family="KoPubWorldDotum, sans-serif">
+  <defs>
+    <marker id="asw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
+    </marker>
+  </defs>
+
+  <rect width="820" height="325" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="410" y="28" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0f172a">제2권 (sw/): 증명된 실리콘 위의 OS · 드라이버 · 시스템 소프트웨어 스택</text>
+
+  <!-- Part 4: User Space / System SW -->
+  <rect x="44" y="50" width="732" height="50" rx="8" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.5"/>
+  <text x="64" y="72" font-size="11.5" font-weight="700" fill="#4c1d95">4부: 시스템 소프트웨어 · 사용자 공간 (U-mode)</text>
+  <rect x="370" y="59" width="120" height="32" rx="5" fill="#ffffff" stroke="#7c3aed" stroke-width="1.2"/>
+  <text x="430" y="79" text-anchor="middle" font-size="10" font-weight="700" fill="#4c1d95">HDMI 콘솔 · 셸</text>
+  <rect x="504" y="59" width="122" height="32" rx="5" fill="#ffffff" stroke="#7c3aed" stroke-width="1.2"/>
+  <text x="565" y="79" text-anchor="middle" font-size="10" font-weight="700" fill="#4c1d95">에지 검출 프로세스</text>
+  <rect x="640" y="59" width="120" height="32" rx="5" fill="#ffffff" stroke="#7c3aed" stroke-width="1.2"/>
+  <text x="700" y="79" text-anchor="middle" font-size="10" font-weight="700" fill="#4c1d95">트랜스포머 추론 앱</text>
+
+  <!-- Syscall boundary -->
+  <line x1="44" y1="112" x2="776" y2="112" stroke="#be123c" stroke-width="1.3" stroke-dasharray="5 3"/>
+  <text x="410" y="109" text-anchor="middle" font-size="8.8" font-weight="700" fill="#9f1239">ecall 시스템 콜 · 타이머 인터럽트 경계 (U-mode ↔ M-mode)</text>
+
+  <!-- Part 3: Drivers -->
+  <rect x="44" y="122" width="732" height="52" rx="8" fill="#ccfbf1" stroke="#0f766e" stroke-width="1.5"/>
+  <text x="64" y="144" font-size="11.5" font-weight="700" fill="#115e59">3부: 이종 가속기 드라이버 (M-mode)</text>
+  <rect x="336" y="132" width="136" height="32" rx="5" fill="#ffffff" stroke="#0f766e" stroke-width="1.2"/>
+  <text x="404" y="152" text-anchor="middle" font-size="9.8" font-weight="700" fill="#115e59">GPU 커널 제출 큐</text>
+  <rect x="486" y="132" width="136" height="32" rx="5" fill="#ffffff" stroke="#0f766e" stroke-width="1.2"/>
+  <text x="554" y="152" text-anchor="middle" font-size="9.8" font-weight="700" fill="#115e59">HDMI 더블 버퍼</text>
+  <rect x="636" y="132" width="124" height="32" rx="5" fill="#ffffff" stroke="#0f766e" stroke-width="1.2"/>
+  <text x="698" y="152" text-anchor="middle" font-size="9.8" font-weight="700" fill="#115e59">NPU 스케줄러/취소</text>
+
+  <!-- Part 2: Verified Mini Kernel -->
+  <rect x="44" y="184" width="732" height="48" rx="8" fill="#e0f2fe" stroke="#0369a1" stroke-width="1.5"/>
+  <text x="64" y="212" font-size="11.5" font-weight="700" fill="#0c4a6e">2부: 증명된 미니 커널</text>
+  <text x="276" y="212" font-size="10.2" fill="#075985">라운드 로빈 스케줄러(무기아) · 병합 힙 할당자(무충돌) · 영역 보호(MPU) · IPC 큐</text>
+
+  <!-- Part 1: Trap / CSR -->
+  <rect x="44" y="242" width="732" height="36" rx="8" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
+  <text x="410" y="264" text-anchor="middle" font-size="10.8" font-weight="700" fill="#78350f">1부: 하드웨어 계약 · M/U 특권 모드 · CSR(mstatus/mtvec/mepc/mcause) · 트랩/타이머 · x0=0 보존</text>
+
+  <!-- HW Contract Foundation -->
+  <rect x="44" y="286" width="732" height="28" rx="6" fill="#0f172a"/>
+  <text x="410" y="304" text-anchor="middle" font-size="10.2" font-weight="700" fill="#f8fafc">제1권(hw/) 하드웨어 계약: RV32I(17종 + custom-0) · GPU(SIMT) · DVI/HDMI(TMDS) · NPU(MMIO 0x14004~)</text>
+</svg>

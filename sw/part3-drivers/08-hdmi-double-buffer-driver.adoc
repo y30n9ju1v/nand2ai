@@ -1,0 +1,175 @@
+[[sw-ch08-hdmi-driver]]
+== HDMI 더블 버퍼 드라이버와 찢어짐 방지
+
+앞 장에서 GPU가 에지 검출 결과를 메모리에 써 넣었습니다. 이제 그 프레임을 제1권 2부 8b장의 DVI/HDMI 출력 파이프라인으로 내보낼 차례입니다. 만약 **HDMI 스캔아웃 회로가 읽고 있는 바로 그 버퍼에 GPU가 다음 프레임을 덮어쓰면**, 화면 위쪽은 새 프레임이고 아래쪽은 옛 프레임인 **화면 찢어짐(tearing)**이 발생합니다. 이 장에서는 두 프레임버퍼의 소유권을 엄격히 분리하고 **``vsync`` 블랭킹 구간에서만 원자적으로 교체**하는 더블 버퍼 드라이버를 Lean 4로 증명합니다.
+
+[[fig-sw-double-buffer]]
+.HDMI 더블 버퍼링: vsync 기반 소유권 교체와 찢어짐 방지
+image::sw-double-buffer.svg[HDMI 더블 버퍼 A와 B의 읽기/쓰기 소유권 분리 및 vsync 시점 교체 구조,width=94%,align=center]
+
+=== 버퍼 메모리 레이아웃과 하드웨어 계약
+
+제2권 메모리 맵은 동일한 크기의 두 프레임버퍼를 연속된 물리 주소에 둡니다. 각 버퍼가 **``128 KB``**이므로, 제1권 8b장에서 소개한 정수배 업스케일(``160×120`` RGB24 = ``57.6 KB``, ``scaleShift := 3`` → 720p)이나 ``320×240`` 8비트 버퍼(``76.8 KB``)를 여유 있게 담을 수 있습니다.
+
+[cols="1.2,1.7,1.0,2.1",options="header"]
+|===
+| 버퍼 / 레지스터 | 주소 범위 | 크기 | 역할
+| **``Buffer A``** | ``0x00010000`` – ``0x0002FFFF`` | ``128 KB`` | 초기 ``front`` (HDMI 읽기 전용)
+| **``Buffer B``** | ``0x00030000`` – ``0x0004FFFF`` | ``128 KB`` | 초기 ``back`` (GPU·앱 쓰기)
+| ``DISP_FRONT_ADDR`` | ``0x00054080`` | ``4 B`` | 현재 ``front`` 베이스 주소 (RO)
+| ``DISP_BACK_ADDR`` | ``0x00054084`` | ``4 B`` | 현재 ``back`` 베이스 주소 (RO)
+| ``DISP_SWAP_REQ`` | ``0x00054088`` | ``4 B`` | ``1`` 쓰기 → ``pendingSwap := true``
+| ``DISP_STATUS`` | ``0x0005408C`` | ``4 B`` | bit0: pending, bit1: vsync, bit2: de
+|===
+
+=== 버퍼 식별자와 비겹침 검증
+
+먼저 두 버퍼가 물리 메모리에서 한 바이트도 겹치지 않음을 결정 절차(``decide``)로 확정합니다.
+
+[source,lean]
+----
+-- Driver/DoubleBuffer.lean
+namespace Nand2AI.Driver
+
+inductive BufId where
+  | A | B
+  deriving DecidableEq, Repr
+
+def BufId.other : BufId → BufId
+  | .A => .B
+  | .B => .A
+
+def BufId.baseAddr : BufId → Nat
+  | .A => 0x00010000
+  | .B => 0x00030000
+
+def BufId.endAddr : BufId → Nat
+  | .A => 0x0002FFFF
+  | .B => 0x0004FFFF
+
+theorem BufId.other_ne_self (b : BufId) : b.other ≠ b := by
+  cases b <;> decide
+
+theorem BufId.regions_disjoint : BufId.A.endAddr < BufId.B.baseAddr := by
+  decide
+
+end Nand2AI.Driver
+----
+
+=== 더블 버퍼 상태 기계와 핵심 불변식 증명
+
+드라이버 상태 ``DisplayState``는 ``front ≠ back`` 증명을 **구조체 필드 자체에 포함**합니다. 따라서 두 포인터가 같은 버퍼를 가리키는 잘못된 상태는 애초에 생성조차 할 수 없습니다.
+
+[source,lean]
+----
+namespace Nand2AI.Driver
+
+structure DisplayState where
+  front       : BufId
+  back        : BufId
+  pendingSwap : Bool
+  h_distinct  : front ≠ back
+
+/-- 부팅 초기 상태: A를 모니터에 내보내고, B에 첫 프레임을 그린다. -/
+def DisplayState.init : DisplayState :=
+  { front := .A, back := .B, pendingSwap := false
+  , h_distinct := by decide }
+
+/-- GPU 렌더링 완료 후 커널이 호출하는 버퍼 교체 요청. -/
+def DisplayState.requestSwap (s : DisplayState) : DisplayState :=
+  { s with pendingSwap := true }
+
+/-- 스캔아웃 틱 전이: de=false ∧ vsync=true ∧ pendingSwap=true일 때만 교체. -/
+def DisplayState.onTick (s : DisplayState) (de vsync : Bool) : DisplayState :=
+  if !de && vsync && s.pendingSwap then
+    { front := s.back, back := s.front, pendingSwap := false
+    , h_distinct := Ne.symm s.h_distinct }
+  else s
+
+/-- 쓰기 접근 허용 게이트: GPU와 사용자 앱은 오직 back 버퍼에만 쓸 수 있다. -/
+def DisplayState.canWrite (s : DisplayState) (target : BufId) : Bool :=
+  target == s.back
+
+/-- 핵심 정리 1: active 구간(de = true)에서는 front 버퍼가 절대 바뀌지 않는다. -/
+theorem no_swap_during_active (s : DisplayState) (vsync : Bool) :
+    (s.onTick true vsync).front = s.front := by
+  simp [DisplayState.onTick]
+
+/-- 일반화: de = true가 주어지면 어떤 틱에서도 스캔아웃 버퍼는 고정된다. -/
+theorem no_swap_when_de_true (s : DisplayState) (de vsync : Bool)
+    (hde : de = true) : (s.onTick de vsync).front = s.front := by
+  simp [DisplayState.onTick, hde]
+
+/-- 핵심 정리 2: 모든 틱 전이 후에도 front와 back의 상호 배타성이 보존된다. -/
+theorem front_ne_back_preserved (s : DisplayState) (de vsync : Bool) :
+    (s.onTick de vsync).front ≠ (s.onTick de vsync).back :=
+  (s.onTick de vsync).h_distinct
+
+/-- 요청이 없으면 vsync가 와도 버퍼가 교체되지 않는다. -/
+theorem no_swap_without_request (s : DisplayState) (de vsync : Bool)
+    (hpend : s.pendingSwap = false) : s.onTick de vsync = s := by
+  simp [DisplayState.onTick, hpend]
+
+/-- blanking + vsync + 요청 대기 조건이 모두 맞으면 정확히 한 번 교체된다. -/
+theorem swap_occurs_on_vsync_blank (s : DisplayState)
+    (hpend : s.pendingSwap = true) :
+    (s.onTick false true).front = s.back ∧
+    (s.onTick false true).back = s.front ∧
+    (s.onTick false true).pendingSwap = false := by
+  simp [DisplayState.onTick, hpend]
+
+/-- 쓰기 게이트는 어떤 상태에서도 front 버퍼 쓰기를 허용하지 않는다. -/
+theorem front_never_writable (s : DisplayState) :
+    s.canWrite s.front = false := by
+  have h := s.h_distinct
+  cases hf : s.front <;> cases hb : s.back <;>
+    simp_all [DisplayState.canWrite]
+
+end Nand2AI.Driver
+----
+
+[IMPORTANT]
+====
+**제1권 ``de_excludes_sync``와의 이중 방어(Defense in Depth)**: 제1권 8b장 ``VideoTiming.signals``는 ``de = true ⇒ vsync = false``(``de_excludes_sync``)를 이미 하드웨어 수준에서 보장합니다. 그런데도 ``DisplayState.onTick``에 ``!de`` 조건을 명시해 두면, 드라이버가 타이밍 생성기 내부 증명에 의존하지 않고도 **독립적으로 ``no_swap_during_active``를 만족**합니다.
+====
+
+=== 프레임 교체 타임라인과 GPU 파이프라인 결합
+
+한 프레임이 모니터에 표시되는 동안 ``Buffer A``와 ``Buffer B``의 소유권은 아래 순서로 안전하게 교대합니다.
+
+[cols="1.0,0.6,0.7,0.7,0.7,2.3",options="header"]
+|===
+| 구간 | ``de`` | ``vsync`` | ``front`` | ``back`` | 발생 사건
+| 프레임 N 출력 | ``true`` | ``false`` | ``A`` | ``B`` | HDMI가 ``A`` 스캔아웃, GPU가 ``B``에 에지 검출
+| 렌더링 완료 | ``true`` | ``false`` | ``A`` | ``B`` | 펜스 완료 → ``requestSwap`` (``pendingSwap=true``)
+| Active 종료 전 | ``true`` | ``false`` | ``A`` | ``B`` | ``no_swap_during_active``로 교체 보류
+| 수직 블랭킹 | ``false`` | ``true`` | **``B``** | **``A``** | ``swap_occurs_on_vsync_blank``: 원자적 교체
+| 프레임 N+1 출력 | ``true`` | ``false`` | ``B`` | ``A`` | 새 결과 표시, ``A``는 다음 프레임 준비
+|===
+
+앞 장의 GPU 제출 큐와 묶는 드라이버 흐름(**설계 스케치**)은 다음과 같습니다.
+
+[source,c]
+----
+uint32_t submit_and_present(uint32_t src_addr, uint32_t w, uint32_t h) {
+    uint32_t back = mmio_read(0x00054084);    // DISP_BACK_ADDR (front 쓰기 금지)
+    uint32_t fid = gpu_submit_edge(src_addr, back, w, h, 40);
+    gpu_wait_fence(fid);
+    mmio_write(0x00054088, 1);                // DISP_SWAP_REQ
+    while (mmio_read(0x0005408C) & 1) { }     // pendingSwap 해제(=vsync) 대기
+    return mmio_read(0x00054080);             // 새 DISP_FRONT_ADDR
+}
+----
+
+[TIP]
+====
+**더블 vs 트리플 버퍼링**: 위 ``while`` 루프는 ``vsync``가 올 때까지 GPU 생산자를 대기시키므로 최대 지연은 1프레임(60 Hz 기준 ``16.7 ms``)입니다. 대신 추가 SRAM ``128 KB``를 아낄 수 있어, 한정된 온칩 메모리를 쓰는 제2권 보드 예산에 알맞습니다.
+====
+
+=== 이 장에서 확정한 것
+
+* ``Buffer A``(``0x00010000``~``0x0002FFFF``)와 ``Buffer B``(``0x00030000``~``0x0004FFFF``)의 주소 비겹침을 ``decide``로 확정하고 ``DISP_*`` MMIO(``0x00054080``~``0x0005408C``)를 정의했습니다.
+* ``DisplayState``에 ``front ≠ back``을 내장해 ``no_swap_during_active``, ``front_ne_back_preserved``, ``no_swap_without_request``, ``swap_occurs_on_vsync_blank``, ``front_never_writable``을 공리·미완성 증명 없이 증명했습니다.
+* 제1권 ``de_excludes_sync``와 결합된 이중 방어로 한 프레임 안의 화면 찢어짐을 차단했습니다.
+
+**연습 문제**: ``DisplayState.requestSwap`` 이후에도 ``front``와 ``back``이 변하지 않음을 ``rfl``로 증명하고, ``onTick false false``가 상태를 그대로 유지함도 증명해 보십시오.

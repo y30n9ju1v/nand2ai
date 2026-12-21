@@ -1,0 +1,218 @@
+[[sw-ch06-mpu-ipc]]
+== 메모리 보호 유닛(MPU)과 유계 IPC 메시지 큐
+
+앞선 두 장의 **스케줄러**와 **힙 할당자**만으로는 오작동하는 ``U-mode`` 프로세스가 커널 스택(``0x0400``~``0x1FFF``)이나 다른 프로세스 버퍼를 덮어쓰는 사고를 막지 못합니다. 이 장에서는 ``RISC-V`` PMP를 경량화한 **영역 기반 MPU**로 커널·프로세스 간 격리를 증명하고, 프로세스끼리 데이터를 교환할 **유계 FIFO IPC 메시지 큐**의 용량 상한과 왕복 정확성을 검증합니다.
+
+=== PMP 스타일 경량 MPU 모델
+
+제2권은 동적 페이지 테이블(MMU) 대신 ``TCB``마다 고정 권한 영역(``Region``) 목록을 부여합니다. 각 영역은 반열린 구간 ``[base, limit)``과 읽기(``r``)·쓰기(``w``)·실행(``x``) 권한 비트로 표현합니다.
+
+[source,text]
+----
+0x00000000 ~ 0x00001FFF : 커널 전용 (M-mode 허용, U-mode 금지)
+0x00002000 ~ 0x00005FFF : 프로세스 A (RWX: true, true, false)
+0x00006000 ~ 0x00009FFF : 프로세스 B (RWX: true, true, false)
+0x00010000 ~ 0x00014FFF : GPU/HDMI/NPU MMIO (M-mode 드라이버 전용)
+----
+
+[source,lean]
+----
+-- Os/MpuIpc.lean
+namespace Nand2AI.Os
+
+inductive AccessKind where | read | write | exec
+  deriving DecidableEq, Repr
+
+/-- PMP 스타일 경량 보호 영역: 반열린 구간 [base, limit)와 RWX 비트 -/
+structure Region where
+  base  : Nat
+  limit : Nat
+  r     : Bool
+  w     : Bool
+  x     : Bool
+  deriving DecidableEq, Repr
+
+def Region.disjoint (a b : Region) : Prop := a.limit ≤ b.base ∨ b.limit ≤ a.base
+
+def inRegion (reg : Region) (addr : Nat) : Bool :=
+  reg.base ≤ addr && addr < reg.limit
+
+def permAllowed (reg : Region) : AccessKind → Bool
+  | .read  => reg.r
+  | .write => reg.w
+  | .exec  => reg.x
+
+/-- M/U 특권 모드, 4바이트 정렬, 영역 권한을 종합 검사 -/
+def checkAccess (mode : PrivMode) (regions : List Region)
+    (addr : BitVec 32) (kind : AccessKind) : Bool :=
+  if addr.toNat % 4 != 0 then false
+  else match mode with
+    | .machine => true
+    | .user    => regions.any (fun reg => inRegion reg addr.toNat && permAllowed reg kind)
+
+end Nand2AI.Os
+----
+
+[IMPORTANT]
+====
+*정렬 검사의 우선순위*: ``checkAccess``는 ``M-mode``라도 ``addr.toNat % 4 != 0``이면 ``false``를 반환합니다. 제1권 ``RV32I``가 비정렬 워드 접근 시 모드 불문하고 ``Trap.misalignedAddr``를 발생시키는 하드웨어 계약과 일치합니다.
+====
+
+=== 커널과 프로세스 간 격리 증명
+
+5장의 ``WellFormed`` 할당자로 프로세스 A·B에 겹치지 않는 블록을 나눠 주고 각각 ``Region``으로 등록하면, 아래 정리들에 의해 **커널 영역 침범**과 **프로세스 간 월경 접근**이 모두 수학적으로 불가능해집니다.
+
+[source,lean]
+----
+namespace Nand2AI.Os
+
+theorem misaligned_access_denied (mode : PrivMode) (regions : List Region)
+    (addr : BitVec 32) (kind : AccessKind) (hmis : addr.toNat % 4 ≠ 0) :
+    checkAccess mode regions addr kind = false := by
+  simp [checkAccess, hmis]
+
+theorem user_denied_outside_regions (regions : List Region)
+    (addr : BitVec 32) (kind : AccessKind)
+    (hout : ∀ reg ∈ regions, inRegion reg addr.toNat = false) :
+    checkAccess .user regions addr kind = false := by
+  unfold checkAccess; split
+  · rfl
+  · simp only [List.any_eq_false]; intro reg hmem; simp [hout reg hmem]
+
+/-- 허용 영역들이 target과 서로소이면 target 내부로의 U-mode 접근은 불가능 -/
+theorem disjoint_region_denied (regs : List Region) (target : Region)
+    (addr : BitVec 32) (kind : AccessKind)
+    (hdisj : ∀ reg ∈ regs, Region.disjoint reg target)
+    (htgt : inRegion target addr.toNat = true) :
+    checkAccess .user regs addr kind = false := by
+  apply user_denied_outside_regions
+  intro reg hmem
+  have hd := hdisj reg hmem
+  simp only [inRegion, Bool.and_eq_true, decide_eq_true_eq] at htgt
+  simp only [inRegion, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+  rcases hd with hle | hge <;> omega
+
+theorem process_isolated_from_kernel (procRegs : List Region) (kernelReg : Region)
+    (addr : BitVec 32) (kind : AccessKind)
+    (hdisj : ∀ reg ∈ procRegs, Region.disjoint reg kernelReg)
+    (hk : inRegion kernelReg addr.toNat = true) :
+    checkAccess .user procRegs addr kind = false :=
+  disjoint_region_denied procRegs kernelReg addr kind hdisj hk
+
+theorem process_isolated_from_peer (regsA : List Region) (regB : Region)
+    (addr : BitVec 32) (kind : AccessKind)
+    (hdisj : ∀ reg ∈ regsA, Region.disjoint reg regB)
+    (hb : inRegion regB addr.toNat = true) :
+    checkAccess .user regsA addr kind = false :=
+  disjoint_region_denied regsA regB addr kind hdisj hb
+
+end Nand2AI.Os
+----
+
+=== 유계 IPC 메시지 큐(``BoundedQueue``)
+
+격리된 프로세스가 데이터를 주고받을 유일한 통로는 커널(``M-mode``)이 중재하는 **유계 FIFO IPC 메시지 큐**입니다. ``items.length ≤ cap`` 불변식을 구조체 필드에 직접 심어 어떤 연산으로도 정적 버퍼를 넘칠 수 없게 합니다.
+
+[source,lean]
+----
+namespace Nand2AI.Os
+
+structure IpcMsg where
+  sender  : TaskId
+  tag     : BitVec 32
+  payload : BitVec 32
+  deriving DecidableEq, Repr
+
+/-- 용량 상한(len ≤ cap)이 타입 자체에 내장된 유계 FIFO 큐 -/
+structure BoundedQueue (α : Type) (cap : Nat) where
+  items : List α
+  hcap  : items.length ≤ cap
+  deriving Repr
+
+def BoundedQueue.empty (α : Type) (cap : Nat) : BoundedQueue α cap :=
+  { items := [], hcap := by simp }
+
+def BoundedQueue.enqueue {α : Type} {cap : Nat}
+    (q : BoundedQueue α cap) (msg : α) : Option (BoundedQueue α cap) :=
+  if h : q.items.length < cap then
+    some { items := q.items ++ [msg]
+         , hcap  := by simp only [List.length_append, List.length_singleton]; omega }
+  else none
+
+def BoundedQueue.dequeue {α : Type} {cap : Nat}
+    (q : BoundedQueue α cap) : Option (α × BoundedQueue α cap) :=
+  match q with
+  | ⟨[], _⟩      => none
+  | ⟨m :: ms, h⟩ => some (m, ⟨ms, by simp only [List.length_cons] at h; omega⟩)
+
+end Nand2AI.Os
+----
+
+=== 용량 상한과 FIFO 왕복(roundtrip) 증명
+
+[source,lean]
+----
+namespace Nand2AI.Os
+
+theorem enqueue_full_none {α : Type} {cap : Nat}
+    (q : BoundedQueue α cap) (msg : α) (hfull : q.items.length = cap) :
+    q.enqueue msg = none := by
+  simp [BoundedQueue.enqueue, hfull]
+
+theorem enqueue_len_succ {α : Type} {cap : Nat}
+    (q q' : BoundedQueue α cap) (msg : α) (h : q.enqueue msg = some q') :
+    q'.items.length = q.items.length + 1 := by
+  unfold BoundedQueue.enqueue at h; split at h
+  · simp only [Option.some.injEq] at h; subst h; simp
+  · contradiction
+
+/-- 빈 큐에 1건을 넣고 바로 꺼내면 동일 메시지와 빈 큐가 돌아온다 -/
+theorem fifo_roundtrip_empty {α : Type} {cap : Nat} (hcap : 0 < cap) (msg : α) :
+    ∃ q1, (BoundedQueue.empty α cap).enqueue msg = some q1 ∧
+          q1.dequeue = some (msg, BoundedQueue.empty α cap) := by
+  refine ⟨⟨[msg], by simp; omega⟩, ?_, ?_⟩
+  · simp [BoundedQueue.enqueue, BoundedQueue.empty, hcap]
+  · simp [BoundedQueue.dequeue, BoundedQueue.empty]
+
+/-- 2건을 순서대로 넣으면 반드시 FIFO 순서(m1 → m2)로 꺼내진다 -/
+theorem fifo_order_two {α : Type} {cap : Nat} (hcap : 2 ≤ cap) (m1 m2 : α) :
+    ∃ q1 q2 q3,
+      (BoundedQueue.empty α cap).enqueue m1 = some q1 ∧
+      q1.enqueue m2 = some q2 ∧
+      q2.dequeue = some (m1, q3) ∧
+      q3.dequeue = some (m2, BoundedQueue.empty α cap) := by
+  have h1 : 0 < cap := by omega
+  have h2 : 1 < cap := by omega
+  refine ⟨⟨[m1], by simp; omega⟩, ⟨[m1, m2], by simp; omega⟩, ⟨[m2], by simp; omega⟩,
+    by simp [BoundedQueue.enqueue, BoundedQueue.empty, h1],
+    by simp [BoundedQueue.enqueue, h2],
+    by simp [BoundedQueue.dequeue],
+    by simp [BoundedQueue.dequeue, BoundedQueue.empty]⟩
+
+/-- 비어 있지 않은 큐 뒤에 m1을 넣어도 머리 원소 m0는 먼저 나온다 -/
+theorem dequeue_after_enqueue_nonempty {α : Type} {cap : Nat}
+    (q q' rest : BoundedQueue α cap) (m0 m1 : α)
+    (hdeq : q.dequeue = some (m0, rest)) (henq : q.enqueue m1 = some q') :
+    ∃ rest', rest.enqueue m1 = some rest' ∧ q'.dequeue = some (m0, rest') := by
+  rcases q with ⟨items, hcap⟩
+  cases items with
+  | nil => simp [BoundedQueue.dequeue] at hdeq
+  | cons x xs =>
+    simp only [BoundedQueue.dequeue, Option.some.injEq, Prod.mk.injEq] at hdeq
+    rcases hdeq with ⟨rfl, rfl⟩
+    unfold BoundedQueue.enqueue at henq; simp only at henq; split at henq
+    · rename_i hlt
+      simp only [Option.some.injEq] at henq; subst henq
+      have hxs : xs.length < cap := by simp only [List.length_cons] at hlt; omega
+      refine ⟨⟨xs ++ [m1], by simp only [List.length_append, List.length_singleton]; omega⟩,
+              by simp [BoundedQueue.enqueue, hxs], by simp [BoundedQueue.dequeue]⟩
+    · contradiction
+
+end Nand2AI.Os
+----
+
+=== 이 장에서 확정한 것
+
+* ``M/U`` 모드와 4바이트 정렬을 결합한 PMP 스타일 ``Region`` / ``checkAccess``로 ``process_isolated_from_kernel``·``process_isolated_from_peer``를 증명했습니다.
+* 용량 상한(``items.length ≤ cap``)을 타입에 내장한 ``BoundedQueue``의 오버플로우 거부(``enqueue_full_none``)와 FIFO 왕복·순서 보존을 증명했습니다(``axiom`` 0, ``sorry`` 0).
+* 이로써 2부의 증명된 미니 커널 3요소(**스케줄러**, **힙 할당자**, **MPU·IPC**)가 완성되었습니다. 3부에서는 이 위에 **GPU 커널 큐**, **HDMI 더블 버퍼**, **NPU 스케줄러와 취소 안전성**을 올립니다.
