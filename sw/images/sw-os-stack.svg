@@ -6,7 +6,7 @@
   </defs>
 
   <rect width="820" height="325" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
-  <text x="410" y="28" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0f172a">제2권 (sw/): 증명된 실리콘 위의 OS · 드라이버 · 시스템 소프트웨어 스택</text>
+  <text x="410" y="28" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0f172a">제3권 (sw/): 증명된 실리콘 위의 OS · 드라이버 · 시스템 소프트웨어 스택</text>
 
   <!-- Part 4: User Space / System SW -->
   <rect x="44" y="50" width="732" height="50" rx="8" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.5"/>
@@ -43,5 +43,5 @@
 
   <!-- HW Contract Foundation -->
   <rect x="44" y="286" width="732" height="28" rx="6" fill="#0f172a"/>
-  <text x="410" y="304" text-anchor="middle" font-size="10.2" font-weight="700" fill="#f8fafc">제1권(hw/) 하드웨어 계약: RV32I(17종 + custom-0) · GPU(SIMT) · DVI/HDMI(TMDS) · NPU(MMIO 0x14004~)</text>
+  <text x="410" y="304" text-anchor="middle" font-size="10.2" font-weight="700" fill="#f8fafc">제1·2권(hw-cpu/·hw-accel/) 계약: RV32I(17종 + custom-0) · GPU(SIMT) · DVI/HDMI(TMDS) · NPU(MMIO)</text>
 </svg>

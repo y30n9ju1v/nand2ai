@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 330" font-family="KoPubWorldDotum, sans-serif">
   <rect width="820" height="330" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
-  <text x="410" y="28" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0f172a">제3권 (robotics/): 2륜 차동구동 자율 주행 로버 통합 스택</text>
+  <text x="410" y="28" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0f172a">제4권 (robotics/): 2륜 차동구동 자율 주행 로버 통합 스택</text>
 
   <!-- Part 4: SIL / HUD / Capstone -->
   <rect x="44" y="48" width="732" height="48" rx="8" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.5"/>
@@ -33,7 +33,7 @@
 
   <!-- Foundation: Vol 1 + Vol 2 -->
   <rect x="44" y="284" width="358" height="30" rx="6" fill="#0f172a"/>
-  <text x="223" y="303" text-anchor="middle" font-size="10" font-weight="700" fill="#f8fafc">제1권(hw/): RV32I · GPU(+HDMI) · NPU · TMDS</text>
+  <text x="223" y="303" text-anchor="middle" font-size="10" font-weight="700" fill="#f8fafc">제1·2권(hw-cpu/·hw-accel/): RV32I · GPU · NPU</text>
   <rect x="418" y="284" width="358" height="30" rx="6" fill="#1e293b"/>
-  <text x="597" y="303" text-anchor="middle" font-size="10" font-weight="700" fill="#f8fafc">제2권(sw/): 트랩/CSR · MPU · 더블버퍼 · NPU 취소</text>
+  <text x="597" y="303" text-anchor="middle" font-size="10" font-weight="700" fill="#f8fafc">제3권(sw/): 트랩/CSR · MPU · 더블버퍼 · NPU 취소</text>
 </svg>

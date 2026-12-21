@@ -1,0 +1,189 @@
+[[slam-ch04-motion-prior]]
+== ``SE(2)`` 오차 전파와 정수 모션 불확실성 사전분포
+
+오도메트리는 시간이 지날수록 반드시 틀립니다. 제4권 <<rob-ch07b-fusion,7b장>>에서 엔코더와 IMU 자이로의 상보 필터로 단기 오차를 줄였더라도, 바퀴 반지름 편차와 바닥 미끄러짐(slip)이 쌓이면 위치와 각도의 불확실성은 계속 커집니다. 3부에서 다룰 **상관 스캔 매칭(CSM)**이 매번 지도 전체를 뒤지지 않고도 **적절한 크기의 탐색창(search window)**만 열려면, 지금 내 오도메트리가 대략 얼마나 믿을 만한지 정수로 정량화해야 합니다. 이 장에서는 부동소수점 공분산 행렬(``3×3`` EKF) 대신 **정수 불확실성 프록시(``sigmaXYMm``, ``sigmaThetaD10``)**를 설계하고, **단조 증가성**과 **slip 시 탐색창 확장**을 Lean 4로 증명합니다.
+
+=== 왜 ``3×3`` 실수 공분산 대신 정수 프록시를 쓰나요?
+
+제5권의 목표는 FPU 없는 ``RV32I`` 위에서 결정론적으로 검증 가능한 2D SLAM을 돌리는 것입니다. ``3×3`` 공분산 행렬 곱셈 latexmath:[F P F^\top + Q]은 삼각함수 야코비안과 제곱근을 요구하지만, 실내 소형 로버의 탐색창 크기를 결정하는 데에는 **병진 불확실성 상한 ``sigmaXYMm``**과 **회전 불확실성 상한 ``sigmaThetaD10``** 두 개의 보수적 자연수만으로도 충분합니다.
+
+[cols="1.5,1.4,1.4,1.7",options="header"]
+|===
+| 항목 | 연속 EKF 공분산 | 본 장 정수 프록시 | 장점 / 트레이드오프
+
+| 상태 크기 | ``3×3`` float (36 B) | ``2×Nat`` + 플래그 (8 B) | SRAM 4.5배 절약
+| 연산 종류 | 행렬곱 + ``sin/cos`` | 정수 곱셈·덧셈·나눗셈 | 오버플로/NaN 없음
+| 슬립 대응 | 잡음 행렬 ``Q`` 재조정 | ``slipMul = 3`` 즉시 배수 | 형식 증명 단순·직관적
+| 보수성 | 방향성 타원 표현 | 등방성 원형 상한(포락선) | 탐색창을 약간 더 넓게 잡음
+|===
+
+[NOTE]
+====
+*공분산 이론과의 연결*: 연속 시간 리 군 latexmath:[SE(2)] 접공간에서의 엄밀한 불확실성 전파와 공분산 타원 계산은 별도 교재 ``micro_lie_theory_for_slam``에서 깊이 다룹니다. 이 장의 ``MotionPrior``는 그 타원을 항상 덮는 **정수 바운딩 박스(envelope)**로 이해하면 정확합니다.
+====
+
+=== 제4권 ``07b``장 ``slip`` 감지와 안전 폴백 통합
+
+제4권 <<rob-ch07b-fusion,7b장>>은 자이로 적분각 ``yawGyro``와 엔코더 적분각 ``yawEnc``의 차이가 임계값 ``threshold``를 넘으면 ``slipSuspected`` 플래그를 세우고, 연속 횟수가 한계를 넘으면 ``DEGRADED``로 전이했습니다. SLAM 전단은 바로 그 **``slip`` 신호**를 받아 두 가지 안전 폴백을 작동시킵니다.
+
+1. **불확실성 배수 확장**: ``slipFlag = true``이면 해당 스텝의 증가분 ``dxy``, ``dth``에 **3배 가중치(``slipMul = 3``)**를 곱해 탐색창이 좁아서 진짜 벽을 놓치는 참사를 막습니다.
+2. **센서 불일치 시 안전 폴백**: IMU와 엔코더의 각속도 차이가 임계값(예: ``30``, 즉 ``3.0°``)을 초과하면 오도메트리 단독 예측을 신뢰하지 않고 ``slipFlag := true``로 강제 승격해 **자이로 주도 각도 + 넓은 CSM 탐색창**으로 전환합니다.
+
+=== Lean 4 명세: 단조 증가와 ``slip`` 탐색창 확장
+
+아래 코드는 ``MotionPrior``의 갱신 규칙과 두 가지 핵심 정리(``prior_uncertainty_monotone``, ``slip_widens_search_window``)를 담고 있습니다. 외부 스캔 매칭(3부)으로 위치가 보정되기 전까지, 오도메트리만으로 이동하면 불확실성은 **결코 줄어들 수 없으며**, 슬립이 감지되면 정상 주행 대비 **반드시 더 크거나 같은 탐색창**을 엽니다.
+
+[source,lean]
+----
+-- Slam/MotionPrior.lean
+namespace Nand2AI.Slam
+
+/-- 정수 기반 SE(2) 모션 불확실성 프록시. -/
+structure MotionPrior where
+  sigmaXYMm     : Nat   -- 병진 표준편차 상한 프록시 [mm]
+  sigmaThetaD10 : Nat   -- 회전 표준편차 상한 프록시 [0.1°]
+  slipActive    : Bool  -- 최근 스텝 미끄러짐 / IMU 불일치 여부
+  deriving DecidableEq, Repr
+
+/-- 제4권 7b장 slipSuspected와 동일한 innovation 임계 비교. -/
+def absDiffInt (a b : Int) : Nat := (a - b).natAbs
+
+def imuEncoderDisagree (yawGyroD10 yawEncD10 : Int) (thrD10 : Nat) : Bool :=
+  thrD10 < absDiffInt yawGyroD10 yawEncD10
+
+/-- 슬립 시 오차 성장률 배수 (정상 1배, 슬립/불일치 3배). -/
+def slipMul (slipFlag : Bool) : Nat :=
+  if slipFlag then 3 else 1
+
+/-- 스텝당 병진 불확실성 증가분 [mm]: 거리 5% + 회전 결합 + 기본 2mm. -/
+def deltaSigmaXY (distMm absDThetaD10 : Nat) (slipFlag : Bool) : Nat :=
+  slipMul slipFlag * ((distMm * 5) / 100 + absDThetaD10 / 10 + 2)
+
+/-- 스텝당 회전 불확실성 증가분 [0.1°]: 거리 결합 + 회전 5% + 기본 0.2°. -/
+def deltaSigmaTheta (distMm absDThetaD10 : Nat) (slipFlag : Bool) : Nat :=
+  slipMul slipFlag * (distMm / 40 + absDThetaD10 / 20 + 2)
+
+/-- 오도메트리 1스텝 이후 모션 불확실성 갱신. -/
+def stepPrior (p : MotionPrior) (distMm absDThetaD10 : Nat)
+    (slipFlag : Bool) : MotionPrior :=
+  { sigmaXYMm     := p.sigmaXYMm + deltaSigmaXY distMm absDThetaD10 slipFlag
+  , sigmaThetaD10 := p.sigmaThetaD10 + deltaSigmaTheta distMm absDThetaD10 slipFlag
+  , slipActive    := slipFlag }
+
+/-- IMU/엔코더 불일치 플래그를 결합한 안전 폴백 래퍼. -/
+def safeStepPrior (p : MotionPrior) (distMm absDThetaD10 : Nat)
+    (yawGyroD10 yawEncD10 : Int) (thrD10 : Nat) (hwSlip : Bool) : MotionPrior :=
+  let disagreed := imuEncoderDisagree yawGyroD10 yawEncD10 thrD10
+  stepPrior p distMm absDThetaD10 (hwSlip || disagreed)
+
+/-- CSM 병진 탐색창 반경 [mm]: 기본 40mm + 불확실성의 10%. -/
+def searchWindowMm (p : MotionPrior) : Nat :=
+  40 + p.sigmaXYMm / 10
+
+/-- 정리 1: 루프/스캔 보정 없는 순수 오도메트리 전파에서 불확실성은 단조 증가. -/
+theorem prior_uncertainty_monotone (p : MotionPrior)
+    (distMm absDThetaD10 : Nat) (slipFlag : Bool) :
+    p.sigmaXYMm ≤ (stepPrior p distMm absDThetaD10 slipFlag).sigmaXYMm ∧
+    p.sigmaThetaD10 ≤ (stepPrior p distMm absDThetaD10 slipFlag).sigmaThetaD10 := by
+  unfold stepPrior
+  exact ⟨Nat.le_add_right _ _, Nat.le_add_right _ _⟩
+
+/-- 보조정리: 슬립 시 병진 불확실성은 항상 엄격하게 더 크게 증가한다. -/
+theorem prior_slip_strictly_larger (p : MotionPrior)
+    (distMm absDThetaD10 : Nat) :
+    (stepPrior p distMm absDThetaD10 false).sigmaXYMm <
+    (stepPrior p distMm absDThetaD10 true).sigmaXYMm := by
+  simp [stepPrior, deltaSigmaXY, slipMul]
+  omega
+
+/-- 정리 2: 슬립이 발생하면 탐색창 반경은 정상 주행 대비 절대 줄어들지 않는다. -/
+theorem slip_widens_search_window (p : MotionPrior)
+    (distMm absDThetaD10 : Nat) :
+    searchWindowMm (stepPrior p distMm absDThetaD10 false) ≤
+    searchWindowMm (stepPrior p distMm absDThetaD10 true) := by
+  have hlt := prior_slip_strictly_larger p distMm absDThetaD10
+  unfold searchWindowMm
+  omega
+
+/-- 센서 불일치가 감지되면 결과의 slipActive는 반드시 true로 래치된다. -/
+theorem disagree_triggers_slip_fallback (p : MotionPrior)
+    (d dt : Nat) (g e : Int) (thr : Nat) (hw : Bool)
+    (h : thr < (g - e).natAbs) :
+    (safeStepPrior p d dt g e thr hw).slipActive = true := by
+  unfold safeStepPrior imuEncoderDisagree absDiffInt stepPrior
+  simp [h]
+
+end Nand2AI.Slam
+----
+
+=== 10스텝 드리프트 수치 트레이스 (슬립 구간 포함)
+
+초기 불확실성 ``sigmaXYMm = 20 mm``, ``sigmaThetaD10 = 10``(``1.0°``)에서 출발해, 스텝 5~7 동안 바닥 패드 위 **바퀴 미끄러짐(``slip = true``)**이 발생한 10스텝 시나리오입니다. 모든 수치는 위 Lean 4 식 ``deltaSigmaXY``, ``deltaSigmaTheta``, ``searchWindowMm``과 정확히 일치합니다.
+
+[cols="0.6,0.9,0.9,0.9,1.1,1.1,1.1,0.9",options="header"]
+|===
+| 스텝 | ``d`` [mm] | ``Δθ`` [0.1°] | ``slip`` | ``+(Δσ_xy, Δσ_θ)`` | ``σ_xy`` [mm] | ``σ_θ`` [0.1°] | 탐색창 [mm]
+
+| 0 | — | — | ``false`` | — | 20 | 10 | 42
+| 1 | 100 | 0 | ``false`` | ``+(7, 4)`` | 27 | 14 | 42
+| 2 | 100 | 0 | ``false`` | ``+(7, 4)`` | 34 | 18 | 43
+| 3 | 120 | 50 | ``false`` | ``+(13, 7)`` | 47 | 25 | 44
+| 4 | 120 | 100 | ``false`` | ``+(18, 10)`` | 65 | 35 | 46
+| 5 | 100 | 150 | **``true``** | ``+(66, 33)`` | **131** | **68** | **53**
+| 6 | 100 | 150 | **``true``** | ``+(66, 33)`` | **197** | **101** | **59**
+| 7 | 80 | 50 | **``true``** | ``+(33, 18)`` | **230** | **119** | **63**
+| 8 | 100 | 0 | ``false`` | ``+(7, 4)`` | 237 | 123 | 63
+| 9 | 150 | −50 | ``false`` | ``+(14, 7)`` | 251 | 130 | 65
+| 10 | 150 | −100 | ``false`` | ``+(19, 10)`` | 270 | 140 | 67
+|===
+
+스텝 5에서 슬립이 발생하자 단 한 스텝 만에 병진 불확실성이 ``65 → 131 mm``로 두 배 이상 뛰며 탐색창 반경도 ``46 → 53 mm``로 즉각 넓어집니다. 슬립이 끝난 스텝 8~10에서는 증가 속도가 다시 정상 수준으로 내려오지만, 스캔 매칭 보정이 들어오기 전까지는 누적된 ``270 mm``(``14.0°``)의 불확실성을 그대로 안고 갑니다.
+
+=== C99 구현과 포화 상한 방어
+
+실전 펌웨어에서는 오랜 시간 스캔 매칭이 실패할 때 ``sigmaXYMm``이 무한정 커지지 않도록 **포화 상한(예: ``1000 mm``, ``450`` = ``45.0°``)**을 함께 걸어 탐색창 크기가 실시간 마감시간을 넘기지 않게 보호합니다.
+
+[source,c]
+----
+/* examples/slam_core.h 발췌: 정수 모션 불확실성 전파 */
+#define SLAM_SIGMA_XY_CAP_MM     1000U
+#define SLAM_SIGMA_THETA_CAP_D10 450U
+
+typedef struct {
+    uint32_t sigma_xy_mm;
+    uint32_t sigma_theta_d10;
+    uint8_t  slip_active;
+} SlamMotionPrior;
+
+static inline void slam_update_prior(SlamMotionPrior *p, uint32_t dist_mm,
+                                     int32_t dtheta_d10, int32_t yaw_gyro_d10,
+                                     int32_t yaw_enc_d10, uint32_t thr_d10,
+                                     uint8_t hw_slip) {
+    uint32_t abs_dt = (dtheta_d10 < 0) ? (uint32_t)(-dtheta_d10)
+                                       : (uint32_t)dtheta_d10;
+    int32_t innov = yaw_gyro_d10 - yaw_enc_d10;
+    uint32_t abs_innov = (innov < 0) ? (uint32_t)(-innov) : (uint32_t)innov;
+    uint8_t slip = (uint8_t)(hw_slip || (abs_innov > thr_d10));
+    uint32_t mul = slip ? 3U : 1U;
+    uint32_t dxy = mul * ((dist_mm * 5U) / 100U + abs_dt / 10U + 2U);
+    uint32_t dth = mul * (dist_mm / 40U + abs_dt / 20U + 2U);
+    uint32_t nx = p->sigma_xy_mm + dxy;
+    uint32_t nt = p->sigma_theta_d10 + dth;
+    p->sigma_xy_mm = (nx > SLAM_SIGMA_XY_CAP_MM) ? SLAM_SIGMA_XY_CAP_MM : nx;
+    p->sigma_theta_d10 = (nt > SLAM_SIGMA_THETA_CAP_D10)
+                             ? SLAM_SIGMA_THETA_CAP_D10 : nt;
+    p->slip_active = slip;
+}
+----
+
+[TIP]
+====
+*실전 연동*: 3부 스캔 매칭이 높은 신뢰도로 수렴하면 ``sigma_xy_mm``과 ``sigma_theta_d10``을 최소 기준값(예: ``20 mm``, ``1.0°``)으로 재설정합니다. 반대로 스캔 매칭 점수가 임계값 미만이면 불확실성을 유지하거나 로봇 속도를 ``DEGRADED`` 모드로 감속합니다.
+====
+
+=== 이 장의 핵심 요약
+
+* FPU ``3×3`` 공분산 대신 정수 바운딩 프록시 ``(sigmaXYMm, sigmaThetaD10)``로 모션 불확실성을 추적합니다.
+* Lean 4로 ``prior_uncertainty_monotone``, ``prior_slip_strictly_larger``, ``slip_widens_search_window``, ``disagree_triggers_slip_fallback``을 증명했습니다.
+* 10스텝 드리프트 트레이스로 슬립 구간(5~7)의 3배 확장 거동과 탐색창 변화를 수치로 확인했습니다.
+* 이제 1부가 끝났습니다. <<part-slam-mapping,2부>> <<slam-ch05-occ-grid,5장>>부터는 검증된 스캔과 ``SE(2)`` 자세를 이용해 **``int8_t`` 점유 격자 지도와 GPU 병렬 레이캐스팅**을 구축합니다.

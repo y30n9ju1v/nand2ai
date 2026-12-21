@@ -1,6 +1,6 @@
 # NAND에서 AI까지 2 — GPU · NPU · Transformer 가속기 편 (`nand2ai/hw-accel`)
 
-4부작 중 제2권입니다. 제1권 `hw-cpu/`(1부)의 `RV32I` + `custom-0` 하드웨어 계약 위에 **SIMT GPU(+DVI/HDMI)**, **시스톨릭 어레이 NPU**, **미니 트랜스포머 추론**을 쌓아 올립니다.
+5부작 중 제2권입니다. 제1권 `hw-cpu/`(1부)의 `RV32I` + `custom-0` 하드웨어 계약 위에 **SIMT GPU(+DVI/HDMI)**, **시스톨릭 어레이 NPU**, **미니 트랜스포머 추론**을 쌓아 올립니다.
 
 ## 구성
 

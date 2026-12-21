@@ -1,0 +1,218 @@
+[[slam-ch08-map-serial]]
+== 더블 버퍼 지도 스냅샷과 ``CRC-16-CCITT`` 직렬화
+
+7장까지 GPU 워프가 점유 격자를 결정론적으로 갱신하고 펜스로 완료를 확인했습니다. 이제 남은 두 가지 시스템 위험이 있습니다. 첫째, **HDMI HUD 렌더러가 읽고 있는 지도에 다음 스캔의 레이캐스팅이 동시에 써 내려가면 화면 절반은 옛 지도, 절반은 새 지도인 찢어진(torn) 지도**가 보입니다. 둘째, UART나 블랙박스 메모리에 저장한 지도가 전송 중 1비트라도 깨진 채 ``viser`` 리플레이로 들어가면 엉뚱한 벽이 나타납니다. 이 장에서는 제3권 <<sw-ch08-hdmi-driver,8장>>의 더블 버퍼 불변식과 제4권 ``11c``장의 **``CRC-16-CCITT``**를 재사용해, **찢어짐 없는 스냅샷 교체**와 **무결성 검증 직렬화**를 Lean 4로 증명합니다.
+
+=== 더블 버퍼 지도 상태 기계
+
+두 개의 고정 크기 지도 버퍼 ``MapBufId.A``와 ``MapBufId.B``를 두고, 항상 **``readMap ≠ writeMap``** 불변식을 구조체 필드 자체에 심어 둡니다.
+
+* **``readMap``**: HDMI 지도 뷰어(4부 15장)와 스캔 매처(3부 9~10장)가 참조하는 **읽기 전용** 완성 지도.
+* **``writeMap``**: GPU 레이캐스팅 커밋(7장)이 새 스캔 델타를 반영하는 **쓰기 전용** 작업 지도.
+
+교체(swap) 전에는 ``readMap``의 최신 내용을 ``writeMap``으로 동기화하거나, **변경 델타 리스트를 양쪽 버퍼에 순차 적용**해 두 버퍼가 한 스캔 이상 벌어지지 않게 유지합니다. 가장 단순한 ``64×64 = 4 KB`` 복사는 ``RV32I`` ``lw/sw`` 루프(1024 워드)로 수십 마이크로초면 끝납니다.
+
+=== Lean 4 명세: ``map_swap_preserves_distinct``와 쓰기 격리
+
+아래 코드는 더블 버퍼 지도 상태 ``MapPair``에서 **(1) 스왑 후에도 ``readMap ≠ writeMap``이 절대 깨지지 않음**, **(2) 쓰기 함수가 ``readMap``의 데이터를 단 1바이트도 건드리지 않음**을 증명합니다.
+
+[source,lean]
+----
+-- Slam/MapSnapshot.lean
+namespace Nand2AI.Slam
+
+inductive MapBufId where
+  | A | B
+  deriving DecidableEq, Repr
+
+/-- 두 지도 버퍼를 보유하는 더블 버퍼 상태.
+    readMap ≠ writeMap 불변식을 타입 자체에 내장한다. -/
+structure MapPair (Cell : Type) where
+  bufA       : List Cell
+  bufB       : List Cell
+  readMap    : MapBufId
+  writeMap   : MapBufId
+  h_distinct : readMap ≠ writeMap
+
+def MapPair.getBuf {Cell : Type} (m : MapPair Cell) : MapBufId → List Cell
+  | .A => m.bufA
+  | .B => m.bufB
+
+def MapPair.setBuf {Cell : Type} (m : MapPair Cell) (id : MapBufId)
+    (data : List Cell) : MapPair Cell :=
+  match id with
+  | .A => { m with bufA := data }
+  | .B => { m with bufB := data }
+
+/-- 펜스 완료 후 atomic 포인터 스왑: readMap과 writeMap을 맞바꾼다. -/
+def MapPair.swap {Cell : Type} (m : MapPair Cell) : MapPair Cell :=
+  { m with
+      readMap    := m.writeMap
+      writeMap   := m.readMap
+      h_distinct := Ne.symm m.h_distinct }
+
+/-- 쓰기 전용 작업 버퍼(writeMap)에만 새 지도 데이터를 기록. -/
+def MapPair.commitWrite {Cell : Type} (m : MapPair Cell)
+    (newData : List Cell) : MapPair Cell :=
+  m.setBuf m.writeMap newData
+
+/-- 정리 1: 몇 번을 스왑해도 readMap과 writeMap은 항상 서로 다르다. -/
+theorem map_swap_preserves_distinct {Cell : Type} (m : MapPair Cell) :
+    m.swap.readMap ≠ m.swap.writeMap :=
+  m.swap.h_distinct
+
+/-- 두 번 스왑하면 원래 readMap/writeMap 배치로 되돌아온다. -/
+theorem map_swap_involutive {Cell : Type} (m : MapPair Cell) :
+    m.swap.swap = m := by
+  cases m
+  rfl
+
+/-- 서로 다른 버퍼에 쓰면 기존 버퍼의 내용은 비트 단위로 보존된다. -/
+theorem setBuf_other_unchanged {Cell : Type} (m : MapPair Cell)
+    (w r : MapBufId) (data : List Cell) (hne : r ≠ w) :
+    (m.setBuf w data).getBuf r = m.getBuf r := by
+  cases w <;> cases r <;> simp_all [MapPair.setBuf, MapPair.getBuf]
+
+/-- 정리 2: writeMap 갱신은 readMap을 절대 건드리지 않는다 (찢어짐 원천 차단). -/
+theorem write_never_touches_read {Cell : Type} (m : MapPair Cell)
+    (newData : List Cell) :
+    (m.commitWrite newData).getBuf m.readMap = m.getBuf m.readMap := by
+  unfold MapPair.commitWrite
+  exact setBuf_other_unchanged m m.writeMap m.readMap newData m.h_distinct
+
+/-- 직렬화 스냅샷 헤더 불변식. -/
+structure MapHeader where
+  magic   : Nat      -- 0x4D415035 ("MAP5")
+  version : Nat      -- 1
+  width   : Nat
+  height  : Nat
+  cellMm  : Nat
+  seq     : Nat
+  tsMs    : Nat
+  deriving DecidableEq, Repr
+
+def expectedPayloadBytes (h : MapHeader) : Nat := h.width * h.height
+
+def headerBytes : Nat := 20
+def crcBytes    : Nat := 2
+
+def totalSnapshotBytes (h : MapHeader) : Nat :=
+  headerBytes + expectedPayloadBytes h + crcBytes
+
+theorem grid64_snapshot_size :
+    totalSnapshotBytes ⟨0x4D415035, 1, 64, 64, 100, 0, 0⟩ = 4118 := by decide
+
+theorem grid80_snapshot_size :
+    totalSnapshotBytes ⟨0x4D415035, 1, 80, 80, 80, 0, 0⟩ = 6422 := by decide
+
+end Nand2AI.Slam
+----
+
+=== 20바이트 헤더 + 페이로드 + ``CRC-16-CCITT`` 프레임 포맷
+
+제4권 ``11c``장의 블랙박스 레코드가 **``CRC-16/CCITT-FALSE``**(다항식 ``0x1021``, 초기값 ``0xFFFF``, 입출력 반전 없음, 최종 XOR 없음, 표준 벡터 ``"123456789"`` → **``0x29B1``**)를 사용했으므로, 제5권 지도 스냅샷도 **완벽히 동일한 CRC 함수**를 재사용합니다. 리틀 엔디안(little-endian) 바이트 순서는 다음과 같습니다.
+
+[cols="1.2,0.8,1.3,2.7",options="header"]
+|===
+| 오프셋 | 크기 | 필드 | 설명 / 기본값
+
+| ``0..3`` | ``4 B`` | ``magic`` | ``0x4D415035`` (ASCII ``"MAP5"``, 제5권 식별자)
+| ``4..5`` | ``2 B`` | ``version`` | 포맷 버전 ``1``
+| ``6..7`` | ``2 B`` | ``width`` | 격자 가로 셀 수 (예: ``64``, ``80``)
+| ``8..9`` | ``2 B`` | ``height`` | 격자 세로 셀 수 (예: ``64``, ``80``)
+| ``10..11`` | ``2 B`` | ``cell_mm`` | 셀 물리 폭 ``mm`` (예: ``100``, ``80``)
+| ``12..15`` | ``4 B`` | ``seq`` | 스냅샷 시퀀스 번호 (단조 증가)
+| ``16..19`` | ``4 B`` | ``ts_ms`` | 마지막 반영 스캔의 ``capturedAtMs`` (``ms``)
+| ``20..20+N−1`` | ``N B`` | ``cells`` | ``row-major`` ``int8_t[width × height]`` 로그-오즈
+| ``20+N..21+N`` | ``2 B`` | ``crc16`` | 오프셋 ``0..19+N`` 전체에 대한 ``CRC-16-CCITT``
+|===
+
+[NOTE]
+====
+*전송 및 검증 비용*: ``64×64`` 지도 스냅샷 전체는 **``20 + 4096 + 2 = 4,118 B``**입니다. ``115,200 bps`` UART로 보내면 약 ``0.36``초, 호스트 시뮬레이터나 메모리 덤프에서는 사실상 즉시 전송되며, 2비트 이하 무작위 변조 및 16비트 이하 버스트 에러를 100% 검출합니다.
+====
+
+=== C99 직렬화·역직렬화 발췌
+
+[source,c]
+----
+/* examples/slam_core.h 발췌: 더블 버퍼 스왑 및 CRC-16-CCITT 스냅샷 */
+#define SLAM_MAP_MAGIC     0x4D415035U  /* "MAP5" */
+#define SLAM_MAP_VERSION   1U
+#define SLAM_MAP_HDR_BYTES 20U
+
+/* 제4권 rover_control.h의 rover_crc16_ccitt와 동일한 알고리즘 (테이블 0 B) */
+static inline uint16_t slam_crc16_ccitt(const uint8_t *data, size_t len) {
+    uint16_t crc = 0xFFFFU;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= (uint16_t)((uint16_t)data[i] << 8);
+        for (int b = 0; b < 8; ++b) {
+            if ((crc & 0x8000U) != 0U) {
+                crc = (uint16_t)((crc << 1) ^ 0x1021U);
+            } else {
+                crc = (uint16_t)(crc << 1);
+            }
+        }
+    }
+    return crc;
+}
+
+static inline void slam_put_u16_le(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+}
+
+static inline void slam_put_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+    p[2] = (uint8_t)((v >> 16) & 0xFFU);
+    p[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+static inline size_t slam_serialize_map(const SlamOccGrid *g, uint32_t seq,
+                                        uint32_t ts_ms, uint8_t *out,
+                                        size_t out_cap) {
+    size_t payload = (size_t)g->width * (size_t)g->height;
+    size_t need = SLAM_MAP_HDR_BYTES + payload + 2U;
+    if (out_cap < need) return 0U;
+
+    slam_put_u32_le(out + 0,  SLAM_MAP_MAGIC);
+    slam_put_u16_le(out + 4,  SLAM_MAP_VERSION);
+    slam_put_u16_le(out + 6,  g->width);
+    slam_put_u16_le(out + 8,  g->height);
+    slam_put_u16_le(out + 10, g->cell_mm);
+    slam_put_u32_le(out + 12, seq);
+    slam_put_u32_le(out + 16, ts_ms);
+    for (size_t i = 0; i < payload; ++i) {
+        out[SLAM_MAP_HDR_BYTES + i] = (uint8_t)g->cells[i];
+    }
+    uint16_t crc = slam_crc16_ccitt(out, SLAM_MAP_HDR_BYTES + payload);
+    slam_put_u16_le(out + SLAM_MAP_HDR_BYTES + payload, crc);
+    return need;
+}
+
+typedef struct {
+    int8_t  *buf[2];
+    uint8_t  read_idx;   /* 0 또는 1 */
+    uint8_t  write_idx;  /* 항상 1 - read_idx */
+} SlamDoubleMap;
+
+static inline void slam_map_swap(SlamDoubleMap *m) {
+    uint8_t tmp = m->read_idx;
+    m->read_idx = m->write_idx;
+    m->write_idx = tmp;
+}
+----
+
+=== 체크리스트: 2부 완료 시점의 지도 보장 계약
+
+* **오버플로 없음**: 모든 셀이 ``int8_t`` ``[−100, +100]`` 범위 안에서만 이동합니다.
+* **메모리 안전**: Bresenham은 클램핑된 좌표와 ``fuel ≤ |dx| + |dy|`` 예산으로만 돕니다.
+* **순서 무관성**: GPU 워프 실행 순서가 바뀌어도 스테이징 합산 결과는 비트 단위로 같습니다.
+* **찢어짐·변조 방지**: ``readMap ≠ writeMap``으로 스냅샷이 보호되고, 외부 덤프는 ``CRC-16-CCITT``(``"123456789"`` → ``0x29B1``)로 검증됩니다.
+
+=== 이 장의 핵심 요약
+
+* ``MapPair``의 타입 수준 불변식(``readMap ≠ writeMap``)으로 ``map_swap_preserves_distinct``와 ``write_never_touches_read``를 증명했습니다.
+* 20 B 헤더(``"MAP5"``) + ``int8_t`` 페이로드 + ``CRC-16-CCITT``(2 B) 포맷을 제4권 ``11c``장과 완전히 통일했습니다.
+* 이제 2부가 끝났습니다. <<part-slam-matching,3부>>에서는 방금 만든 점유 격자에 현재 스캔을 맞춰 **누적 오도메트리 드리프트를 교정하는 CSM · 2D 미니 ICP · NPU 루프 클로저**를 설계합니다.

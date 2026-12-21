@@ -1,0 +1,187 @@
+[[slam-ch16-capstone]]
+== 캡스톤: 폐루프 2D 실내 매핑과 5부작 통합 검증 매트릭스
+
+드디어 NAND 게이트 네 개의 진리표로 시작했던 다섯 권의 긴 여정이 마지막 장에 닿았습니다. 이 장에서는 **1~4부의 모든 모듈(MMIO · ``SE(2)`` · 로그-오즈 점유 격자 · Bresenham · CSM · ICP · NPU INT8 기술자 · 5단계 루프 거부 게이트 · 유계 포즈 그래프 · 실시간 감축 · ``160×90`` HDMI 지도 HUD · ``CRC-16`` 리플레이)**을 **폐루프 2D 실내 방 매핑 캡스톤**으로 묶고, 워크스페이스의 호스트 테스트·시뮬레이터·3D ``viser`` 뷰어를 연결합니다. 그리고 **제1~5권 전체가 무엇을 증명했고 무엇을 정직하게 범위 밖으로 남겼는지** 한 장의 통합 검증 매트릭스로 닫습니다.
+
+=== 캡스톤 폐루프 실행 아키텍처
+
+``examples/`` 아래의 세 실행 자산은 ``80×80`` 격자(``100 mm/cell``), ``125`` 후보 CSM, ``16``-bin 기술자, ``Δkf ≥ 10`` 게이트 계약을 공유합니다(``slam_core.h`` 기본 완화 상한은 ``±40 mm · ±30 d10``, 13장 손계산 예제는 ``±50 mm · ±20 d10``).
+
+* ``examples/slam_core.h`` · ``test_slam_host.c``:: 순수 C99 헤더와 호스트 단위 테스트. FPU·동적 메모리 없이 베어메탈 ``RV32I``로 그대로 이식 가능하며, MMIO 비겹침·로그-오즈 클램프·CSM·ICP 거부·루프 거부 게이트·앵커 불변·``CRC-16`` 리플레이를 비트 단위로 검증합니다.
+* ``examples/slam_sim.py`` · ``test_slam_sim.py``:: 2D 실내 방(외벽 + 내부 기둥 장애물)에서 차동구동 로버가 한 바퀴 사각형 폐루프를 주행하는 시뮬레이터. 인위적 바퀴 슬립 드리프트를 주입해 **루프 클로저 전/후 RMSE 개선**과 **가짜 루프 주입 시 거부 동작**을 수치로 검증합니다.
+* ``examples/viser_slam_demo.py``:: ``slam_sim.py``의 ``80×80`` 점유 격자, 실시간 로버 자세, 오도메트리 궤적(파랑), 보정된 궤적과 루프 에지(초록)를 브라우저 3D 뷰어(``viser``)로 시각화하는 인터랙티브 데모입니다.
+
+[source,text]
+----
+[50 Hz control/WDT] ---> SE(2) odom prior ---> [5 Hz slam task (sheddable)]
+                                                   |
+   LiDAR MMIO (0x000542C0..FF) ---> filter --------+---> CSM(125, GPU) -> ICP(8)
+                                                   |                        |
+   24B CRC-16 Blackbox <---- reject/accept flags --+<-- LoopGate(5) <- NPU INT8(16)
+                                                   |
+   backBuf (160x90) -> vsync -> HDMI frontBuf <----+--- PoseGraph relax (pose[0]=0)
+----
+
+=== 호스트 검증 및 시뮬레이션 실행
+
+아래 명령으로 C99 호스트 검증과 Python 시뮬레이터 테스트를 재현합니다.
+
+[source,bash]
+----
+$ make -C books/nand2ai/slam/examples test-host
+# All 8 SLAM C99 host test suites passed.
+$ python3 -m unittest discover -s books/nand2ai/slam/examples -p "test_*.py"
+# Ran 6 tests in 0.085s — OK
+$ python3 books/nand2ai/slam/examples/slam_sim.py
+# raw_err=0.791m corrected_err=0.014m accepted=3 rejected=4 occ=186 free=1809
+$ python3 books/nand2ai/slam/examples/viser_slam_demo.py  # viser 설치 시
+----
+
+=== 폐루프 실내 매핑 대표 비교 지표
+
+``6.0 m × 6.0 m`` 정사각형 실내 방(내부 기둥 1개)에서 ``3.0 m × 3.0 m`` 폐루프를 도는 ``slam_sim.py``(``seed=42``) 실측 결과, **원시 오도메트리 종점 오차 ``0.791 m``가 루프 클로저(수락 ``3``건, 거부 ``4``건)와 유계 포즈 그래프 완화 후 ``0.014 m``로 감소**했고 점유 셀 ``186``개·자유 셀 ``1,809``개가 기록됐습니다.
+
+[cols="1.5,1.4,1.4,1.7",options="header"]
+|===
+| 구성 단계 | 오도메트리 대비 폐루프 오차 | 이중 벽(ghosting) 현상 | 오검출 루프 방어
+| 바퀴 오도메트리 단독 | 최대 누적(수백 mm) | 심함 | 해당 없음
+| + 9장 CSM / 10장 ICP | 국소 드리프트 대폭 감소 | 경미 | 해당 없음
+| + 11장 NPU 기술자만 | 후보 탐지 가능 | 오검출 시 **심각** | 취약(대칭 혼동)
+| + **12장 5관문 + 13장 완화** | **원점 앵커 기준 수 cm 내 폐쇄** | **최소화** | **5관문 논리곱 차단**
+|===
+
+=== 통합 수직 스택의 불변식 계승 관계
+
+제5권의 안전 보장은 제1~4권의 계약을 공짜로 다시 증명하지 않고 **그 위에 겹쳐 쌓는 합성(composition)**입니다.
+
+* 제1권 ``RV32I`` 비트 폭과 제3권 커널 문맥 보존이 없으면 14장의 우선순위 선점 정리가 성립하지 않습니다.
+* 제2권 SIMT 마스크 무간섭과 ``front ≠ back`` 더블 버퍼 격리가 없으면 9장 워프 3 비활성 레인과 15장 HDMI 뷰어가 메모리를 침범합니다.
+* 제2·4권 ``2·ε < Δ`` 마진 정리는 11장 NPU INT8 루프 기술자의 ``best_candidate_margin_preserved``로 그대로 재사용됩니다.
+* 제4권 11c장의 24바이트 ``CRC-16`` 블랙박스 포맷은 15장 리플레이어와 12장 거부 비트플래그 진단으로 이어집니다.
+
+=== 캡스톤 통과 판정 기준
+
+[cols="0.7,1.8,1.9,1.6",options="header"]
+|===
+| 항목 | 검증 대상 | 통과 기준 | 근거 정리 · 테스트
+| 1 | 11번째 MMIO 비겹침 | ``0x000542C0``–``0x000542FF`` 충돌 0 | 1부 1장 · ``test_slam_host.c``
+| 2 | 격자 · 레이캐스팅 안전 | 배열 경계 초과 0, 로그-오즈 클램프 | 2부 5~6장 · ``test_slam_host.c``
+| 3 | 오검출 루프 차단 | 자기/인접(``Δkf<10``)·저인라이어 100% 거부 | 12장 · ``no_self_or_adjacent_loop``
+| 4 | 폐루프 드리프트 폐쇄 | ``pose[0]=(0,0,0)`` 고정, 종점 오차 대폭 감소 | 13장 · ``test_slam_sim.py``
+| 5 | 실시간·화면 무결성 | ``slam`` 과부하 시 ``control`` 무영향, ``front≠back`` | 14~15장 · ``shed_preserves_safety``
+|===
+
+=== 통합 캡스톤 판정 술어 (Lean 4)
+
+지금까지 각 장에서 개별 증명한 계약을 캡스톤 단위의 단일 불변식 ``SlamSystemSafe``로 묶어, 다섯 권의 하위 보장이 모두 유지될 때 시스템 전체가 안전하게 폐루프 매핑을 수행할 수 있음을 명시합니다.
+
+[source,lean]
+----
+-- Slam/Capstone.lean
+namespace Nand2AI.Slam
+
+/-- 5권 SLAM 캡스톤을 구성하는 7개 핵심 런타임 불변식의 요약 레코드. -/
+structure CapstoneStatus where
+  mmioDisjoint     : Bool  -- 1부: 11개 MMIO 영역 비겹침
+  gridBounded      : Bool  -- 2부: 로그-오즈 클램프 · Bresenham 경계 내
+  csmWindowed      : Bool  -- 3부 9장: CSM 탐색 창 [-2,2]x[-2,2]x[-60,60]
+  loopGatePassed   : Bool  -- 3부 12장: 수락된 에지 5개 관문 통과 (거부 시 true)
+  anchorFixed      : Bool  -- 4부 13장: pose[0] = (0,0,0) 불변
+  controlProtected : Bool  -- 4부 14장: slam이 control 우선순위 비간섭
+  frontBackApart   : Bool  -- 4부 15장: backBuf 쓰기가 frontBuf와 비겹침
+  deriving DecidableEq, Repr
+
+/-- 캡스톤 전체 안전 술어. -/
+def SlamSystemSafe (s : CapstoneStatus) : Prop :=
+  s.mmioDisjoint = true ∧
+  s.gridBounded = true ∧
+  s.csmWindowed = true ∧
+  s.loopGatePassed = true ∧
+  s.anchorFixed = true ∧
+  s.controlProtected = true ∧
+  s.frontBackApart = true
+
+/-- 제어 보호와 앵커 불변이 깨지지 않은 상태의 실행 판정 함수. -/
+def canCommitMapFrame (s : CapstoneStatus) : Bool :=
+  s.mmioDisjoint && s.gridBounded && s.csmWindowed &&
+  s.loopGatePassed && s.anchorFixed && s.controlProtected && s.frontBackApart
+
+theorem commit_implies_system_safe (s : CapstoneStatus)
+    (h : canCommitMapFrame s = true) : SlamSystemSafe s := by
+  unfold canCommitMapFrame at h
+  simp only [Bool.and_eq_true] at h
+  rcases h with ⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩
+  exact ⟨h1, h2, h3, h4, h5, h6, h7⟩
+
+theorem unsafe_control_blocks_commit (s : CapstoneStatus)
+    (hctrl : s.controlProtected = false) : canCommitMapFrame s = false := by
+  unfold canCommitMapFrame
+  simp [hctrl]
+
+end Nand2AI.Slam
+----
+
+=== 5부작(``hw-cpu/`` + ``hw-accel/`` + ``sw/`` + ``robotics/`` + ``slam/``) 전권 통합 검증 매트릭스
+
+NAND 게이트에서 자율 주행 로버와 2D 고정소수점 SLAM까지 다섯 권 전체가 **무엇을 Lean 4로 증명했고, 무엇을 교차검증·TCB·범위 밖으로 남겼는지** 한 표로 마감합니다.
+
+[cols="18,24,28,30",options="header"]
+|===
+| 권 · 부 | 핵심 모듈 | Lean 4 증명 보장 | 검증 · TCB · 한계
+| **1권 1부** CPU | ``RV32I``, ALU, VM, 컴파일러 | ``x0=0``, 비트 폭, 인코딩 왕복 | 디코딩 연습 문제, CIRCT/Verilator TCB
+| **2권 2부** GPU | SIMT 워프, 에지, TMDS · HDMI | 마스크 무간섭, ``de``-동기 배타 | 워프 연습 문제, FPGA PHY 범위 밖
+| **2권 3부** NPU | MAC, ``3×3`` 어레이, INT8 | 비트 폭·포화, 행동 순서 보존 | 시스톨릭 연습 문제, 모델 훈련 제외
+| **2권 4부** LLM | ``matmul``, Softmax, KV 캐시 | 오차 결합, 문자 안전성, 명세 | KV 연습 문제, 위치 인코딩·배치 제외
+| **3권 1~2부** 커널 | CSR·트랩, 스케줄러, 힙, ``Region`` | 문맥 보존, 기아 없음, 무충돌 | 중첩 트랩, 동적 MMU · SMP 미지원
+| **3권 3~4부** 시스템 | GPU 큐, 더블 버퍼, NPU 취소 | ``front ≠ back``, 스왑·취소 격리 | DMA · 버스 경합 시뮬레이션 보완
+| **4권 1부** 주변장치 | PWM · E-stop, WDT, IMU, 엔코더 | MMIO 비겹침, ``estop ⇒ pwm=0`` | 순수 디지털 RTL 모델 기준
+| **4권 2부** 제어 | 우선순위 RT, PID, Fail-safe FSM | 마감 보존, PID 유계, ``ESTOP`` 종착 | 고정 주기 ``dt=0.02s`` 가정
+| **4권 3부** 인지 | ``SE(2)`` 오도메트리, GPU, NPU | 고정소수점 경계, ``2·ε < Δ`` | 단순 반발 포텐셜 · 2D 평면 모델
+| **4권 4부** 캡스톤 | HDMI HUD, SIL 브리지, 블랙박스 | HUD 유계, ``ESTOP`` 흡수, ``CRC-16`` 링 | Python/``viser`` 실측, HIL 체크리스트
+| **5권 1부** 스캔·SE(2) | LiDAR MMIO, 필터, 고정 ``SE(2)`` | 11번째 MMIO 비겹침, 각도 wrap | ``0x000542C0–0x000542FF`` 디지털 모델
+| **5권 2부** 격자 지도 | 로그-오즈, Bresenham, GPU 매핑 | 클램프·단조성, 격자 경계 내 종료 | ``80×80`` (``100 mm/cell``), ``CRC-16`` 스냅샷
+| **5권 3부** 매칭·루프 | CSM, ICP, NPU 기술자, 루프 게이트 | ``argmax`` 유계, ``2·ε < Δ``, 5관문 논리곱 | 125후보 고정, 대칭 환경 한계 명시
+| **5권 4부** 그래프·캡스톤 | 포즈 완화, RTA, HDMI 지도, 리플레이 | 앵커 불변, 제어 보호, ``front≠back`` | 1차 유계 완화, ``g2o``/``Ceres`` 제외
+|===
+
+=== 정직한 경계 · TCB 표
+
+증명이 닿는 영역과 시뮬레이션·실기 검증으로 넘기는 영역을 구분해 두는 것이 엔지니어링의 정직함입니다.
+
+[cols="1.4,2.0,2.6",options="header"]
+|===
+| 구분 | 포함된 요소 | 검증 수단 및 주의점
+| **Lean 4 형식 증명** | 경계 안전, 단조성, ``2·ε < Δ``, 5관문, 앵커, RTA | 커널 검사(``axiom=0, sorry=0``)
+| **C99 / Python 교차검증** | 정수 LUT 정밀도, ``slam_sim.py`` 수렴 RMSE | 호스트 테스트 · ``viser`` 시각 점검
+| **TCB (신뢰 기반)** | Lean 4 커널, C 컴파일러, CIRCT/Verilator, FPGA PHY | 도구체인 자체는 증명 대상 밖
+| **물리 세계 모델** | 바퀴 슬립, 동적 장애물(사람), LiDAR 반사·안개 | 실제 로봇 HIL 시험 및 보정 필수
+|===
+
+=== 실물 로봇 이식(HIL) 전 마지막 체크리스트
+
+시뮬레이션과 호스트 테스트를 모두 통과한 뒤 실제 차동구동 로버에 올릴 때 순서대로 점검할 항목입니다.
+
+1. **센서 축 정렬**: LiDAR 0° 기준 방향과 4권 로버 전진 ``+x`` 축, IMU 회전 부호(``+θ`` 반시계)가 일치하는지 확인합니다.
+2. **스캔 주기·지연 측정**: 11번째 MMIO 인터럽트에서 ``slam`` 태스크 시작까지의 최악 지연이 14장 ``RTA`` 여유(``61 ms``) 안에 드는지 계측합니다.
+3. **고장 주입 시험**: 주행 중 LiDAR 케이블 분리(타임아웃)와 NPU 취소(``inDoubt``)를 주입해 ``DEGRADED → odometryOnly`` 감축과 ``ESTOP → PWM=0``이 정상 작동하는지 확인합니다.
+4. **블랙박스 회수 검증**: 비상정지 직후 ``24 B`` 링 버퍼를 덤프해 15장 리플레이어에서 ``CRC-16`` 불일치 레코드가 안전하게 폐기되고 사고 직전 궤적이 복원되는지 확인합니다.
+
+=== 정직하게 남기는 범위 밖 항목
+
+학습용 수직 스택의 명료함을 지키기 위해 아래 항목은 **의도적으로 범위 밖**에 두었습니다.
+
+* **3D 포인트 클라우드 · ``SE(3)`` LiDAR SLAM**: 본 권은 2D 평면(``SE(2)``)과 ``80×80`` 격자(``8 m × 8 m``) 실내 환경만 다룹니다.
+* **희소 Cholesky 대규모 백엔드**: ``g2o``/``Ceres``급 2차 수렴 최적화와 정보행렬 공분산 추정은 다루지 않습니다.
+* **동적 객체 추적(MOT) · 시맨틱 매핑**: 이동하는 사람이나 차량을 별도 트랙으로 분리하지 않고, 12장 잔차 게이트로 오검출 루프만 방어합니다.
+* **선행 권 하드웨어·TCB 계승**: 모터 드라이버 PCB·전원/EMC, 벤더 FPGA 고속 PHY(``OSERDES``·``OBUFDS``·PLL), 오프라인 모델 훈련.
+
+=== 다음 단계: 3D 리 군(Lie Group) SLAM으로의 로드맵
+
+제5권에서 완성한 2D 고정소수점 스택은 **“작고 검증된 SLAM 커널이 어떻게 하드웨어와 실시간 스케줄러 위에서 안전하게 버티는가”**에 대한 완전한 답입니다. 이제 자율주행차나 3D 드론 수준의 실무 SLAM으로 나아가고 싶다면 워크스페이스의 두 자매 교재로 바로 이어 가십시오.
+
+* **``micro_lie_theory_for_slam``**: ``SE(2)`` 정수 근사를 넘어 ``SO(3)`` · ``SE(3)`` 리 군과 리 대수(접공간, 지수/로그 사상, 야코비안, 공분산 전파)를 체계적으로 학습합니다.
+* **``slam_in_autonomous_driving``**: 3D 포인트 클라우드 정합(NDT/ICP), IMU 프리인테그레이션 기반 ESKF, 희소 Cholesky/Gauss-Newton 백엔드(``g2o`` · ``Ceres``), 그리고 대규모 자율주행 매핑을 다룹니다.
+
+=== 다섯 권을 닫으며
+
+제1권 첫 장에서 NAND 게이트 네 개의 진리표로 세웠던 원칙은 제5권 마지막 줄까지 단 한 번도 흔들리지 않았습니다. **작은 부품의 계약을 타입과 증명으로 고정하고, 그 계약을 딛고 다음 층을 쌓으며, 증명이 닿지 않는 물리 경계는 정직하게 적는다.** 이제 여러분은 게이트 하나에서 CPU·GPU·NPU·HDMI 실리콘을 빚고, 커널과 실시간 로버를 거쳐, 처음 들어간 방을 스스로 그려 내고 오검출 루프를 걸러 내며 원점 앵커 위에 궤적을 바로 펴는 **검증된 2D 고정소수점 SLAM 시스템**까지 한 줄의 마법 없이 끝까지 관통했습니다.

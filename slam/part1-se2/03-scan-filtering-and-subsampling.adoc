@@ -1,0 +1,243 @@
+[[slam-ch03-scan-filter]]
+== 스캔 필터링 · 서브샘플링 · 신선도 가드
+
+실내 저가형 2D 스캐너는 깨끗한 직선 벽만 돌려주지 않습니다. 로버 차체 기둥에 맞은 초근접 반사(``< 150 mm``), 유리창을 통과해 사라진 무반사(``0`` 또는 ``> 4000 mm``), 먼지·다리 모서리가 만든 **고립 스파이크(isolated spike)**, 그리고 통신 지연으로 늦게 도착한 **오래된 스캔(stale scan)**이 그대로 점유 격자로 들어가면 지도에 유령 장애물이 박힙니다. 이 장에서는 전처리 파이프라인의 네 가지 계약을 Lean 4로 증명하고, ``RV32I``와 SIMT GPU의 연산 예산에 맞춰 **36빔 → 18빔 서브샘플링** 구조를 확정합니다.
+
+=== 4단계 전처리 파이프라인
+
+스캔 패킷 하나가 DMA 버퍼에서 ``occupancy grid``나 스캔 매처로 들어가기 전에 반드시 아래 4단계를 통과합니다.
+
+[cols="1.2,1.6,1.6,1.6",options="header"]
+|===
+| 단계 | 입력 → 출력 | 핵심 규칙 | 실패 시 조치
+
+| 1. 신선도 가드
+| ``(lastTs, nowTs, pktTs)`` → ``Bool``
+| ``lastTs < pktTs ≤ nowTs`` 및 ``nowTs - pktTs ≤ maxAgeMs``
+| 패킷 전체 폐기
+
+| 2. 범위 클램프
+| ``r`` → ``Option Nat``
+| ``minRangeMm ≤ r ≤ maxRangeMm``만 유지
+| 해당 빔 무효화
+
+| 3. 스파이크 제거
+| ``(r_prev, r_cur, r_next)`` → ``Bool``
+| 좌우 이웃과 모두 ``> spikeThrMm`` 차이 나면 이상치
+| 해당 빔 무효화
+
+| 4. 각도 서브샘플링
+| ``List α`` (36개) → ``List α`` (18개)
+| 짝수 인덱스만 유지 (``20°`` 간격)
+| GPU/매처 예산 절감
+|===
+
+[NOTE]
+====
+*왜 레이캐스팅 전에는 36빔을 유지하고, 스캔 매칭에서만 18빔으로 줄이기도 할까요?* 지도 작성(<<slam-ch07-gpu-mapping,7장>>)은 SIMT GPU 워프가 병렬로 처리하므로 36빔 전체가 2워프 안에 여유 있게 들어갑니다. 반면 ``RV32I`` CPU에서 후보 자세 수십 개를 평가하는 **CSM(3부 9장)**은 빔 수에 비례해 연산량이 늘어나므로, 짝수 서브샘플링(36 → 18빔)으로 정확도 손실을 최소화하면서 CPU 시간을 **절반**으로 줄입니다.
+====
+
+=== Lean 4 명세: 범위 보증 · 길이 축소 · 지연 패킷 거부
+
+아래 세 정리는 전처리 계층이 절대 깨뜨릴 수 없는 안전 경계를 고정합니다.
+
+* **``filterBeam_in_range``**: 유효 판정(``some v``)으로 통과한 모든 거리는 예외 없이 ``[minRangeMm, maxRangeMm]`` 구간 안입니다.
+* **``subsample_length_le``**: 서브샘플링 결과의 길이는 절대 입력보다 커질 수 없으며, ``36``개 입력은 정확히 ``18``개가 됩니다.
+* **``stale_scan_rejected``**: ``nowTs - pktTs > maxAgeMs``인 오래된 스캔은 어떤 경우에도 ``acceptScan``을 통과하지 못합니다.
+
+[source,lean]
+----
+-- Slam/ScanFilter.lean
+namespace Nand2AI.Slam
+
+/-- 두 자연수의 절댓값 차이 (언더플로 없는 정직한 정수 거리). -/
+def absDiffNat (a b : Nat) : Nat :=
+  if a ≥ b then a - b else b - a
+
+/-- 범위 클램프 필터: [minR, maxR] 밖이면 none(무효 빔) 반환. -/
+def filterBeam (minR maxR r : Nat) : Option Nat :=
+  if minR ≤ r ∧ r ≤ maxR then some r else none
+
+/-- 정리 1: filterBeam을 통과한 모든 값은 반드시 유효 구간 안이다. -/
+theorem filterBeam_in_range (minR maxR r v : Nat)
+    (h : filterBeam minR maxR r = some v) : minR ≤ v ∧ v ≤ maxR := by
+  unfold filterBeam at h
+  split at h
+  · rename_i hrange
+    cases h
+    exact hrange
+  · cases h
+
+/-- 하한 미만(예: 로버 차체 기둥 반사)은 항상 제거된다. -/
+theorem filterBeam_rejects_too_close (minR maxR r : Nat) (h : r < minR) :
+    filterBeam minR maxR r = none := by
+  unfold filterBeam
+  have hnot : ¬ (minR ≤ r ∧ r ≤ maxR) := by omega
+  simp [hnot]
+
+/-- 상한 초과(예: 유리창 너머 무반사)는 항상 제거된다. -/
+theorem filterBeam_rejects_too_far (minR maxR r : Nat) (h : maxR < r) :
+    filterBeam minR maxR r = none := by
+  unfold filterBeam
+  have hnot : ¬ (minR ≤ r ∧ r ≤ maxR) := by omega
+  simp [hnot]
+
+/-- 고립 스파이크 판정: 좌우 이웃 빔과 모두 임계값(thr) 초과 차이인가? -/
+def isIsolatedSpike (prev cur next thr : Nat) : Bool :=
+  (thr < absDiffNat cur prev) && (thr < absDiffNat cur next)
+
+/-- 정상적인 연속 벽면(이전·현재·다음 모두 동일)은 스파이크로 오탐하지 않는다. -/
+theorem flat_wall_not_spike (d thr : Nat) :
+    isIsolatedSpike d d d thr = false := by
+  unfold isIsolatedSpike absDiffNat
+  simp
+
+/-- 짝수 인덱스 서브샘플링 (36빔 → 18빔, 20° 간격). -/
+def subsampleEven {α : Type} : List α → List α
+  | [] => []
+  | [x] => [x]
+  | x :: _ :: rest => x :: subsampleEven rest
+
+/-- 정리 2: 서브샘플링 결과 길이는 항상 입력 길이 이하이다. -/
+theorem subsample_length_le {α : Type} : ∀ xs : List α,
+    (subsampleEven xs).length ≤ xs.length
+  | [] => by simp [subsampleEven]
+  | [_] => by simp [subsampleEven]
+  | _ :: _ :: rest => by
+      have ih := subsample_length_le rest
+      simp only [subsampleEven, List.length_cons]
+      omega
+
+/-- 강한 상한: 2 * |subsampleEven xs| ≤ |xs| + 1 (정확히 절반 이하, 홀수 올림). -/
+theorem subsample_length_half_bound {α : Type} : ∀ xs : List α,
+    2 * (subsampleEven xs).length ≤ xs.length + 1
+  | [] => by simp [subsampleEven]
+  | [_] => by simp [subsampleEven]
+  | _ :: _ :: rest => by
+      have ih := subsample_length_half_bound rest
+      simp only [subsampleEven, List.length_cons]
+      omega
+
+theorem subsample_36_eq_18 :
+    (subsampleEven (List.range 36)).length = 18 := by decide
+
+/-- 단조 타임스탬프 및 신선도 가드: 지연·역행·미래 시각 패킷 모두 차단. -/
+def acceptScan (lastTs nowTs maxAgeMs pktTs : Nat) : Bool :=
+  (lastTs < pktTs) && (pktTs ≤ nowTs) && (nowTs - pktTs ≤ maxAgeMs)
+
+/-- 정리 3: maxAgeMs보다 오래된 스캔(stale scan)은 반드시 거부된다. -/
+theorem stale_scan_rejected (lastTs nowTs maxAgeMs pktTs : Nat)
+    (h : maxAgeMs < nowTs - pktTs) :
+    acceptScan lastTs nowTs maxAgeMs pktTs = false := by
+  unfold acceptScan
+  have hnot : ¬ (nowTs - pktTs ≤ maxAgeMs) := by omega
+  simp [hnot]
+
+/-- 역행하거나 중복된 타임스탬프 패킷도 반드시 거부된다. -/
+theorem non_monotonic_ts_rejected (lastTs nowTs maxAgeMs pktTs : Nat)
+    (h : pktTs ≤ lastTs) :
+    acceptScan lastTs nowTs maxAgeMs pktTs = false := by
+  unfold acceptScan
+  have hnot : ¬ (lastTs < pktTs) := by omega
+  simp [hnot]
+
+end Nand2AI.Slam
+----
+
+=== 고립 스파이크 판정의 원형 경계와 임계값 선택
+
+360° 스캔의 ``0``번 빔과 ``35``번 빔은 물리적으로 이웃합니다. 배열 인덱스를 단순 ``i - 1``, ``i + 1``로 쓰면 경계 빔에서 배열 범위 밖(out-of-bounds) 접근이 발생하므로 반드시 **``(i + N - 1) % N``**과 **``(i + 1) % N``**으로 원형 래핑합니다. 임계값 ``spikeThrMm``의 기본 설정은 아래와 같이 실내 기하를 기준으로 정합니다.
+
+[cols="1.4,1.2,3.4",options="header"]
+|===
+| 파라미터 | 기본값 | 물리적·운영적 근거
+
+| ``minRangeMm`` | ``150 mm`` | 로버 외경 반지름(약 ``120 mm``) + ``30 mm`` 여유.
+| ``maxRangeMm`` | ``4000 mm`` | ``64×64``(``6.4 m × 6.4 m``) 격자 반경 안에 안정적으로 수용.
+| ``spikeThrMm`` | ``350 mm`` | ``10°`` 간격에서 ``2 m`` 거리의 벽면 인접 변화는 약 ``350 mm``.
+| ``maxAgeMs`` | ``100 ms`` | ``50 Hz`` 제어 5틱(``10 Hz`` 스캔 1주기) 이내 데이터만 신뢰.
+|===
+
+=== 예제 스캔 트레이스: 6개 연속 빔 필터링
+
+한 코너 부근에서 측정된 6개 연속 빔(``min=150``, ``max=4000``, ``thr=350``)을 따라가 보면 각 규칙이 어떻게 작동하는지 한눈에 보입니다.
+
+[cols="0.8,1.1,1.1,1.1,1.1,1.8",options="header"]
+|===
+| 빔 ``i`` | 원시 거리 | 범위 판정 | 좌/우 차이 | 최종 상태 | 사유
+
+| ``10`` | ``120 mm`` | 탈락 | — | 무효 | ``< minRangeMm`` (차체)
+| ``11`` | ``1800 mm`` | 통과 | ``1680 / 1600`` | 유효(주의) | 이전이 무효면 직선 거리 기준
+| ``12`` | ``1850 mm`` | 통과 | ``50 / 1450`` | 유효 | 오른쪽만 큼 (벽 끝)
+| ``13`` | ``3300 mm`` | 통과 | ``1450 / 1480`` | **무효(스파이크)** | 양쪽 모두 ``> 350 mm``
+| ``14`` | ``1820 mm`` | 통과 | ``1480 / 4180`` | 유효 | 연속 벽면 복귀
+| ``15`` | ``6000 mm`` | 탈락 | — | 무효 | ``> maxRangeMm`` (무반사)
+|===
+
+[TIP]
+====
+*실전 주의*: 양쪽 이웃이 이미 **범위 필터에서 탈락(무효)**한 경우에는 그 빔이 진짜 얇은 기둥인지 노이즈인지 스파이크 판정만으로 단정하기 어렵습니다. 따라서 C99 구현에서는 **원시 유효 플래그와 이웃 유효성**을 함께 확인하고, 보수적으로 **무효가 된 빔은 점유 격자 ``HIT``로 찍지 않는다**는 원칙을 유지합니다.
+====
+
+=== C99 전처리 구현 발췌
+
+[source,c]
+----
+/* examples/slam_core.h 발췌: 스캔 필터링 및 짝수 서브샘플링 */
+static inline uint16_t slam_abs_diff_u16(uint16_t a, uint16_t b) {
+    return (a >= b) ? (uint16_t)(a - b) : (uint16_t)(b - a);
+}
+
+static inline int slam_accept_scan(uint32_t last_ts, uint32_t now_ts,
+                                   uint32_t max_age_ms, uint32_t pkt_ts) {
+    if (pkt_ts <= last_ts || pkt_ts > now_ts) return 0;
+    return (now_ts - pkt_ts) <= max_age_ms;
+}
+
+static inline uint32_t slam_filter_scan(const uint16_t *raw, uint16_t *out,
+                                        uint8_t *valid, uint32_t n,
+                                        uint16_t min_mm, uint16_t max_mm,
+                                        uint16_t spike_thr_mm) {
+    uint32_t kept = 0U;
+    for (uint32_t i = 0; i < n; ++i) {
+        uint16_t cur = raw[i];
+        if (cur < min_mm || cur > max_mm) {
+            out[i] = 0U; valid[i] = 0U; continue;
+        }
+        uint16_t prev = raw[(i + n - 1U) % n];
+        uint16_t next = raw[(i + 1U) % n];
+        int spike = (slam_abs_diff_u16(cur, prev) > spike_thr_mm) &&
+                    (slam_abs_diff_u16(cur, next) > spike_thr_mm);
+        if (spike) {
+            out[i] = 0U; valid[i] = 0U;
+        } else {
+            out[i] = cur; valid[i] = 1U; ++kept;
+        }
+    }
+    return kept;
+}
+
+static inline uint32_t slam_subsample_even(const uint16_t *in,
+                                           const uint8_t *in_valid,
+                                           uint32_t n,
+                                           uint16_t *out,
+                                           uint8_t *out_valid) {
+    uint32_t m = 0U;
+    for (uint32_t i = 0; i < n; i += 2U) {
+        out[m] = in[i];
+        out_valid[m] = in_valid[i];
+        ++m;
+    }
+    return m;  /* n=36 -> m=18 */
+}
+----
+
+=== 연산 예산 비교: ``RV32I`` 50 Hz 제어 주기 안에서의 전처리
+
+``N = 36`` 빔을 기준으로 ``slam_filter_scan``은 빔당 약 25 명령어(총 약 900 명령어), ``slam_subsample_even``은 약 100 명령어 수준입니다. ``50 MHz`` ``RV32I`` 코어에서는 **``20 µs`` 안팎**(``20 ms`` 제어 주기의 **0.1%**)에 끝나므로, 실시간 PID 루프의 응답 시간을 거의 위협하지 않습니다.
+
+=== 이 장의 핵심 요약
+
+* 신선도 가드 → 범위 클램프 → 원형 이웃 스파이크 제거 → 짝수 서브샘플링(36 → 18) 4단계 파이프라인을 확정했습니다.
+* Lean 4로 ``filterBeam_in_range``, ``subsample_length_le``, ``subsample_length_half_bound``, ``stale_scan_rejected``를 증명했습니다.
+* 다음 <<slam-ch04-motion-prior,4장>>에서는 바퀴 미끄러짐(slip)과 누적 이동 거리에 따라 **스캔 매칭 탐색창을 자동으로 넓히는 정수 모션 불확실성 모델**을 구축합니다.

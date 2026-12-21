@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 390" font-family="KoPubWorldDotum, sans-serif">
+  <rect width="820" height="390" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="410" y="29" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0f172a">제5권 (slam/): RV32I · GPU · NPU · OS · 로버 위 2D 고정소수점 SLAM 통합 스택</text>
+
+  <!-- Vol 5 Part 4: Pose Graph & Capstone -->
+  <rect x="40" y="48" width="740" height="50" rx="8" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.5"/>
+  <text x="58" y="77" font-size="11.2" font-weight="700" fill="#4c1d95">4부: 포즈 그래프 · 실시간 · 캡스톤</text>
+  <rect x="316" y="58" width="144" height="30" rx="5" fill="#ffffff" stroke="#7c3aed" stroke-width="1.2"/>
+  <text x="388" y="77" text-anchor="middle" font-size="9.6" font-weight="700" fill="#4c1d95">유계 포즈 그래프 완화</text>
+  <rect x="472" y="58" width="144" height="30" rx="5" fill="#ffffff" stroke="#7c3aed" stroke-width="1.2"/>
+  <text x="544" y="77" text-anchor="middle" font-size="9.6" font-weight="700" fill="#4c1d95">50 Hz RTA 스케줄링</text>
+  <rect x="628" y="58" width="136" height="30" rx="5" fill="#ffffff" stroke="#7c3aed" stroke-width="1.2"/>
+  <text x="696" y="77" text-anchor="middle" font-size="9.6" font-weight="700" fill="#4c1d95">HDMI 지도 · 폐루프</text>
+
+  <!-- Vol 5 Part 3: Matching & Loop Closure -->
+  <rect x="40" y="108" width="740" height="50" rx="8" fill="#ffe4e6" stroke="#be123c" stroke-width="1.5"/>
+  <text x="58" y="137" font-size="11.2" font-weight="700" fill="#881337">3부: 스캔 매칭 · 루프 클로저</text>
+  <rect x="316" y="118" width="144" height="30" rx="5" fill="#ffffff" stroke="#e11d48" stroke-width="1.2"/>
+  <text x="388" y="137" text-anchor="middle" font-size="9.6" font-weight="700" fill="#881337">격자 CSM · 2D 미니 ICP</text>
+  <rect x="472" y="118" width="144" height="30" rx="5" fill="#ffffff" stroke="#e11d48" stroke-width="1.2"/>
+  <text x="544" y="137" text-anchor="middle" font-size="9.6" font-weight="700" fill="#881337">NPU INT8 기술자 검색</text>
+  <rect x="628" y="118" width="136" height="30" rx="5" fill="#ffffff" stroke="#e11d48" stroke-width="1.2"/>
+  <text x="696" y="137" text-anchor="middle" font-size="9.6" font-weight="700" fill="#881337">오검출 루프 거부 게이트</text>
+
+  <!-- Vol 5 Part 2: Occupancy Grid & GPU Raycasting -->
+  <rect x="40" y="168" width="740" height="50" rx="8" fill="#ccfbf1" stroke="#0f766e" stroke-width="1.5"/>
+  <text x="58" y="197" font-size="11.2" font-weight="700" fill="#115e59">2부: 점유 격자 · GPU 레이캐스팅</text>
+  <rect x="316" y="178" width="144" height="30" rx="5" fill="#ffffff" stroke="#0f766e" stroke-width="1.2"/>
+  <text x="388" y="197" text-anchor="middle" font-size="9.6" font-weight="700" fill="#115e59">int8 로그-오즈 클램핑</text>
+  <rect x="472" y="178" width="144" height="30" rx="5" fill="#ffffff" stroke="#0f766e" stroke-width="1.2"/>
+  <text x="544" y="197" text-anchor="middle" font-size="9.6" font-weight="700" fill="#115e59">SIMT Bresenham 리덕션</text>
+  <rect x="628" y="178" width="136" height="30" rx="5" fill="#ffffff" stroke="#0f766e" stroke-width="1.2"/>
+  <text x="696" y="197" text-anchor="middle" font-size="9.6" font-weight="700" fill="#115e59">더블버퍼 · CRC-16 스냅샷</text>
+
+  <!-- Vol 5 Part 1: Scan MMIO & Fixed-Point SE(2) -->
+  <rect x="40" y="228" width="740" height="50" rx="8" fill="#e0f2fe" stroke="#0369a1" stroke-width="1.5"/>
+  <text x="58" y="257" font-size="11.2" font-weight="700" fill="#0c4a6e">1부: 스캔 계약 · 고정소수점 SE(2)</text>
+  <rect x="316" y="238" width="144" height="30" rx="5" fill="#ffffff" stroke="#0284c7" stroke-width="1.2"/>
+  <text x="388" y="257" text-anchor="middle" font-size="9.4" font-weight="700" fill="#0c4a6e">LIDAR_SCAN (0x542C0)</text>
+  <rect x="472" y="238" width="144" height="30" rx="5" fill="#ffffff" stroke="#0284c7" stroke-width="1.2"/>
+  <text x="544" y="257" text-anchor="middle" font-size="9.6" font-weight="700" fill="#0c4a6e">정수 SE(2) 합성·역원</text>
+  <rect x="628" y="238" width="136" height="30" rx="5" fill="#ffffff" stroke="#0284c7" stroke-width="1.2"/>
+  <text x="696" y="257" text-anchor="middle" font-size="9.6" font-weight="700" fill="#0c4a6e">필터링 · slip 불확실성</text>
+
+  <!-- Divider label for Vol 1-4 foundation -->
+  <line x1="40" y1="292" x2="296" y2="292" stroke="#94a3b8" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="410" y="296" text-anchor="middle" font-size="9.6" font-weight="700" fill="#475569">제1~4권 검증 기반 (10개 메모리 영역 + 비동기 드라이버 + 로버 제어)</text>
+  <line x1="524" y1="292" x2="780" y2="292" stroke="#94a3b8" stroke-width="1" stroke-dasharray="4 3"/>
+
+  <!-- Vol 4 robotics -->
+  <rect x="40" y="306" width="364" height="34" rx="6" fill="#fef3c7" stroke="#b45309" stroke-width="1.4"/>
+  <text x="222" y="327" text-anchor="middle" font-size="9.8" font-weight="700" fill="#78350f">제4권 (robotics/): PWM·IMU·WDT · PID · Fail-safe · CRC-16</text>
+
+  <!-- Vol 3 sw -->
+  <rect x="416" y="306" width="364" height="34" rx="6" fill="#dbeafe" stroke="#1d4ed8" stroke-width="1.4"/>
+  <text x="598" y="327" text-anchor="middle" font-size="9.8" font-weight="700" fill="#1e3a8a">제3권 (sw/): 트랩/CSR · MPU · 더블버퍼 · AsyncProtocol</text>
+
+  <!-- Vol 1 hw-cpu -->
+  <rect x="40" y="348" width="364" height="30" rx="6" fill="#0f172a"/>
+  <text x="222" y="367" text-anchor="middle" font-size="9.8" font-weight="700" fill="#f8fafc">제1권 (hw-cpu/): NAND → RV32I 파이프라인 · 캐시</text>
+
+  <!-- Vol 2 hw-accel -->
+  <rect x="416" y="348" width="364" height="30" rx="6" fill="#1e293b"/>
+  <text x="598" y="367" text-anchor="middle" font-size="9.8" font-weight="700" fill="#f8fafc">제2권 (hw-accel/): SIMT GPU(+HDMI) · INT8 NPU</text>
+</svg>

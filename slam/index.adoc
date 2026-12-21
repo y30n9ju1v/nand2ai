@@ -1,0 +1,94 @@
+= NAND에서 AI까지: 검증된 2D 고정소수점 SLAM 편
+RV32I · GPU · NPU · 자율 로버 위에 올리는 지도작성과 루프 클로저
+:doctype: book
+:encoding: utf-8
+:lang: ko
+:stem: latexmath
+:imagesdir: images
+:icons: font
+:toc: left
+:toclevels: 3
+:toc-title: 목차
+:sectnums:
+:sectnumlevels: 3
+:sectanchors:
+:sectlinks:
+:chapter-signifier!:
+:appendix-caption: 부록
+:figure-caption: 그림
+:table-caption: 표
+:listing-caption: 코드
+:example-caption: 예제
+:note-caption: 참고
+:tip-caption: 팁
+:important-caption: 중요
+:warning-caption: 주의
+:caution-caption: 경고
+:xrefstyle: short
+:source-highlighter: rouge
+
+// ============================================================================
+// 앞부분 (Front Matter)
+// ============================================================================
+
+include::00-preface.adoc[]
+
+// ============================================================================
+// 1부: 2D 스캔 계약과 고정소수점 SE(2)
+// ============================================================================
+
+[[part-slam-se2]]
+= 1부: 2D 스캔 계약과 고정소수점 ``SE(2)``
+
+include::part1-se2/01-lidar-mmio-and-scan-contract.adoc[]
+
+include::part1-se2/02-fixed-point-se2-group.adoc[]
+
+include::part1-se2/03-scan-filtering-and-subsampling.adoc[]
+
+include::part1-se2/04-se2-error-and-motion-prior.adoc[]
+
+// ============================================================================
+// 2부: 점유 격자와 GPU 레이캐스팅
+// ============================================================================
+
+[[part-slam-mapping]]
+= 2부: 점유 격자와 GPU 레이캐스팅
+
+include::part2-mapping/05-occupancy-grid-log-odds.adoc[]
+
+include::part2-mapping/06-bresenham-raycasting-bounds.adoc[]
+
+include::part2-mapping/07-gpu-simt-parallel-mapping.adoc[]
+
+include::part2-mapping/08-map-serialization-and-invariants.adoc[]
+
+// ============================================================================
+// 3부: 스캔 매칭과 루프 클로저
+// ============================================================================
+
+[[part-slam-matching]]
+= 3부: 스캔 매칭과 루프 클로저
+
+include::part3-matching/09-correlative-scan-matching.adoc[]
+
+include::part3-matching/10-fixed-point-2d-icp.adoc[]
+
+include::part3-matching/11-npu-loop-closure-descriptors.adoc[]
+
+include::part3-matching/12-false-loop-rejection-gate.adoc[]
+
+// ============================================================================
+// 4부: 포즈 그래프 · 실시간 통합 · 캡스톤
+// ============================================================================
+
+[[part-slam-capstone]]
+= 4부: 포즈 그래프 · 실시간 통합 · 캡스톤
+
+include::part4-graph-capstone/13-bounded-pose-graph-relaxation.adoc[]
+
+include::part4-graph-capstone/14-realtime-slam-scheduling.adoc[]
+
+include::part4-graph-capstone/15-hdmi-map-hud-and-replay.adoc[]
+
+include::part4-graph-capstone/16-capstone-verified-slam-matrix.adoc[]

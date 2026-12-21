@@ -1,0 +1,197 @@
+[[slam-ch05-occ-grid]]
+== ``int8_t`` 점유 격자와 로그-오즈 클램핑
+
+1부에서 11번째 MMIO ``LIDAR_SCAN``, 고정소수점 ``SE(2)`` 합성, 이상치 필터, 그리고 슬립을 반영한 모션 불확실성 모델을 완성했습니다. 이제 2부의 첫 질문은 **“수백 번 들어오는 36빔 스캔을 제한된 SRAM 안에 어떻게 안전하게 누적할까?”**입니다. 각 셀에 32비트 ``float`` 확률을 저장하면 베이즈 곱셈과 나눗셈이 매번 뒤따르고 메모리도 4배나 듭니다. 이 장에서는 **``int8_t`` 로그-오즈(log-odds) 점유 격자**를 설계하고, ``L_MIN = −100``, ``L_MAX = +100``, ``L_HIT = +12``, ``L_MISS = −4``, ``L_THRESH = +25`` 계약 아래 **오버플로 없음 · 유계성 · 단조성**을 Lean 4로 증명합니다.
+
+=== 확률 대신 로그-오즈 정수를 쓰는 이유
+
+셀 latexmath:[m_i]가 장애물로 차 있을(occupied) 사후 확률을 latexmath:[p(m_i \mid z_{1:t})]라 하면, 로그-오즈(log-odds)는 다음과 같이 정의됩니다.
+
+[latexmath]
+++++
+l(m_i) = \log \frac{p(m_i)}{1 - p(m_i)}, \qquad
+l_t(m_i) = \mathrm{clamp}\!\bigl(l_{t-1}(m_i) + \Delta l_t,\; L_{\min},\; L_{\max}\bigr)
+++++
+
+곱셈과 정규화가 **단순 정수 덧셈과 클램핑**으로 바뀝니다. 미관측 셀은 ``p = 0.5``에 해당하는 **``l = 0``**으로 초기화합니다.
+
+[cols="1.3,1.0,1.2,2.5",options="header"]
+|===
+| 상수 | 값 | 의미 | 설계 근거
+
+| ``L_MIN`` | ``−100`` | 자유 공간 포화 하한 | ``int8_t`` 하한(``−128``)까지 28 여유
+| ``L_MAX`` | ``+100`` | 장애물 포화 상한 | ``int8_t`` 상한(``+127``)까지 27 여유
+| ``L_HIT`` | ``+12`` | 끝점 반사 가중치 | 미관측(0)에서 **3회 관측** 시 점유 판정(``+36``)
+| ``L_MISS`` | ``−4`` | 광선 통과 감쇠치 | ``HIT`` 1회를 상쇄하려면 ``MISS`` 3회 필요
+| ``L_THRESH`` | ``+25`` | 점유 이진 판정 문턱 | 스캔 매칭·충돌 회피가 읽는 기준선
+|===
+
+[NOTE]
+====
+*왜 ``L_HIT``을 ``L_MISS``의 3배로 비대칭 설정하나요?* 실내 얇은 의자 다리나 비스듬한 벽면은 10° 간격 빔 사이로 종종 빠져나가 ``MISS``를 만듭니다. 비대칭 가중치(``+12`` vs ``−4``)를 쓰면 일시적인 통과 빔 때문에 진짜 벽이 쉽게 지워지지 않으면서도, 실제로 치워진 문이나 상자는 반복 관측(약 9회 이상)으로 자연스럽게 자유 공간으로 돌아옵니다.
+====
+
+=== SRAM 예산과 제3권 ``160×90`` HDMI 뷰포트 정합성
+
+제3권 메모리 맵의 프레임버퍼 1장은 **``128 KB``**(``Buffer A``/``B``)이며, 제5권 캡스톤의 HDMI 지도 뷰포트는 **``160×90``** 픽셀입니다. ``int8_t`` 셀(1 B/셀) 기준 격자별 SRAM 점유량과 더블 버퍼(<<slam-ch08-map-serial,8장>>) 합산 크기를 비교합니다.
+
+[cols="1.3,1.1,1.1,1.2,1.3,1.5",options="header"]
+|===
+| 격자 해상도 | 셀 폭 | 단일 버퍼 | 더블 버퍼 | 물리 영역 | ``160×90`` HDMI 수용
+
+| ``32×32`` | ``200 mm`` | ``1,024 B`` (1 KB) | ``2,048 B`` | ``6.4×6.4 m`` | 2× 확대 가능 (64×64)
+| **``64×64``** | ``100 mm`` | **``4,096 B`` (4 KB)** | **``8,192 B``** | ``6.4×6.4 m`` | 중앙 배치 (1:1 픽셀)
+| **``80×80``** | ``80 mm`` | **``6,400 B`` (6.25 KB)** | **``12,800 B``** | ``6.4×6.4 m`` | 좌측 80×80 + HUD 80×90
+| ``96×96`` | ``60 mm`` | ``9,216 B`` (9 KB) | ``18,432 B`` | ``5.8×5.8 m`` | 세로 90 px 초과(클립 필요)
+| ``160×90`` | ``50 mm`` | ``14,400 B`` (14.1 KB) | ``28,800 B`` | ``8.0×4.5 m`` | 전체 화면 1:1 (여유 없음)
+|===
+
+``64×64``와 ``80×80`` 모두 더블 버퍼를 통째로 올려도 **``128 KB`` 버퍼의 10% 이하**이며, 오른쪽 남는 ``80×90`` 영역에 로봇 상태·포즈·루프 클로저 통계를 겹쳐 그릴 수 있습니다.
+
+=== Lean 4 명세: 클램핑 · 유계성 · 단조성 증명
+
+아래 코드는 ``clampLogOdds``, ``updateHit``, ``updateMiss``의 핵심 대수적 성질을 ``axiom``·``sorry`` 없이 증명합니다. 어떤 수열의 ``HIT``/``MISS``를 몇만 번 적용해도 격자 값은 절대 ``[-100, +100]``을 벗어나지 않습니다.
+
+[source,lean]
+----
+-- Slam/OccupancyGrid.lean
+namespace Nand2AI.Slam
+
+def L_MIN    : Int := -100
+def L_MAX    : Int := 100
+def L_HIT    : Int := 12
+def L_MISS   : Int := -4
+def L_THRESH : Int := 25
+
+/-- 포화 클램핑 상수가 int8_t 표현 범위 [-128, 127] 안에 여유 있게 들어옴. -/
+theorem sat_bounds_fit_int8 : -128 ≤ L_MIN ∧ L_MAX ≤ 127 := by decide
+
+/-- 로그-오즈 값을 [L_MIN, L_MAX] 구간으로 포화 클램핑. -/
+def clampLogOdds (v : Int) : Int :=
+  if v < L_MIN then L_MIN
+  else if v > L_MAX then L_MAX
+  else v
+
+/-- 클램핑 출력은 항상 [L_MIN, L_MAX] 안에 머문다. -/
+theorem clampLogOdds_bounded (v : Int) :
+    L_MIN ≤ clampLogOdds v ∧ clampLogOdds v ≤ L_MAX := by
+  unfold clampLogOdds L_MIN L_MAX
+  split <;> try omega
+  split <;> omega
+
+/-- 클램핑은 단조 비감소 함수다. -/
+theorem clampLogOdds_monotone (a b : Int) (h : a ≤ b) :
+    clampLogOdds a ≤ clampLogOdds b := by
+  unfold clampLogOdds L_MIN L_MAX
+  split <;> split <;> try omega
+  · split <;> omega
+  · split <;> omega
+  · split <;> omega
+
+/-- 셀 HIT(+12) 및 MISS(-4) 업데이트. -/
+def updateHit (v : Int) : Int := clampLogOdds (v + L_HIT)
+def updateMiss (v : Int) : Int := clampLogOdds (v + L_MISS)
+
+/-- 정리 1: updateHit은 입력 순서에 대해 단조 비감소다. -/
+theorem updateHit_monotone (a b : Int) (h : a ≤ b) :
+    updateHit a ≤ updateHit b :=
+  clampLogOdds_monotone (a + L_HIT) (b + L_HIT) (by omega)
+
+/-- 정리 2: updateMiss도 입력 순서에 대해 단조 비감소다. -/
+theorem updateMiss_monotone (a b : Int) (h : a ≤ b) :
+    updateMiss a ≤ updateMiss b :=
+  clampLogOdds_monotone (a + L_MISS) (b + L_MISS) (by omega)
+
+/-- 정리 3: 어떤 업데이트 결과도 항상 [L_MIN, L_MAX] 안에 유계된다. -/
+theorem update_bounded (v : Int) (isHit : Bool) :
+    let v' := if isHit then updateHit v else updateMiss v
+    L_MIN ≤ v' ∧ v' ≤ L_MAX := by
+  cases isHit
+  · simpa [updateMiss] using clampLogOdds_bounded (v + L_MISS)
+  · simpa [updateHit] using clampLogOdds_bounded (v + L_HIT)
+
+/-- 이미 유계된 셀에 HIT을 적용하면 절대 감소하지 않는다. -/
+theorem hit_nondecreasing (v : Int) (hlo : L_MIN ≤ v) (hhi : v ≤ L_MAX) :
+    v ≤ updateHit v := by
+  unfold updateHit clampLogOdds L_MIN L_MAX L_HIT at *
+  split <;> try omega
+  split <;> omega
+
+/-- 이미 유계된 셀에 MISS를 적용하면 절대 증가하지 않는다. -/
+theorem miss_nonincreasing (v : Int) (hlo : L_MIN ≤ v) (hhi : v ≤ L_MAX) :
+    updateMiss v ≤ v := by
+  unfold updateMiss clampLogOdds L_MIN L_MAX L_MISS at *
+  split <;> try omega
+  split <;> omega
+
+/-- 점유 이진 분류 술어: L_THRESH(25) 이상이면 장애물. -/
+def isOccupied (v : Int) : Bool := decide (L_THRESH ≤ v)
+
+/-- 0에서 출발해 HIT 3회면 점유 판정(+36 ≥ +25)을 넘는다. -/
+theorem three_hits_occupy :
+    isOccupied (updateHit (updateHit (updateHit 0))) = true := by decide
+
+end Nand2AI.Slam
+----
+
+=== 포화 누적 트레이스
+
+미관측 셀(``0``)이 반복 반사(``HIT = +12``)를 받다가 이후 ``MISS = −4``를 연속으로 받는 변화를 확인합니다.
+
+[cols="1.3,0.7,0.7,0.7,0.7,0.7,0.7,0.7,0.7,0.7,0.7",options="header"]
+|===
+| 누적 횟수 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10
+
+| 연속 ``HIT`` | 12 | 24 | **36** | 48 | 60 | 72 | 84 | 96 | **100** | **100**
+| 점유 여부 | F | F | **T** | T | T | T | T | T | T | T
+|===
+
+3회 ``HIT``(``+36``) 이후 ``MISS``를 세 번 맞으면 ``36 → 32 → 28 → 24``로 내려가며 문턱 ``25`` 아래로 부드럽게 전환됩니다. 9번째 ``HIT``에서 ``96 + 12 = 108``이 되지만 클램핑 덕분에 ``100``으로 포화되어 **부호 반전(wrap-around, ``127 + 12 → −117``)**이 원천 차단됩니다.
+
+=== 오버플로 없는 C99 구현 발췌
+
+``int8_t``끼리 바로 더하면 C99에서 부호 있는 정수 오버플로(정의되지 않은 동작)를 유발할 수 있으므로, 반드시 **``int32_t``로 승격해 덧셈한 뒤 ``[L_MIN, L_MAX]``로 클램핑**합니다.
+
+[source,c]
+----
+/* examples/slam_core.h 발췌: 오버플로 없는 int8_t 로그-오즈 점유 격자 */
+#define SLAM_LO_MIN     (-100)
+#define SLAM_LO_MAX     (100)
+#define SLAM_LO_HIT     (12)
+#define SLAM_LO_MISS    (-4)
+#define SLAM_LO_THRESH  (25)
+
+static inline int8_t slam_clamp_lo(int32_t v) {
+    if (v < SLAM_LO_MIN) return (int8_t)SLAM_LO_MIN;
+    if (v > SLAM_LO_MAX) return (int8_t)SLAM_LO_MAX;
+    return (int8_t)v;
+}
+
+static inline int8_t slam_apply_lo_delta(int8_t cur, int32_t delta) {
+    return slam_clamp_lo((int32_t)cur + delta);
+}
+
+typedef struct {
+    uint16_t width;
+    uint16_t height;
+    uint16_t cell_mm;
+    int8_t  *cells;   /* length = width * height, row-major (y * width + x) */
+} SlamOccGrid;
+
+static inline int slam_grid_update_cell(SlamOccGrid *g, int32_t x, int32_t y,
+                                        int32_t delta) {
+    if (x < 0 || y < 0 || x >= (int32_t)g->width || y >= (int32_t)g->height) {
+        return 0;
+    }
+    uint32_t idx = (uint32_t)y * (uint32_t)g->width + (uint32_t)x;
+    g->cells[idx] = slam_apply_lo_delta(g->cells[idx], delta);
+    return 1;
+}
+----
+
+=== 이 장의 핵심 요약
+
+* ``int8_t`` 로그-오즈(``[−100, +100]``, ``HIT = +12``, ``MISS = −4``, ``THRESH = +25``)로 부동소수점 없이 베이즈 격자 갱신을 구현합니다.
+* ``64×64``(4 KB)와 ``80×80``(6.25 KB) 격자 모두 더블 버퍼 기준으로도 ``128 KB`` 프레임버퍼의 10% 안에 여유 있게 들어갑니다.
+* Lean 4로 ``clampLogOdds_bounded``, ``updateHit_monotone``, ``updateMiss_monotone``, ``update_bounded``를 증명했습니다.
+* 다음 <<slam-ch06-bresenham,6장>>에서는 로봇 셀에서 반사 끝점 셀까지 지나가는 모든 셀을 정수만으로 찾아내는 **경계 안전 Bresenham 레이캐스터**를 증명합니다.

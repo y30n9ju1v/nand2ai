@@ -1,0 +1,198 @@
+[[slam-ch14-rt-slam]]
+== 실시간 SLAM 스케줄링과 단계적 감축(RTA)
+
+제4권 4b장에서 우리는 50 Hz 제어 루프(``control``, ``T = 20 ms``)와 ``sensor``, ``hud``, ``ai`` 태스크의 최악 응답시간을 고정 우선순위 RTA로 계산했습니다. 이제 거기에 **5 Hz ``slam`` 태스크(``T = 200 ms``, 연성·경성 마감 ``D = 200 ms``)**를 올릴 차례입니다. 핵심 질문은 단 하나입니다. **“지도작성과 루프 클로저가 갑자기 무거워지거나 ``DEGRADED`` 상태가 되어도, 워치독(WDT)으로 보호되는 50 Hz 제어와 비상정지(``ESTOP``)가 단 한 번도 밀리지 않는가?”**
+
+=== 4단계 고정 우선순위 배치와 역할 분리
+
+제3권 커널의 우선순위 큐 위에 네 태스크를 **Rate-Monotonic(주기가 짧을수록 높은 우선순위)** 원칙대로 배치합니다. ``slam``은 가장 낮은 우선순위에 두어, 위 세 태스크가 실행 중일 때는 언제든 선점(preempt)당합니다.
+
+[cols="0.9,1.2,0.9,0.9,0.9,1.2,1.5",options="header"]
+|===
+| 우선순위 | 태스크 | ``T`` [ms] | ``C`` [ms] | CPU 비중 | 최악 ``R`` [ms] | 판정 · 보호 수단
+| 1 (최고) | ``control`` | ``20`` | ``4`` | ``20.00%`` | ``4`` | ``4 ≤ 20`` · WDT 감시
+| 2 | ``sensor`` | ``20`` | ``3`` | ``15.00%`` | ``7`` | ``7 ≤ 20`` · 스캔/IMU 수집
+| 3 | ``hud`` | ``33`` | ``6`` | ``18.18%`` | ``13`` | ``13 ≤ 33`` · ``vsync`` 스왑
+| 4 (최저) | ``slam`` | ``200`` | ``60`` | ``30.00%`` | **``139``** | ``139 ≤ 200`` (여유 61 ms)
+|===
+
+전체 CPU 이용률 합계는 ``20.00% + 15.00% + 18.18% + 30.00% =`` **``83.18%``**입니다. 과부하 감축 임계선 **``90%``** 아래에 ``6.82%``의 안전 여유를 둡니다.
+
+=== ``slam`` 태스크 RTA 고정점 손계산 추적
+
+``slam``(``C=60, T=200, D=200, B=0``)이 ``t=0``에서 다른 세 태스크와 동시에 릴리즈될 때의 고정점 반복입니다.
+
+[cols="0.7,0.9,1.4,1.4,1.3,1.1",options="header"]
+|===
+| 반복 ``k`` | ``R^{(k)}`` | ``control`` 간섭 | ``sensor`` 간섭 | ``hud`` 간섭 | ``R^{(k+1)}``
+| 0 | ``60`` | ``⌈60/20⌉·4 = 12`` | ``⌈60/20⌉·3 = 9`` | ``⌈60/33⌉·6 = 12`` | ``93``
+| 1 | ``93`` | ``⌈93/20⌉·4 = 20`` | ``⌈93/20⌉·3 = 15`` | ``⌈93/33⌉·6 = 18`` | ``113``
+| 2 | ``113`` | ``⌈113/20⌉·4 = 24`` | ``⌈113/20⌉·3 = 18`` | ``⌈113/33⌉·6 = 24`` | ``126``
+| 3 | ``126`` | ``⌈126/20⌉·4 = 28`` | ``⌈126/20⌉·3 = 21`` | ``⌈126/33⌉·6 = 24`` | ``133``
+| 4 | ``133`` | ``⌈133/20⌉·4 = 28`` | ``⌈133/20⌉·3 = 21`` | ``⌈133/33⌉·6 = 30`` | ``139``
+| 5 | ``139`` | ``⌈139/20⌉·4 = 28`` | ``⌈139/20⌉·3 = 21`` | ``⌈139/33⌉·6 = 30`` | **``139`` (수렴)**
+|===
+
+``k=5``에서 ``R^{(6)} = 139 = R^{(5)} ≤ 200 ms``로 수렴하며 마감시간보다 ``61 ms`` 여유롭게 끝납니다. 만약 루프 클로저와 포즈 그래프 완화가 겹쳐 ``slam``의 ``C``가 **``80 ms``**로 치솟으면 전체 CPU 이용률은 ``53.18% + 40.00% = 93.18% > 90%``가 되고, 응답시간도 ``179 ms``까지 바짝 다가갑니다. 아래는 ``C = 80 ms`` 과부하 스파이크의 고정점 추적표입니다.
+
+[cols="0.7,0.9,1.4,1.4,1.3,1.1",options="header"]
+|===
+| 반복 ``k`` | ``R^{(k)}`` | ``control`` 간섭 | ``sensor`` 간섭 | ``hud`` 간섭 | ``R^{(k+1)}``
+| 0 | ``80`` | ``⌈80/20⌉·4 = 16`` | ``⌈80/20⌉·3 = 12`` | ``⌈80/33⌉·6 = 18`` | ``126``
+| 1 | ``126`` | ``⌈126/20⌉·4 = 28`` | ``⌈126/20⌉·3 = 21`` | ``⌈126/33⌉·6 = 24`` | ``153``
+| 2 | ``153`` | ``⌈153/20⌉·4 = 32`` | ``⌈153/20⌉·3 = 24`` | ``⌈153/33⌉·6 = 30`` | ``166``
+| 3 | ``166`` | ``⌈166/20⌉·4 = 36`` | ``⌈166/20⌉·3 = 27`` | ``⌈166/33⌉·6 = 36`` | ``179``
+| 4 | ``179`` | ``⌈179/20⌉·4 = 36`` | ``⌈179/20⌉·3 = 27`` | ``⌈179/33⌉·6 = 36`` | **``179`` (위험)**
+|===
+
+이때 스케줄러는 마감시간 위반(``200 ms`` 초과)이 터지기 전에 **CPU > 90% 임계선에서 먼저 단계적 감축(graceful shedding)**을 발동합니다.
+
+=== 선점 타임라인 구조(``0..140 ms``)
+
+[source,text]
+----
+t [ms]:  0   10   20   30   40   50   60   70   80   90  100  110  120  130  140
+ctrl  : [==]      [==]      [==]      [==]      [==]      [==]      [==]
+sensor:     [=]       [=]       [=]       [=]       [=]       [=]       [=]
+hud   :        [===]           [===]             [===]           [===]
+slam  :           [=]  [====]     [=]  [=======]    [==]  [=====]  [==]  [====]done@139
+----
+
+``control``(``[==]``, 4 ms)과 ``sensor``(``[=]``, 3 ms)는 ``20 ms`` 주기마다 정확한 시각에 ``slam``을 선점해 실행되고, ``hud``(``[===]``, 6 ms)도 ``33 ms``마다 끊김 없이 ``vsync``를 맞춥니다. ``slam``은 남은 빈틈을 이어 붙여 ``139 ms``에 끝납니다.
+
+=== CPU > 90% · ``DEGRADED`` 시 단계적 감축 사다리
+
+[cols="1.3,1.5,2.0,1.2",options="header"]
+|===
+| 감축 모드 | 진입 조건 | 유지 / 중단되는 SLAM 기능 | ``slam`` ``C`` [ms]
+| ``full`` | 정상 모드, CPU ``≤ 90%`` | CSM + ICP + 루프 탐색 + 지도 갱신 | ``60``
+| ``dropCsm`` | CPU ``> 90%`` (일시 과부하) | **스캔 매칭/루프 생략**, 오도메트리 지도만 유지 | ``18``
+| ``odometryOnly`` | ``DEGRADED`` (센서 지연 · NPU ``inDoubt``) | **지도 쓰기·GPU/NPU 중단**, 포즈 전파만 유지 | ``4``
+| ``halted`` | ``ESTOP`` (제4권 Fail-safe 래치) | **SLAM 전면 정지**, ``PWM = 0`` · 로그 보존 | ``0``
+|===
+
+``dropCsm``으로 한 단계만 내려도 ``slam``의 CPU 비중이 ``30% → 9%``로 급감해 전체 CPU 이용률이 **``62.18%``**까지 내려가고, ``odometryOnly``에서는 ``55.18%``가 됩니다. **지도는 잠깐 덜 정교해지더라도 로버의 제어와 비상정지는 절대 늦어지지 않습니다.**
+
+=== Lean 4 명세: 우선순위 격리와 감축 안전성
+
+아래 명세는 제4권 4b장의 ``RtTask`` / ``rtaStep`` 계약을 이어받아 두 정리를 ``axiom=0, sorry=0``으로 증명합니다.
+
+1. **``slam_never_blocks_control_prio``**: ``control``의 우선순위 수치(작을수록 높음: ``0``)가 ``slam``(``3``)보다 항상 엄격히 높으며, ``slam``은 ``control``의 상위 집합 ``hp(control)``에 들어가지 못하므로 ``control``의 최악 응답시간이 ``slam``의 WCET와 **완전히 독립**입니다.
+2. **``shed_preserves_safety``**: 과부하(``cpuPct > 90``) 또는 ``DEGRADED``/``ESTOP`` 상태에서는 감축 선택기가 절대 ``full`` 모드를 반환하지 않으며, 감축된 WCET는 항상 ``full`` WCET(``60 ms``)보다 작고 ``control``의 마감(``20 ms``)과 WDT 계약을 침범하지 않습니다.
+
+[source,lean]
+----
+-- Slam/RtScheduling.lean
+namespace Nand2AI.Slam
+
+inductive TaskId where
+  | control | sensor | hud | slam
+  deriving DecidableEq, Repr
+
+/-- 숫자가 작을수록 높은 우선순위 (Rate-Monotonic 배치). -/
+def taskPrio : TaskId → Nat
+  | .control => 0
+  | .sensor  => 1
+  | .hud     => 2
+  | .slam    => 3
+
+/-- 제어 태스크의 천장 나눗셈 ⌈a / b⌉ (b = 0이면 0). -/
+def ceilDiv (a b : Nat) : Nat :=
+  if b = 0 then 0 else (a + b - 1) / b
+
+/-- control의 RTA 간섭은 자신보다 높은 우선순위(prio < 0)만 포함한다. -/
+def higherPrioTasks (t : TaskId) : List TaskId :=
+  [.control, .sensor, .hud, .slam].filter (fun j => taskPrio j < taskPrio t)
+
+theorem slam_not_in_control_hp : TaskId.slam ∉ higherPrioTasks .control := by
+  decide
+
+/-- 핵심 정리 1: slam의 WCET가 아무리 커져도 control의 우선순위와 응답시간을
+    결코 가로막지 못한다. -/
+theorem slam_never_blocks_control_prio (controlWcet slamWcet : Nat) :
+    taskPrio .control < taskPrio .slam ∧
+    higherPrioTasks .control = [] ∧
+    controlWcet + (if TaskId.slam ∈ higherPrioTasks .control then slamWcet else 0) =
+      controlWcet := by
+  refine ⟨by decide, by decide, ?_⟩
+  simp [slam_not_in_control_hp]
+
+/-- 50 Hz 제어와 5 Hz SLAM의 실제 RTA 고정점 검증 (커널 계산). -/
+def rtaSlam (r : Nat) : Nat :=
+  60 + ceilDiv r 20 * 4 + ceilDiv r 20 * 3 + ceilDiv r 33 * 6
+
+theorem slam_rta_converges_under_200ms :
+    rtaSlam 139 = 139 ∧ 139 ≤ 200 := by
+  decide
+
+/-- 시스템 안전 모드 (제4권 Fail-safe FSM 계승). -/
+inductive SafetyMode where
+  | normal | degraded | estop
+  deriving DecidableEq, Repr
+
+/-- SLAM 단계적 감축 레벨. -/
+inductive SlamShedMode where
+  | full | dropCsm | odometryOnly | halted
+  deriving DecidableEq, Repr
+
+/-- 감축 레벨별 SLAM WCET 상한 [ms]. -/
+def slamWcetMs : SlamShedMode → Nat
+  | .full         => 60
+  | .dropCsm      => 18
+  | .odometryOnly => 4
+  | .halted       => 0
+
+/-- CPU 이용률과 시스템 모드로 감축 레벨을 결정하는 정책. -/
+def selectSlamMode (mode : SafetyMode) (cpuPct : Nat) : SlamShedMode :=
+  match mode with
+  | .estop    => .halted
+  | .degraded => .odometryOnly
+  | .normal   => if cpuPct > 90 then .dropCsm else .full
+
+/-- 핵심 정리 2: ESTOP·DEGRADED·CPU>90%에서는 절대 full 모드를 돌리지 않으며,
+    감축된 SLAM WCET는 항상 안전 상한(≤ 18 ms) 안으로 내려간다. -/
+theorem shed_preserves_safety (mode : SafetyMode) (cpuPct : Nat)
+    (hstress : mode ≠ .normal ∨ cpuPct > 90) :
+    selectSlamMode mode cpuPct ≠ .full ∧
+    slamWcetMs (selectSlamMode mode cpuPct) ≤ 18 := by
+  cases mode with
+  | estop =>
+    simp [selectSlamMode, slamWcetMs]
+  | degraded =>
+    simp [selectSlamMode, slamWcetMs]
+  | normal =>
+    rcases hstress with hne | hcpu
+    · exact absurd rfl hne
+    · simp [selectSlamMode, hcpu, slamWcetMs]
+
+end Nand2AI.Slam
+----
+
+=== C99 스케줄러 훅과 WDT 보호
+
+실제 제어 루프는 20 ms마다 WDT(워치독)를 갱신(kick)하고, ``slam``은 백그라운드 슬롯에서 한 번에 한 단계만 실행합니다. ``selectSlamMode``는 **정수 CPU 이용률 이동 평균**과 제4권 FSM 상태 ``mode``만 읽어 분기 비용이 몇 사이클에 불과합니다.
+
+[source,c]
+----
+/* examples/slam_core.h — 과부하·DEGRADED 감축 정책 */
+typedef enum {
+  SLAM_MODE_FULL = 0,
+  SLAM_MODE_DROP_CSM = 1,
+  SLAM_MODE_ODOM_ONLY = 2,
+  SLAM_MODE_HALTED = 3
+} SlamShedMode;
+
+static SlamShedMode slam_select_mode(uint8_t rover_mode, uint8_t cpu_pct) {
+  if (rover_mode == ROVER_MODE_ESTOP)    return SLAM_MODE_HALTED;
+  if (rover_mode == ROVER_MODE_DEGRADED) return SLAM_MODE_ODOM_ONLY;
+  if (cpu_pct > 90u)                     return SLAM_MODE_DROP_CSM;
+  return SLAM_MODE_FULL;
+}
+----
+
+[NOTE]
+====
+**선점 가능성(preemptibility)과 임계구역 제약**: 위 RTA에서 blocking ``B = 0``을 유지하려면, ``slam``이 점유 격자를 갱신하는 동안 ``control``의 인터럽트를 절대 끄지 않아야 합니다. 2부 8장의 **더블 버퍼 지도 스냅샷** 덕분에 ``slam``은 쓰기 전용 복사본만 건드리므로 글로벌 락이 필요 없습니다.
+====
+
+14장에서 시간 도메인의 안전이 확보되었습니다. 이제 15장에서는 작성된 ``80×80`` 지도, 로버 화살표, 궤적, 초록색 루프 에지, 실시간 상태를 **720p ``scaleShift=3`` ``160×90`` HDMI 뷰포트**에 겹침 없이 띄우고, **제4권 11c장의 24B ``CRC-16`` 블랙박스 로그를 사후 리플레이**해 지도를 검증합니다.

@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 320" font-family="KoPubWorldDotum, sans-serif">
+  <defs>
+    <marker id="arr-dark" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#15803d"/>
+    </marker>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b91c1c"/>
+    </marker>
+  </defs>
+
+  <rect width="820" height="320" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="410" y="28" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0f172a">다단계 오검출 루프 거부 게이트 FSM (12장)</text>
+
+  <!-- Main pipeline boxes -->
+  <!-- Stage 0: Keyframe -->
+  <rect x="28" y="66" width="122" height="72" rx="8" fill="#e0f2fe" stroke="#0369a1" stroke-width="1.5"/>
+  <text x="89" y="90" text-anchor="middle" font-size="10.8" font-weight="700" fill="#0c4a6e">키프레임 생성</text>
+  <text x="89" y="108" text-anchor="middle" font-size="9.2" fill="#075985">현재 스캔 · 포즈</text>
+  <text x="89" y="123" text-anchor="middle" font-size="9" fill="#075985">kf_cur 등록</text>
+
+  <!-- Arrow 0->1 -->
+  <line x1="150" y1="102" x2="176" y2="102" stroke="#334155" stroke-width="1.6" marker-end="url(#arr-dark)"/>
+
+  <!-- Stage 1: NPU INT8 Descriptor -->
+  <rect x="178" y="66" width="132" height="72" rx="8" fill="#ccfbf1" stroke="#0f766e" stroke-width="1.5"/>
+  <text x="244" y="88" text-anchor="middle" font-size="10.5" font-weight="700" fill="#115e59">NPU INT8 기술자</text>
+  <text x="244" y="105" text-anchor="middle" font-size="9.2" fill="#0f766e">16-bin 폴라 링</text>
+  <text x="244" y="120" text-anchor="middle" font-size="9" fill="#0f766e">내적 ≥ τ_desc (2·ε&lt;Δ)</text>
+
+  <!-- Arrow 1->2 -->
+  <line x1="310" y1="102" x2="336" y2="102" stroke="#334155" stroke-width="1.6" marker-end="url(#arr-dark)"/>
+
+  <!-- Stage 2: Temporal/Spatial Filter -->
+  <rect x="338" y="66" width="136" height="72" rx="8" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
+  <text x="406" y="88" text-anchor="middle" font-size="10.5" font-weight="700" fill="#78350f">시간 · 공간 필터</text>
+  <text x="406" y="105" text-anchor="middle" font-size="9.2" fill="#92400e">Δkf ≥ 10 (인접 차단)</text>
+  <text x="406" y="120" text-anchor="middle" font-size="9" fill="#92400e">d² ≤ R_max² 반경</text>
+
+  <!-- Arrow 2->3 -->
+  <line x1="474" y1="102" x2="500" y2="102" stroke="#334155" stroke-width="1.6" marker-end="url(#arr-dark)"/>
+
+  <!-- Stage 3: CSM/ICP Geometric Gate -->
+  <rect x="502" y="66" width="142" height="72" rx="8" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.5"/>
+  <text x="573" y="88" text-anchor="middle" font-size="10.5" font-weight="700" fill="#4c1d95">CSM / ICP 기하 게이트</text>
+  <text x="573" y="105" text-anchor="middle" font-size="9.2" fill="#5b21b6">인라이어 ≥ 60%</text>
+  <text x="573" y="120" text-anchor="middle" font-size="9" fill="#5b21b6">평균 잔차 ≤ r_max</text>
+
+  <!-- Arrow 3->Accept -->
+  <line x1="644" y1="102" x2="672" y2="102" stroke="#15803d" stroke-width="1.8" marker-end="url(#arr-green)"/>
+  <text x="658" y="94" text-anchor="middle" font-size="8.6" font-weight="700" fill="#15803d">통과</text>
+
+  <!-- Accept: Pose Graph Commit -->
+  <rect x="674" y="66" width="118" height="72" rx="8" fill="#dcfce7" stroke="#15803d" stroke-width="1.8"/>
+  <text x="733" y="89" text-anchor="middle" font-size="10.6" font-weight="700" fill="#14532d">포즈 그래프 커밋</text>
+  <text x="733" y="106" text-anchor="middle" font-size="9.1" fill="#166534">루프 에지 추가</text>
+  <text x="733" y="121" text-anchor="middle" font-size="8.9" fill="#166534">13장 유계 완화 실행</text>
+
+  <!-- Reject vertical arrows -->
+  <line x1="244" y1="138" x2="244" y2="196" stroke="#b91c1c" stroke-width="1.4" stroke-dasharray="4,3" marker-end="url(#arr-red)"/>
+  <text x="252" y="170" font-size="8.6" fill="#b91c1c">score &lt; τ</text>
+
+  <line x1="406" y1="138" x2="406" y2="196" stroke="#b91c1c" stroke-width="1.4" stroke-dasharray="4,3" marker-end="url(#arr-red)"/>
+  <text x="414" y="170" font-size="8.6" fill="#b91c1c">근접·원거리</text>
+
+  <line x1="573" y1="138" x2="573" y2="196" stroke="#b91c1c" stroke-width="1.4" stroke-dasharray="4,3" marker-end="url(#arr-red)"/>
+  <text x="581" y="170" font-size="8.6" fill="#b91c1c">불일치·발산</text>
+
+  <!-- Reject sink box -->
+  <rect x="178" y="198" width="466" height="50" rx="8" fill="#fee2e2" stroke="#b91c1c" stroke-width="1.6"/>
+  <text x="411" y="220" text-anchor="middle" font-size="11.2" font-weight="700" fill="#7f1d1d">루프 거부 (REJECT) — 기존 오도메트리·지도 불변 유지</text>
+  <text x="411" y="236" text-anchor="middle" font-size="9.3" fill="#991b1b">reject_cnt 증가 · 사유 비트플래그(TEMP/DIST/DESC/INLIER/RES) 블랙박스 기록</text>
+
+  <!-- Bottom proof note bar -->
+  <rect x="28" y="266" width="764" height="36" rx="6" fill="#0f172a"/>
+  <text x="410" y="288" text-anchor="middle" font-size="9.8" font-weight="700" fill="#f8fafc">Lean 4 불변식: accepted_loop_satisfies_all_gates (5개 관문 논리곱) · no_self_or_adjacent_loop (kf_cur ≥ kf_cand + 10)</text>
+</svg>

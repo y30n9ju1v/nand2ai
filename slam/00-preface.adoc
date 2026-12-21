@@ -1,0 +1,41 @@
+[[slam-preface]]
+== 책 머리에: 내가 만든 실리콘과 로버가 스스로 지도를 그리다
+
+**제1~4권**에서 우리는 NAND 게이트로부터 ``RV32I`` CPU(``hw-cpu/``), SIMT GPU(+DVI/HDMI)·NPU·트랜스포머(``hw-accel/``), 트랩·커널·가속기 드라이버·``initfs``·HDMI 테트리스(``sw/``), 그리고 실시간 PID·Fail-safe·``SE(2)`` 오도메트리·블랙박스 2륜 자율 로버(``robotics/``)를 차례로 완성했습니다. 이제 **제5권(``slam/``)**은 그 로버가 **처음 보는 실내 공간을 돌아다니며 스스로 2D 점유 격자 지도를 작성하고, 드리프트를 루프 클로저로 교정**하게 만드는 마지막 퍼즐입니다.
+
+[[fig-slam-stack]]
+.제5권 (slam/): RV32I · GPU · NPU · OS · 로버 위에 올리는 2D 고정소수점 SLAM 스택
+image::slam-stack.svg[제1~4권의 하드웨어, OS, 로버 주변장치 위에 2D 스캔 MMIO, 점유 격자 GPU 레이캐스팅, CSM/ICP/NPU 루프 클로저, 포즈 그래프와 HDMI 지도를 올린 5부작 최종 아키텍처,width=94%,align=center]
+
+=== 기존 SLAM 교재와의 차별점
+
+워크스페이스에는 이미 3D 실수 SLAM 이론과 ESKF·LiDAR를 깊이 다루는 별도 도서(``slam_in_autonomous_driving``, ``micro_lie_theory_for_slam``)가 있습니다. 제5권은 그 내용을 반복하지 않고, **FPU 없는 ``RV32I`` · SIMT GPU · INT8 NPU · 실시간 50 Hz 로버**라는 구체적인 하드웨어 제약 아래 **2D 고정소수점 SLAM의 핵심 불변식을 Lean 4와 C99로 검증**하는 데 집중합니다.
+
+=== 네 부의 구성
+
+[cols="1,2,3",options="header"]
+|===
+| 부 | 주제 | 핵심 질문과 Lean 4 검증 대상
+
+| **<<part-slam-se2,1부>>**
+| 2D 스캔 계약과 고정소수점 ``SE(2)`` (1~4장, 4장)
+| 11번째 MMIO(**``0x000542C0``–``0x000542FF``**)를 겹침 없이 추가하고, 스캔 필터링·타임스탬프 단조성·고정소수점 ``SE(2)`` 합성·역원 경계를 증명합니다.
+
+| **<<part-slam-mapping,2부>>**
+| 점유 격자와 GPU 레이캐스팅 (5~8장, 4장)
+| 오버플로 없는 **로그-오즈(log-odds) 클램핑·단조성**, 정수 **Bresenham 경계 안전성**, SIMT GPU 병렬 갱신과 더블 버퍼 지도 스냅샷(``CRC-16``)을 검증합니다.
+
+| **<<part-slam-matching,3부>>**
+| 스캔 매칭과 루프 클로저 (9~12장, 4장)
+| 격자 기반 **CSM**, 유계 반복 **2D 미니 ICP**, NPU **INT8 스캔 기술자** 유사도 검색(``2·ε < Δ``), **오검출 루프 거부 게이트**를 설계합니다.
+
+| **<<part-slam-capstone,4부>>**
+| 포즈 그래프 · 실시간 통합 · 캡스톤 (13~16장, 4장)
+| 고정점 **2D 포즈 그래프 완화(유계 보정 · 앵커 불변)**, 50 Hz 제어 보호(RTA), ``160×90`` HDMI 지도 뷰어, Python/``viser`` 폐루프 데모를 통합합니다.
+|===
+
+=== 검증 전략과 범위 밖
+
+* **증명하는 것 (``axiom=0, sorry=0``)**: 11개 메모리 영역 비겹침, ``SE(2)`` 각도·범위 클램프, 로그-오즈 유계성·단조성, Bresenham 배열 경계 내 종료, 오검출 루프 거부 조건, 앵커 포즈(``pose[0]``) 불변과 스텝 보정 상한.
+* **호스트 실행으로 검증하는 것**: 순수 C99 ``examples/slam_core.h``(``test_slam_host.c``)와 Python 2D 시뮬레이터(``examples/slam_sim.py``, ``test_slam_sim.py``).
+* **범위 밖**: 3D 포인트 클라우드/LiDAR SLAM, 풀 Gauss-Newton/Cholesky 희소 솔버(``g2o``/``Ceres``급), 연속 시간 비선형 ESKF, 동적 장애물 추적(MOT).

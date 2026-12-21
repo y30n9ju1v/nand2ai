@@ -1,13 +1,13 @@
 [[hw-cpu-preface]]
 == 책 머리에: NAND 게이트에서 증명된 RV32I CPU까지
 
-이 책은 **NAND에서 AI까지(``nand2ai``) 4부작**의 **제1권(CPU · 컴파일러 편)**입니다. *"NAND 게이트 하나에서 시작해 오픈 표준 RISC-V(``RV32I``) CPU, 어셈블러, 가상 머신, 컴파일러, 최소 운영체제까지 쌓아 올리되, 각 층위가 명세대로 동작함을 증명으로 확인하면 어떤 그림이 그려질까?"*라는 질문에 답합니다.
+이 책은 **NAND에서 AI까지(``nand2ai``) 5부작**의 **제1권(CPU · 컴파일러 편)**입니다. *"NAND 게이트 하나에서 시작해 오픈 표준 RISC-V(``RV32I``) CPU, 어셈블러, 가상 머신, 컴파일러, 최소 운영체제까지 쌓아 올리되, 각 층위가 명세대로 동작함을 증명으로 확인하면 어떤 그림이 그려질까?"*라는 질문에 답합니다.
 
 [[fig-overview-stack]]
-.NAND에서 AI까지의 4부작 전체 스택과 형식 검증 파이프라인
+.NAND에서 AI까지의 5부작 전체 스택과 형식 검증 파이프라인
 image::overview-stack.svg[NAND 게이트에서 CPU·GPU·NPU·트랜스포머로 이어지는 전체 하드웨어 스택과 Lean 4 → MLIR/CIRCT → SystemVerilog → Verilator 검증 파이프라인,width=94%,align=center]
 
-=== 4부작 시리즈에서의 위치
+=== 5부작 시리즈에서의 위치
 
 [cols="1,2,3",options="header"]
 |===
@@ -28,6 +28,10 @@ image::overview-stack.svg[NAND 게이트에서 CPU·GPU·NPU·트랜스포머로
 | **제4권**
 | ``robotics/``
 | PWM/E-stop/WDT/센서 → RTA · PID · Fail-safe → 오도메트리 · IMU · GPU/NPU 인지 → 경로 추종 · 블랙박스 · SIL/HIL 캡스톤
+
+| **제5권**
+| ``slam/``
+| 2D 스캔 MMIO · 고정소수점 ``SE(2)`` → 점유 격자 · GPU 레이캐스팅 → CSM/ICP · NPU 루프 클로저 → 포즈 그래프 · HDMI · ``viser`` 캡스톤
 |===
 
 === 이 책을 읽는 법과 선행 지식

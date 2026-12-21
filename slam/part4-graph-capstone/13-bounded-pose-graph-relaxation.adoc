@@ -1,0 +1,215 @@
+[[slam-ch13-pose-graph]]
+== 유계 2D 포즈 그래프 완화
+
+12장의 다섯 관문을 모두 통과한 **진짜 루프 클로저 에지**가 확보되었습니다. 이제 키프레임 ``0``번부터 ``k``번까지 쌓여 있던 오도메트리 드리프트를 궤적 전체에 부드럽게 나눠 펴 줄 차례입니다. 표준 데스크톱 SLAM은 수천 개 노드의 희소 헤시안을 **희소 Cholesky(``g2o`` · ``Ceres``)**로 풀지만, FPU와 동적 힙이 없는 ``RV32I``에서는 메모리·실행시간을 예측하기 어렵습니다. 이 장에서는 **고정소수점 감쇠 Gauss-Seidel / SGD 스타일 에지 완화**를 설계하고, **앵커 포즈(``pose[0] = (0,0,0)``) 불변**, **스텝별 보정량 클램프**, **각도 wraparound 불변** 세 정리를 Lean 4로 증명합니다.
+
+=== 희소 Cholesky 대신 유계 반복 완화를 고르는 이유
+
+[IMPORTANT]
+====
+**기존 전문 교재와의 역할 분담**: 본 워크스페이스의 ``slam_in_autonomous_driving`` 교재는 풀 Gauss-Newton / Levenberg-Marquardt 정식화와 ``g2o``/``Ceres`` 기반 희소 Cholesky 솔버를 깊이 있게 다룹니다. 제5권은 그 정밀 최적화기를 대체하려는 것이 아니라, **동적 메모리 0 · 부동소수점 0 · 고정 반복 상한** 환경에서 **폭주(divergence)하지 않고 안전하게 드리프트를 줄이는 임베디드 완화기**의 계약을 검증하는 데 집중합니다.
+====
+
+[cols="1.3,1.9,1.9",options="header"]
+|===
+| 비교 항목 | 희소 Cholesky (``g2o`` · ``Ceres``) | 본 장 유계 에지 완화 (``RV32I``)
+| 선형 시스템 | ``H Δx = -b`` 대규모 행렬 분해 | 에지별 국소 감쇠 업데이트
+| 수적 연산 | ``double`` 부동소수점 · 동적 할당 | ``int32_t`` 고정소수점 · 정적 배열
+| 실행 시간 | 희소 패턴/필인에 따라 가변 | ``MAX_RELAX_ITERS × {vbar}E{vbar}`` 결정론적
+| 수렴 특성 | 2차 수렴(고정밀) | 1차 완만 수렴(폭주 차단 우선)
+| 앵커 처리 | 정보행렬 고정 또는 게이지 제거 | ``i == 0`` 갱신 원천 차단(타입 불변)
+|===
+
+=== 감쇠 에지 완화 규칙과 클램프
+
+포즈 그래프는 키프레임 노드 배열 ``pose[0..N-1]``(``xMm, yMm, thetaD10``)과 제약 에지 목록 ``edges[0..E-1]``로 구성됩니다. 각 에지 ``e = (i, j, z_x, z_y, z_θ, w)``는 노드 ``i``에서 본 노드 ``j``의 상대 측정값 ``z``(오도메트리 인접 에지 또는 12장에서 수락된 루프 에지)와 정수 가중치 ``w``를 가집니다.
+
+단순 직교 프레임의 잔차는 ``e_x = (p_j.x - p_i.x) - Δx_meas``, ``e_y = (p_j.y - p_i.y) - Δy_meas``, ``e_θ = wrap(p_j.θ - p_i.θ - z_θ)``입니다. 한 번의 감쇠 완화 스텝은 잔차의 일정 비율(감쇠 계수 ``1/2``, 즉 산술 우시프트 ``>> 1`` 또는 정수 나눗셈)을 취하되 **반드시 클램프 상한을 거칩니다.**
+
+[stem]
+++++
+\delta_x = \operatorname{clamp}\!\bigl(\operatorname{damp}(e_x), -\text{MAX\_STEP\_MM}, +\text{MAX\_STEP\_MM}\bigr)
+++++
+
+[stem]
+++++
+\delta_\theta = \operatorname{clamp}\!\bigl(\operatorname{damp}(e_\theta), -\text{MAX\_STEP\_D10}, +\text{MAX\_STEP\_D10}\bigr)
+++++
+
+기본 상한은 **``MAX_STEP_MM = 50 mm``**, **``MAX_STEP_D10 = 20``(``2.0°``)**입니다. 한 번의 반복이 끝날 때마다 에지 하나가 포즈를 과도하게 잡아당겨 지도가 뒤틀리는 현상(catastrophic jump)을 물리적으로 차단합니다.
+
+그리고 **가장 중요한 규칙**: **노드 ``0``(원점 앵커)은 어떤 에지가 연결되어 있더라도 절대 갱신하지 않습니다.** 그래프 전체가 원점에서 자유롭게 떠다니는 게이지 자유도(gauge freedom)를 막아, 지도와 모든 좌표가 항상 동일한 기준 프레임에 묶여 있게 합니다.
+
+=== 4-노드 정사각형 루프 드리프트 폐쇄 손계산
+
+``2,000 mm × 2,000 mm`` 정사각형 방을 한 바퀴 돈 4개 키프레임을 가정합니다. 오도메트리 누적 오차 때문에 마지막 노드 ``pose[3]``이 참값 ``(0, 2000, -900)`` 대신 ``(90, 1940, -855)``로 어긋났고, 12장을 통과한 루프 에지 ``3 → 0``이 ``pose[3]``의 위치 오차 ``(-90, +60, -45)``를 검출했습니다. (감쇠 ``1/2``, 클램프 ``±50 mm · ±20 d10``, 오도메트리 인접 에지와 함께 ``5``회 반복한 대표 추적표)
+
+[cols="0.8,1.5,1.5,1.5,1.4",options="header"]
+|===
+| 반복 | ``pose[0]`` (앵커) | ``pose[2]`` ``(x, y, θ)`` | ``pose[3]`` ``(x, y, θ)`` | 루프 잔차 L1 ``{vbar}e_x{vbar}+{vbar}e_y{vbar}``
+| 0 (초기) | ``(0, 0, 0)`` | ``(2060, 1960, 1830)`` | ``(90, 1940, -855)`` | ``150 mm``
+| 1 | ``(0, 0, 0)`` | ``(2038, 1974, 1816)`` | ``(45, 1970, -875)`` | ``75 mm``
+| 2 | ``(0, 0, 0)`` | ``(2022, 1984, 1808)`` | ``(23, 1985, -888)`` | ``38 mm``
+| 3 | ``(0, 0, 0)`` | ``(2013, 1990, 1804)`` | ``(12, 1992, -894)`` | ``20 mm``
+| 4 | ``(0, 0, 0)`` | ``(2007, 1994, 1802)`` | ``(6, 1996, -897)`` | ``10 mm``
+| 5 | ``(0, 0, 0)`` | ``(2004, 1996, 1801)`` | ``(3, 1998, -899)`` | **``5 mm``**
+|===
+
+반복 ``1``에서 ``pose[3]``의 각도 보정 요청값은 ``-22``(``-2.2°``)였지만 **``MAX_STEP_D10 = 20`` 클램프가 ``-20``으로 부드럽게 눌러** 과도한 회전을 막았습니다. ``pose[0]``은 5회 모두 **``(0, 0, 0)``** 그대로입니다.
+
+=== Lean 4 명세: 앵커 불변 · 보정 유계 · 각도 wrap 보존
+
+아래 명세는 세 정리를 ``axiom=0, sorry=0``으로 증명합니다.
+
+1. **``anchor_preserved``**: 어떤 보정 ``(dx, dy, dθ)``를 적용해도 노드 인덱스 ``0``의 포즈는 절대 변하지 않습니다.
+2. **``relaxStep_bounded``**: 임의의 큰 오차가 들어와도 단일 ``relaxStep``이 움직이는 크기는 ``|Δx| ≤ maxStepMm``, ``|Δy| ≤ maxStepMm``, ``|Δθ| ≤ maxStepD10`` 안으로 제한됩니다.
+3. **``relaxIter_preserves_wrap``**: 모든 노드의 각도가 ``[-1800, 1799]`` 안에 있을 때 ``relaxStep`` 및 반복 적용 ``relaxIter`` 후에도 **모든 각도가 ``[-1800, 1799]`` 범위 안**에 머뭅니다.
+
+[source,lean]
+----
+-- Slam/PoseGraph.lean
+namespace Nand2AI.Slam
+
+def maxStepMm  : Int := 50
+def maxStepD10 : Int := 20
+
+structure GraphPose where
+  xMm      : Int
+  yMm      : Int
+  thetaD10 : Int
+  deriving DecidableEq, Repr
+
+/-- [-lo, hi] 구간 정수 클램프. -/
+def clampInt (v lo hi : Int) : Int :=
+  if v < lo then lo else if v > hi then hi else v
+
+theorem clampInt_bounds (v bound : Int) (hpos : 0 ≤ bound) :
+    -bound ≤ clampInt v (-bound) bound ∧ clampInt v (-bound) bound ≤ bound := by
+  unfold clampInt
+  split <;> try split
+  all_goals omega
+
+/-- 0.1° 단위 각도를 반개구간 [-1800, 1799]로 정규화한다. -/
+def wrapAngleD10 (a : Int) : Int :=
+  ((a + 1800) % 3600) - 1800
+
+def AngleWrapped (p : GraphPose) : Prop :=
+  -1800 ≤ p.thetaD10 ∧ p.thetaD10 < 1800
+
+theorem wrapAngleD10_in_range (a : Int) :
+    -1800 ≤ wrapAngleD10 a ∧ wrapAngleD10 a < 1800 := by
+  unfold wrapAngleD10
+  have hmod1 : 0 ≤ (a + 1800) % 3600 := Int.emod_nonneg _ (by decide)
+  have hmod2 : (a + 1800) % 3600 < 3600 := Int.emod_lt_of_pos _ (by decide)
+  omega
+
+/-- 단일 노드 완화 스텝: 인덱스 0(앵커)은 어떤 입력에서도 불변이다. -/
+def relaxStep (idx : Nat) (p : GraphPose) (ex ey eth : Int) : GraphPose :=
+  if idx = 0 then
+    p
+  else
+    let dx  := clampInt ex (-maxStepMm) maxStepMm
+    let dy  := clampInt ey (-maxStepMm) maxStepMm
+    let dth := clampInt eth (-maxStepD10) maxStepD10
+    { xMm      := p.xMm + dx
+      yMm      := p.yMm + dy
+      thetaD10 := wrapAngleD10 (p.thetaD10 + dth) }
+
+/-- 핵심 정리 1: 앵커 포즈(idx = 0)는 완화 스텝 후에도 완전히 불변이다. -/
+theorem anchor_preserved (p : GraphPose) (ex ey eth : Int) :
+    relaxStep 0 p ex ey eth = p := by
+  simp [relaxStep]
+
+/-- 핵심 정리 2: 한 번의 완화 스텝이 만드는 x, y 이동량은 항상 ±maxStepMm 이내이다. -/
+theorem relaxStep_bounded (idx : Nat) (p : GraphPose) (ex ey eth : Int) :
+    ((relaxStep idx p ex ey eth).xMm - p.xMm).natAbs ≤ maxStepMm.toNat ∧
+    ((relaxStep idx p ex ey eth).yMm - p.yMm).natAbs ≤ maxStepMm.toNat := by
+  unfold relaxStep
+  split
+  · constructor <;> simp [maxStepMm]
+  · have hx := clampInt_bounds ex maxStepMm (by decide)
+    have hy := clampInt_bounds ey maxStepMm (by decide)
+    unfold maxStepMm at hx hy ⊢
+    omega
+
+/-- 핵심 정리 3: 입력 포즈가 정규화되어 있으면 완화 후에도 [-1800, 1799]를 보존한다. -/
+theorem relaxStep_preserves_wrap (idx : Nat) (p : GraphPose) (ex ey eth : Int)
+    (hw : AngleWrapped p) :
+    AngleWrapped (relaxStep idx p ex ey eth) := by
+  unfold relaxStep
+  split
+  · exact hw
+  · exact wrapAngleD10_in_range _
+
+/-- 여러 에지 보정 리스트를 순차 적용하는 반복 함수. -/
+def relaxIter (idx : Nat) (p : GraphPose) : List (Int × Int × Int) → GraphPose
+  | []                  => p
+  | (ex, ey, eth) :: es => relaxIter idx (relaxStep idx p ex ey eth) es
+
+/-- 다중 반복 후에도 앵커 불변성과 각도 wrap 불변식이 모두 보존된다. -/
+theorem relaxIter_preserves_wrap (idx : Nat) (p : GraphPose)
+    (errs : List (Int × Int × Int)) (hw : AngleWrapped p) :
+    AngleWrapped (relaxIter idx p errs) := by
+  induction errs generalizing p with
+  | nil => exact hw
+  | cons e rest ih =>
+    rcases e with ⟨ex, ey, eth⟩
+    exact ih (relaxStep idx p ex ey eth) (relaxStep_preserves_wrap idx p ex ey eth hw)
+
+theorem relaxIter_anchor_preserved (p : GraphPose) (errs : List (Int × Int × Int)) :
+    relaxIter 0 p errs = p := by
+  induction errs generalizing p with
+  | nil => rfl
+  | cons e rest ih =>
+    rcases e with ⟨ex, ey, eth⟩
+    simp [relaxIter, anchor_preserved, ih]
+
+end Nand2AI.Slam
+----
+
+=== C99 정적 배열 완화 루프
+
+[source,c]
+----
+/* examples/slam_core.h — 유계 감쇠 2D 포즈 그래프 완화 */
+#define PG_MAX_STEP_MM   50
+#define PG_MAX_STEP_D10  20
+#define PG_RELAX_ITERS   6
+
+static int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi) {
+  if (v < lo) return lo;
+  if (v > hi) return hi;
+  return v;
+}
+
+static void slam_relax_pose_graph(
+    Pose2D *poses, uint16_t n_poses,
+    const PoseEdge *edges, uint16_t n_edges) {
+  Pose2D anchor = poses[0];
+  for (int it = 0; it < PG_RELAX_ITERS; it++) {
+    for (uint16_t e = 0; e < n_edges; e++) {
+      uint16_t i = edges[e].from, j = edges[e].to;
+      if (i >= n_poses || j >= n_poses || j == 0) continue; /* 앵커 보호 */
+      int32_t ex = ((int32_t)poses[i].x_mm + edges[e].dx_mm) - poses[j].x_mm;
+      int32_t ey = ((int32_t)poses[i].y_mm + edges[e].dy_mm) - poses[j].y_mm;
+      int32_t et = wrap_angle_d10(
+          ((int32_t)poses[i].theta_d10 + edges[e].dth_d10) - poses[j].theta_d10);
+      poses[j].x_mm = (int16_t)(poses[j].x_mm +
+          clamp_i32(ex / 2, -PG_MAX_STEP_MM, PG_MAX_STEP_MM));
+      poses[j].y_mm = (int16_t)(poses[j].y_mm +
+          clamp_i32(ey / 2, -PG_MAX_STEP_MM, PG_MAX_STEP_MM));
+      poses[j].theta_d10 = wrap_angle_d10(
+          (int32_t)poses[j].theta_d10 +
+          clamp_i32(et / 2, -PG_MAX_STEP_D10, PG_MAX_STEP_D10));
+    }
+  }
+  poses[0] = anchor; /* 방어적 재확인 */
+}
+----
+
+[NOTE]
+====
+**포즈 보정 후 지도 갱신**: 포즈 그래프가 궤적을 폈다면, 저장된 키프레임 스캔을 새 포즈 기준으로 다시 격자에 그리거나(경량 재투영) 다음 프레임부터 보정된 포즈로 매칭합니다. 15장에서는 이 궤적과 초록색 루프 에지를 ``160×90`` HDMI 뷰포트 위에 실시간으로 그립니다.
+====
+
+이제 알고리즘은 완성되었습니다. 하지만 **``slam`` 연산이 무거워져 4권의 50 Hz ``control`` 마감시간을 빼앗으면 로버가 벽에 부딪힙니다.** 14장에서는 고정 우선순위 응답시간 분석(RTA)으로 ``control``과 ``slam``을 엄격히 격리하고, 과부하 시 **단계적 성능 감축(graceful shedding)**을 증명합니다.

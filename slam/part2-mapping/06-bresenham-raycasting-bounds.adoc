@@ -1,0 +1,212 @@
+[[slam-ch06-bresenham]]
+== 정수 Bresenham 레이캐스팅과 경계 안전성
+
+앞 장에서 한 셀의 로그-오즈를 안전하게 갱신하는 방법을 증명했습니다. 이제 한 빔의 반사 끝점 셀 ``(x1, y1)``과 로봇 현재 셀 ``(x0, y0)`` 사이를 직선으로 연결해, **로봇과 벽 사이의 내부 통과 셀에는 ``L_MISS = −4``**, **벽에 맞은 끝점 셀에는 ``L_HIT = +12``**를 찍어야 합니다. 부동소수점 기울기(``y = mx + b``) 대신 순수 정수 덧셈·비트시프트만으로 동작하는 **Bresenham 선 알고리즘**을 쓰고, **배열 인덱스 범위 보증**, **단계 예산 ``steps ≤ |dx| + |dy|`` 종료**, **내부 ``MISS`` / 끝점 ``HIT`` 분리 계약**을 Lean 4로 증명합니다.
+
+[[fig-slam-occupancy-raycast]]
+.정수 Bresenham 레이캐스팅과 int8 로그-오즈(log-odds) 클램핑 모델
+image::slam-occupancy-raycast.svg[12x8 격자에서 로봇 위치 (2,2)부터 반사 끝점 (9,6)까지 7개 MISS 셀을 시안색으로, 끝점 HIT 셀을 적색으로 표시하고 오른쪽에 int8 로그-오즈 클램핑 막대를 함께 배치한 다이어그램,width=96%,align=center]
+
+=== 정수 오차 항 ``err``와 단계 예산
+
+``dx = |x1 − x0|``, ``dy = |y1 − y0|``, 부호 ``sx, sy ∈ {−1, +1}``라 두고 오차 변수를 ``err = dx − dy``로 초기화합니다. 매 스텝마다 ``e2 = 2 * err``을 확인해 두 가지 조건을 독립적으로 검사합니다.
+
+* ``e2 > −dy``이면 ``err -= dy``, ``x += sx`` (수평 이동)
+* ``e2 < dx``이면 ``err += dx``, ``y += sy`` (수직 이동)
+
+수평·수직 이동이 한 스텝에 동시에 일어나는 **대각선 이동**이 허용되므로, 시작점에서 끝점까지 걸리는 전이 횟수(``steps``)는 최악의 경우에도 맨해튼 거리 **``|dx| + |dy|``**를 절대 넘지 않습니다. 실제 예제로 ``(2, 2) → (9, 6)``(``dx = 7, dy = 4``)은 총 ``7``번 전이(방문 셀 **8개**)로 종료합니다.
+
+=== Lean 4 명세: 경계 안전성 · 종료 · ``MISS``/``HIT`` 분리
+
+실전 임베디드 버그의 단골 원인은 **끝점 좌표가 격자 밖으로 삐져나가 ``cells[y * w + x]``가 커널 스택을 덮어쓰는 사고**입니다. 아래 명세는 먼저 끝점을 ``[0, w−1] × [0, h−1]``로 클램핑하고, ``grid_idx_in_bounds``로 선형 인덱스가 항상 ``w * h`` 미만임을 보장합니다.
+
+[source,lean]
+----
+-- Slam/Bresenham.lean
+namespace Nand2AI.Slam
+
+/-- row-major 2D -> 1D 선형 인덱스. -/
+def gridIdx (w x y : Nat) : Nat := y * w + x
+
+/-- 정리 1: 2D 좌표가 격자 안이면 선형 인덱스는 항상 배열 길이 w*h 미만이다. -/
+theorem grid_idx_in_bounds (w h x y : Nat) (hx : x < w) (hy : y < h) :
+    gridIdx w x y < w * h := by
+  unfold gridIdx
+  have hrow : (y + 1) * w ≤ h * w := Nat.mul_le_mul_right w (by omega)
+  have hmul : (y + 1) * w = y * w + w := Nat.succ_mul y w
+  have hcomm : h * w = w * h := Nat.mul_comm h w
+  omega
+
+/-- 좌표를 [0, limit - 1] 안으로 클램핑 (단, limit > 0). -/
+def clampCoord (v : Int) (limit : Nat) : Nat :=
+  if limit = 0 then 0
+  else if v < 0 then 0
+  else if v.toNat ≥ limit then limit - 1
+  else v.toNat
+
+theorem clampCoord_lt (v : Int) (limit : Nat) (hl : 0 < limit) :
+    clampCoord v limit < limit := by
+  unfold clampCoord
+  have hne : limit ≠ 0 := by omega
+  simp only [hne, ↓reduceIte]
+  split
+  · exact hl
+  · split
+    · omega
+    · omega
+
+/-- 두 정수의 절댓값 거리. -/
+def absDiffInt (a b : Int) : Nat := (a - b).natAbs
+
+/-- 명시적 단계 예산(fuel)을 가진 정수 Bresenham 추적기.
+    fuel = |dx| + |dy| 로 호출하면 구조적 재귀로 종료가 자동 보장된다. -/
+def traceAux : Nat → Int → Int → Int → Int → Int → Int → Int → Int → Int →
+    List (Int × Int)
+  | 0, x, y, _, _, _, _, _, _, _ => [(x, y)]
+  | fuel + 1, x, y, x1, y1, dx, dy, err, sx, sy =>
+      if x == x1 && y == y1 then
+        [(x, y)]
+      else
+        let e2 := 2 * err
+        let mx := decide (e2 > -dy)
+        let my := decide (e2 < dx)
+        let x' := if mx then x + sx else x
+        let y' := if my then y + sy else y
+        let err' := err - (if mx then dy else 0) + (if my then dx else 0)
+        (x, y) :: traceAux fuel x' y' x1 y1 dx dy err' sx sy
+
+def traceBresenham (x0 y0 x1 y1 : Int) : List (Int × Int) :=
+  let dx : Int := (x1 - x0).natAbs
+  let dy : Int := (y1 - y0).natAbs
+  let sx : Int := if x0 < x1 then 1 else -1
+  let sy : Int := if y0 < y1 then 1 else -1
+  let fuel : Nat := (x1 - x0).natAbs + (y1 - y0).natAbs
+  traceAux fuel x0 y0 x1 y1 dx dy (dx - dy) sx sy
+
+/-- 추적기가 반환하는 전이 횟수는 절대 fuel을 넘지 않는다 (방문 셀 ≤ fuel + 1). -/
+theorem traceAux_length_le_fuel : ∀ (fuel : Nat) x y x1 y1 dx dy err sx sy,
+    (traceAux fuel x y x1 y1 dx dy err sx sy).length ≤ fuel + 1
+  | 0, _, _, _, _, _, _, _, _, _ => by simp [traceAux]
+  | fuel + 1, x, y, x1, y1, dx, dy, err, sx, sy => by
+      unfold traceAux
+      split
+      · simp
+      · have ih := traceAux_length_le_fuel fuel
+          (if decide (2 * err > -dy) then x + sx else x)
+          (if decide (2 * err < dx) then y + sy else y)
+          x1 y1 dx dy
+          (err - (if decide (2 * err > -dy) then dy else 0)
+               + (if decide (2 * err < dx) then dx else 0))
+          sx sy
+        simp only [List.length_cons]
+        omega
+
+theorem bresenham_step_budget (x0 y0 x1 y1 : Int) :
+    (traceBresenham x0 y0 x1 y1).length ≤
+      absDiffInt x1 x0 + absDiffInt y1 y0 + 1 := by
+  unfold traceBresenham absDiffInt
+  exact traceAux_length_le_fuel _ _ _ _ _ _ _ _ _ _
+
+/-- 경로의 모든 내부 셀은 MISS(false), 마지막 끝점 셀만 HIT(true)로 태깅. -/
+def tagRayCells {α : Type} : List α → List (α × Bool)
+  | [] => []
+  | [last] => [(last, true)]
+  | c :: rest => (c, false) :: tagRayCells rest
+
+/-- 정리 2: 비어 있지 않은 광선에서 끝점은 HIT(true), 내부는 모두 MISS(false). -/
+theorem endpoint_is_hit_interior_is_miss {α : Type} :
+    ∀ (xs : List α) (h : xs ≠ []),
+      ((tagRayCells xs).getLast?.map Prod.snd = some true) ∧
+      (∀ p ∈ (tagRayCells xs).dropLast, p.2 = false)
+  | [], h => absurd rfl h
+  | [x], _ => by simp [tagRayCells]
+  | x :: y :: rest, _ => by
+      have ih := endpoint_is_hit_interior_is_miss (y :: rest) (by simp)
+      refine ⟨?_, ?_⟩
+      · simpa [tagRayCells, List.getLast?_cons_cons] using ih.1
+      · intro p hp
+        simp only [tagRayCells, List.dropLast_cons_cons, List.mem_cons] at hp
+        rcases hp with rfl | hmem
+        · rfl
+        · exact ih.2 p hmem
+
+end Nand2AI.Slam
+----
+
+[NOTE]
+====
+*최대 범위(``maxRangeMm``) 반사 처리*: 빔이 벽에 닿지 않고 최대 거리 ``maxRangeMm``까지 날아간 경우에는 끝점에도 벽이 없습니다. 이때는 끝점을 ``HIT``로 찍는 대신 광선 전체를 ``MISS``로만 감쇠하거나, 전처리(3장)에서 무효 처리된 빔을 레이캐스팅 대상에서 제외합니다.
+====
+
+=== Worked 8셀 광선 트레이스: ``(2, 2) → (9, 6)``
+
+<<fig-slam-occupancy-raycast,위 그림>>에 표시된 예제를 단계별로 풀어 봅시다. ``dx = |9 − 2| = 7``, ``dy = |6 − 2| = 4``, ``sx = +1``, ``sy = +1``, 초기 오차 ``err₀ = 7 − 4 = 3``, 단계 예산은 ``7 + 4 = 11``입니다.
+
+[cols="0.7,1.0,0.8,0.8,1.0,1.0,0.9,1.2",options="header"]
+|===
+| ``step`` | 셀 ``(x, y)`` | ``err`` | ``e2 = 2·err`` | ``e2 > −4``? | ``e2 < 7``? | 다음 ``err`` | 업데이트
+
+| 0 | ``(2, 2)`` | 3 | 6 | 예 (``x+1``) | 예 (``y+1``) | 6 | ``MISS (−4)``
+| 1 | ``(3, 3)`` | 6 | 12 | 예 (``x+1``) | 아니오 | 2 | ``MISS (−4)``
+| 2 | ``(4, 3)`` | 2 | 4 | 예 (``x+1``) | 예 (``y+1``) | 5 | ``MISS (−4)``
+| 3 | ``(5, 4)`` | 5 | 10 | 예 (``x+1``) | 아니오 | 1 | ``MISS (−4)``
+| 4 | ``(6, 4)`` | 1 | 2 | 예 (``x+1``) | 예 (``y+1``) | 4 | ``MISS (−4)``
+| 5 | ``(7, 5)`` | 4 | 8 | 예 (``x+1``) | 아니오 | 0 | ``MISS (−4)``
+| 6 | ``(8, 5)`` | 0 | 0 | 예 (``x+1``) | 예 (``y+1``) | 3 | ``MISS (−4)``
+| 7 | ``(9, 6)`` | 3 | 6 | 종료 조건 일치 | — | — | **``HIT (+12)``**
+|===
+
+방문 셀은 총 **8개(``7 MISS + 1 HIT``)**이며, 전이 횟수 ``7``은 예산 상한 ``11``보다 작습니다. 나눗셈도, 부동소수점도, ``sqrt``도 단 한 번도 쓰지 않았습니다.
+
+=== C99 Bresenham 구현 발췌
+
+[source,c]
+----
+/* examples/slam_core.h 발췌: 명시적 단계 예산 + 경계 검사 Bresenham */
+static inline int32_t slam_abs_i32(int32_t v) {
+    return (v < 0) ? -v : v;
+}
+
+static inline int32_t slam_clamp_coord(int32_t v, uint16_t limit) {
+    if (limit == 0U) return 0;
+    if (v < 0) return 0;
+    if (v >= (int32_t)limit) return (int32_t)limit - 1;
+    return v;
+}
+
+static inline uint32_t slam_raycast_cell(SlamOccGrid *g,
+                                         int32_t x0, int32_t y0,
+                                         int32_t x1, int32_t y1,
+                                         uint8_t mark_hit) {
+    x0 = slam_clamp_coord(x0, g->width);
+    y0 = slam_clamp_coord(y0, g->height);
+    x1 = slam_clamp_coord(x1, g->width);
+    y1 = slam_clamp_coord(y1, g->height);
+    int32_t dx = slam_abs_i32(x1 - x0);
+    int32_t dy = slam_abs_i32(y1 - y0);
+    int32_t sx = (x0 < x1) ? 1 : -1;
+    int32_t sy = (y0 < y1) ? 1 : -1;
+    int32_t err = dx - dy;
+    uint32_t steps = 0U, budget = (uint32_t)(dx + dy) + 1U;
+    int32_t x = x0, y = y0;
+
+    while (steps < budget) {
+        if (x == x1 && y == y1) {
+            if (mark_hit) slam_grid_update_cell(g, x, y, SLAM_LO_HIT);
+            return steps + 1U;
+        }
+        slam_grid_update_cell(g, x, y, SLAM_LO_MISS);
+        int32_t e2 = 2 * err;
+        if (e2 > -dy) { err -= dy; x += sx; }
+        if (e2 < dx)  { err += dx; y += sy; }
+        ++steps;
+    }
+    return steps;
+}
+----
+
+=== 이 장의 핵심 요약
+
+* 로봇 셀 ``(x0, y0)``과 클램핑된 끝점 ``(x1, y1)`` 사이를 순수 정수 Bresenham으로 추적해 FPU 비용을 ``0``으로 유지합니다.
+* Lean 4로 ``grid_idx_in_bounds``, ``clampCoord_lt``, ``bresenham_step_budget``, ``endpoint_is_hit_interior_is_miss``를 증명했습니다.
+* 다음 <<slam-ch07-gpu-mapping,7장>>에서는 ``N = 36``개 빔의 레이캐스팅을 **SIMT GPU 워프**로 병렬화하면서 **실행 순서와 무관한 결정론적 리덕션**과 **비동기 펜스 동기화**를 증명합니다.

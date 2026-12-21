@@ -1,0 +1,204 @@
+[[slam-ch12-loop-gate]]
+== 다단계 오검출 루프 거부 게이트
+
+SLAM에서 **놓친 루프 클로저(false negative)**는 지도가 조금 찌그러지는 수준으로 끝나지만, **잘못 받아들인 루프 클로저(false positive)**는 전혀 다른 방을 하나로 포개 버려 **지도 전체를 복구 불가능하게 망가뜨립니다.** 11장의 NPU INT8 기술자 점수가 아무리 높아도, 같은 모양의 기둥이나 반복되는 사무실 문 앞에서는 지각적 혼동이 반드시 발생합니다. 이 장에서는 **다섯 개의 독립 관문(temporal · spatial · descriptor · inlier · residual)**을 직렬로 묶은 **오검출 루프 거부 게이트 FSM**을 설계하고, Lean 4로 ``accepted_loop_satisfies_all_gates``와 ``no_self_or_adjacent_loop``를 증명합니다.
+
+[[fig-slam-loop-closure-fsm]]
+.다단계 오검출 루프 거부 게이트 FSM — 5개 관문 모두 통과할 때만 포즈 그래프에 커밋
+image::slam-loop-closure-fsm.svg[키프레임 생성에서 NPU INT8 기술자 내적, 시간 및 공간 필터, CSM과 ICP 기하 게이트를 거쳐 포즈 그래프 커밋 또는 거부로 분기하는 FSM 다이어그램,width=96%,align=center]
+
+=== 다섯 개의 직렬 거부 관문
+
+각 관문은 계산 비용이 **싼 순서에서 비싼 순서로** 배치되어, 명백한 가짜 후보를 앞단에서 즉시 탈락시켜 14장의 CPU 예산을 아낍니다.
+
+[cols="0.7,1.4,1.6,2.3",options="header"]
+|===
+| 단계 | 관문 이름 | 통과 임계 조건 | 차단하는 대표 실패 모드
+| 1 | NPU 기술자 점수 | ``descScore ≥ 6,000`` | 완전히 다른 방·복도
+| 2 | 시간 간격 ``Δkf`` | ``curKf ≥ candKf + 10`` | 자기 자신(self) · 인접 키프레임 루프
+| 3 | 공간 반경 ``d²`` | ``distSq ≤ 1,500² mm²`` | 누적 드리프트 상한 초과 원거리 오인식
+| 4 | CSM 인라이어 비율 | ``inliers × 100 ≥ 60 × total`` | 대칭 복도의 국소 벽면만 우연히 겹침
+| 5 | ICP 평균 잔차 상한 | ``residualMm2 ≤ 14,400`` | 기둥·문틀 등 기하 형상 불일치(RMS ``≤ 120 mm``)
+|===
+
+[IMPORTANT]
+====
+**왜 인라이어 비율을 나눗셈 없이 ``inliers × 100 ≥ 60 × total``로 쓰는가?**
+정수 나눗셈은 절사 오차를 만들고 ``total = 0``일 때 0으로 나누기 위험을 낳습니다. 양변에 ``total``을 곱한 교차곱(cross-multiplication) 부등식은 나눗셈 명령어 없이 정확히 ``60%``를 판정하며, 추가로 ``total ≥ 12`` 조건을 함께 두어 빈 스캔의 **공허 참(vacuous pass: ``0 ≥ 0``)**까지 차단합니다.
+====
+
+=== 대표 오검출 시나리오와 관문별 차단 분석
+
+실제 실내 주행에서 자주 부딪히는 여섯 가지 상황을 각 관문에 통과시켜 봅니다.
+
+[cols="1.6,0.9,0.9,0.9,0.9,0.9,1.2",options="header"]
+|===
+| 시나리오 | 기술자 | ``Δkf≥10`` | ``d≤1.5m`` | 인라이어 ``≥60%`` | ``RMS≤120mm`` | 최종 판정
+| 자기 자신 비교 (``#24↔#24``) | 통과 | **차단** | 통과 | — | — | **REJECT**
+| 직전 인접 프레임 (``#24↔#21``) | 통과 | **차단** | 통과 | — | — | **REJECT**
+| 대칭 복도(3 m 떨어짐) | 통과 | 통과 | **차단** | — | — | **REJECT**
+| 같은 폭 다른 문틀 | 통과 | 통과 | 통과 | **차단(44%)** | — | **REJECT**
+| 동적 사람 지나감(가림) | 통과 | 통과 | 통과 | 통과(63%) | **차단(165mm)** | **REJECT**
+| 진짜 한 바퀴 복귀 | 통과 | 통과 | 통과 | 통과(86%) | 통과(38mm) | **ACCEPT**
+|===
+
+관문 중 **단 하나라도 실패하면** ``REJECT`` 상태로 즉시 빠지며, 기존 오도메트리와 지도는 단 1비트도 수정되지 않습니다. 거부 사유는 5비트 마스크(``DESC=1, TEMP=2, DIST=4, INLIER=8, RES=16``)로 4권 11c장의 24바이트 블랙박스 레코드 ``flags`` 필드에 남겨 사후 분석에 활용합니다.
+
+=== Lean 4 명세: 모든 관문 논리곱과 인접 루프 배제
+
+아래 명세는 ``LoopDecision`` 반환값이 ``accept``일 때 **다섯 개 관문이 빠짐없이 성립함**(``accepted_loop_satisfies_all_gates``)과, **자기 자신 또는 10프레임 미만 인접 키프레임은 절대 루프로 수락될 수 없음**(``no_self_or_adjacent_loop``)을 증명합니다.
+
+[source,lean]
+----
+-- Slam/LoopGate.lean
+namespace Nand2AI.Slam
+
+def minKfGap          : Nat := 10
+def maxLoopRadiusSqMm : Nat := 1500 * 1500   -- 2,250,000 mm^2
+def minDescScore      : Int := 6000
+def minInlierPct      : Nat := 60
+def minScanPts        : Nat := 12
+def maxLoopResMm2     : Nat := 120 * 120     -- 14,400 mm^2 (RMS ≤ 120 mm)
+
+structure LoopCandidate where
+  curKf       : Nat
+  candKf      : Nat
+  dxMm        : Int
+  dyMm        : Int
+  descScore   : Int
+  csmInliers  : Nat
+  totalPts    : Nat
+  residualMm2 : Nat
+  deriving DecidableEq, Repr
+
+/-- 다섯 개 직렬 관문의 명제 정의 (모두 정수 연산만 사용). -/
+def passTemporal (c : LoopCandidate) : Prop :=
+  c.curKf ≥ c.candKf + minKfGap
+
+def passSpatial (c : LoopCandidate) : Prop :=
+  (c.dxMm * c.dxMm + c.dyMm * c.dyMm).toNat ≤ maxLoopRadiusSqMm
+
+def passDescriptor (c : LoopCandidate) : Prop :=
+  c.descScore ≥ minDescScore
+
+def passInlierRatio (c : LoopCandidate) : Prop :=
+  c.totalPts ≥ minScanPts ∧ c.csmInliers * 100 ≥ minInlierPct * c.totalPts
+
+def passResidual (c : LoopCandidate) : Prop :=
+  c.residualMm2 ≤ maxLoopResMm2
+
+/-- 다섯 관문 전체 통과 술어. -/
+def allGatesPass (c : LoopCandidate) : Prop :=
+  passTemporal c ∧ passSpatial c ∧ passDescriptor c ∧
+  passInlierRatio c ∧ passResidual c
+
+/-- 계산 가능한 Boolean 판정 함수 (C99 구현과 1:1 대응). -/
+def checkLoopGate (c : LoopCandidate) : Bool :=
+  (c.curKf >= c.candKf + minKfGap) &&
+  ((c.dxMm * c.dxMm + c.dyMm * c.dyMm).toNat <= maxLoopRadiusSqMm) &&
+  (c.descScore >= minDescScore) &&
+  (c.totalPts >= minScanPts) &&
+  (c.csmInliers * 100 >= minInlierPct * c.totalPts) &&
+  (c.residualMm2 <= maxLoopResMm2)
+
+/-- 핵심 정리 1: 게이트가 true를 반환하면 5개 관문 명제가 모두 참이다. -/
+theorem accepted_loop_satisfies_all_gates (c : LoopCandidate)
+    (h : checkLoopGate c = true) : allGatesPass c := by
+  unfold checkLoopGate at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  rcases h with ⟨⟨⟨⟨⟨ht, hs⟩, hd⟩, hmin⟩, hinl⟩, hres⟩
+  exact ⟨ht, hs, hd, ⟨hmin, hinl⟩, hres⟩
+
+/-- 핵심 정리 2: 자기 자신 또는 Δkf < 10 인접 키프레임은 절대 수락되지 않는다. -/
+theorem no_self_or_adjacent_loop (c : LoopCandidate)
+    (hclose : c.curKf < c.candKf + minKfGap) :
+    checkLoopGate c = false := by
+  cases hres : checkLoopGate c with
+  | false => rfl
+  | true =>
+    have hall := accepted_loop_satisfies_all_gates c hres
+    have ht : c.curKf ≥ c.candKf + minKfGap := hall.1
+    omega
+
+/-- 특수 따름정리: 자기 루프(curKf = candKf)는 항상 거부된다. -/
+theorem no_self_loop (c : LoopCandidate) (hself : c.curKf = c.candKf) :
+    checkLoopGate c = false := by
+  apply no_self_or_adjacent_loop
+  unfold minKfGap
+  omega
+
+end Nand2AI.Slam
+----
+
+[NOTE]
+====
+**Boolean 결정 함수와 명제의 일치**: ``accepted_loop_satisfies_all_gates``는 ``Bool``을 반환하는 실행 코드(``checkLoopGate``)가 거짓으로 통과시킬 수 없다는 **건전성(soundness)** 정리입니다. 또한 ``dxMm {asterisk} dxMm + dyMm {asterisk} dyMm``은 정수 제곱합이므로 항상 비음수이고, C99에서는 32비트 오버플로를 막기 위해 **``int64_t``**로 승격해 계산합니다.
+====
+
+=== C99 게이트 함수와 사유 코드
+
+[source,c]
+----
+/* examples/slam_core.h — 5단계 오검출 루프 거부 게이트 */
+#define LOOP_REJ_NONE   0x00u
+#define LOOP_REJ_DESC   0x01u
+#define LOOP_REJ_TEMP   0x02u
+#define LOOP_REJ_DIST   0x04u
+#define LOOP_REJ_INLIER 0x08u
+#define LOOP_REJ_RES    0x10u
+
+static uint8_t slam_check_loop_gate(
+    uint16_t cur_kf, uint16_t cand_kf,
+    int32_t dx_mm, int32_t dy_mm,
+    int32_t desc_score,
+    uint16_t inliers, uint16_t total_pts,
+    uint32_t res_mm2) {
+  uint8_t flags = LOOP_REJ_NONE;
+  if (desc_score < 6000) flags |= LOOP_REJ_DESC;
+  if ((uint32_t)cur_kf < (uint32_t)cand_kf + 10u) flags |= LOOP_REJ_TEMP;
+  int64_t d2 = (int64_t)dx_mm * dx_mm + (int64_t)dy_mm * dy_mm;
+  if (d2 > 2250000LL) flags |= LOOP_REJ_DIST;
+  if (total_pts < 12u ||
+      (uint32_t)inliers * 100u < 60u * (uint32_t)total_pts) {
+    flags |= LOOP_REJ_INLIER;
+  }
+  if (res_mm2 > 14400u) flags |= LOOP_REJ_RES;
+  return flags; /* 0일 때만 포즈 그래프 에지로 커밋 */
+}
+----
+
+단순 조기 반환(early-exit) 대신 비트플래그를 누적하면, 호스트 테스트와 사후 리플레이(15장)에서 “왜 이 루프가 거부되었는가”를 단일 바이트로 정확히 진단할 수 있습니다. (단 실제 핫패스에서는 ``DESC``, ``TEMP``, ``DIST`` 실패 시 비싼 CSM/ICP 호출 자체를 생략하고 바로 반환합니다.)
+
+=== FSM 상태 전이와 블랙박스 진단 비트
+
+게이트 상태 기계의 모든 전이는 **결정론적 단방향 파이프라인**입니다. 각 상태에서 실패하면 절대 뒤로 되돌아가 재시도하지 않고 ``REJECT``로 내려가며, 거부 사유 코드를 기록한 뒤 다음 키프레임을 기다립니다.
+
+[cols="1.3,1.6,1.2,1.9",options="header"]
+|===
+| 현재 상태 | 조건 | 다음 상태 | 블랙박스 기록 플래그
+| ``IDLE`` | 새 키프레임 등록 | ``CHECK_DESC`` | ``—``
+| ``CHECK_DESC`` | ``descScore ≥ 6,000`` | ``CHECK_TS`` | 실패 시 ``LOOP_REJ_DESC`` (``0x01``)
+| ``CHECK_TS`` | ``Δkf ≥ 10`` · ``d² ≤ R²`` | ``CHECK_GEOM`` | ``TEMP`` (``0x02``) / ``DIST`` (``0x04``)
+| ``CHECK_GEOM`` | 인라이어 ``≥ 60%`` · ``res ≤ 14,400`` | ``COMMIT`` | ``INLIER`` (``0x08``) / ``RES`` (``0x10``)
+| ``COMMIT`` | 포즈 그래프 에지 삽입 | ``IDLE`` | ``accepted_cnt++``
+| ``REJECT`` | 지도 · 포즈 무변경 유지 | ``IDLE`` | ``rejected_cnt++``
+|===
+
+=== 임계값 튜닝의 보수적 트레이드오프
+
+임베디드 안전 시스템에서는 **정밀도(Precision, 오검출 0)**를 **재현율(Recall, 루프 탐지율)**보다 압도적으로 우선합니다.
+
+* ``minDescScore``를 낮추면(예: ``6,000 → 3,000``) 더 많은 후보가 들어오지만 CSM/ICP 호출 빈도가 늘어 14장 CPU 예산이 치솟습니다.
+* ``minInlierPct``를 낮추면(예: ``60% → 40%``) 가림이 있는 루프는 잡을 수 있어도 대칭 문틀 오검출 위험이 급증합니다.
+* ``maxLoopResMm2``를 줄이면(예: ``14,400 → 6,400``) 지도가 더 깔끔해지지만 큰 드리프트가 쌓인 진짜 루프를 놓칠 수 있습니다.
+
+[TIP]
+====
+**호스트 테스트 체크리스트**: ``test_slam_host.c``에서는 (1) ``cur_kf == cand_kf``(자기 루프), (2) ``cur_kf == cand_kf + 9``(경계값 실패), (3) ``cur_kf == cand_kf + 10``(경계값 통과), (4) ``total_pts == 0``(공허 참 차단), (5) ``inliers = 59, total_pts = 100``(59% 차단) vs ``60/100``(60% 통과) 다섯 경계를 반드시 단언(assert)합니다.
+====
+
+=== 3부를 마치며
+
+이로써 3부에서는 **9장 CSM(유계 전역 탐색)** → **10장 2D ICP(단조 잔차 미세 정렬)** → **11장 NPU INT8 기술자(``2·ε < Δ`` 후보 검색)** → **12장 5단계 루프 거부 게이트**까지, 프론트엔드 매칭과 루프 클로저 탐지의 전 과정을 완성했습니다.
+
+이제 4부(13~16장)에서는 검증된 루프 에지를 이용해 궤적 전체 드리프트를 펴는 **유계 2D 포즈 그래프 완화(13장)**, 50 Hz 제어 태스크를 절대 방해하지 않는 **실시간 스케줄링(14장)**, ``160×90`` HDMI 지도 뷰어와 블랙박스 리플레이(15장), 그리고 5부작 전체를 마감하는 **통합 검증 매트릭스(16장)**로 나아갑니다.

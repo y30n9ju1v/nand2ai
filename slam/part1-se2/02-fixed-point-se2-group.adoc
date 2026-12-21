@@ -1,0 +1,280 @@
+[[slam-ch02-se2-group]]
+== 고정소수점 ``SE(2)`` 변환군과 정수 삼각함수
+
+스캔 패킷의 각 빔 거리 ``r_k``는 로봇 몸체 좌표계(local frame)의 극좌표 ``(r_k, φ_k)``입니다. 이를 점유 격자 지도에 찍으려면 **로봇의 현재 자세 ``T_wr ∈ SE(2)``**를 이용해 월드 좌표계로 변환해야 합니다. 부동소수점 유닛(FPU)이 없는 ``RV32I`` 코어에서는 행렬곱이나 ``double``형 ``sin``/``cos`` 대신, 제4권 <<rob-ch07-odometry,7장>>에서 구축한 **0.1° 각도 단위와 1/1000 스케일 정수 ``TrigLUT``**를 그대로 확장합니다. 이 장에서는 ``wrapDeg10``, ``composePose``, ``inversePose``를 Lean 4로 정의하고 **항등원 법칙**과 **각도 정규화 경계**를 증명한 뒤, 실제 수치로 회전·평행이동 오차까지 추적합니다.
+
+=== 평면 강체 변환군 ``SE(2)``의 정수 표현
+
+연속 수학에서 평면 자세 latexmath:[T = (x, y, \theta) \in SE(2)]의 합성(``∘``)과 역원(``T⁻¹``)은 다음과 같습니다.
+
+[latexmath]
+++++
+T_1 \circ T_2 =
+\begin{pmatrix}
+x_1 + \cos\theta_1\,x_2 - \sin\theta_1\,y_2 \\
+y_1 + \sin\theta_1\,x_2 + \cos\theta_1\,y_2 \\
+\mathrm{wrap}(\theta_1 + \theta_2)
+\end{pmatrix},
+\qquad
+T^{-1} =
+\begin{pmatrix}
+-(\cos\theta\,x + \sin\theta\,y) \\
+\sin\theta\,x - \cos\theta\,y \\
+\mathrm{wrap}(-\theta)
+\end{pmatrix}
+++++
+
+``SLAM`` 전체에서 사용하는 고정소수점 단위계는 제4권 오도메트리와 100% 동일합니다.
+
+[cols="1.3,1.2,1.4,2.1",options="header"]
+|===
+| 물리량 | 정수 타입·단위 | 유효/대표 범위 | 비고
+
+| 위치 ``xMm, yMm`` | ``Int`` (``mm``) | ``±32,767 mm`` 이상 (``int32_t``) | 1 m = ``1000 mm``, 셀 100 mm
+| 각도 ``thetaD10`` | ``Int`` (``0.1°``) | ``[-1800, 1799]`` | ``-180.0°`` ~ ``+179.9°``
+| ``sin`` / ``cos`` | ``Int`` (``1/1000``) | ``[-1000, 1000]`` | ``trigScale = 1000``
+| 곱셈 중간값 | ``int64_t`` / ``Int`` | ``±2×10⁹`` 이내 안전 | ``32 m × 1000 = 3.2×10⁴``
+|===
+
+[IMPORTANT]
+====
+*32비트 곱셈 오버플로 여유*: 실내 지도 크기가 ``±10 m``(``±10,000 mm``)라면 ``cos * x``의 최댓값은 ``1000 × 10,000 = 10,000,000``으로 부호 있는 ``int32_t`` 상한(``2.14×10⁹``)의 **0.5%**에도 못 미칩니다. 다만 포즈 그래프나 큰 월드 좌표에 대비해 C99 구현에서는 ``(int64_t)``로 승격하거나 ``±100,000 mm`` 입력 상한을 검사합니다.
+====
+
+=== 사분면 대칭 ``TrigLUT`` 재사용
+
+제4권 <<rob-ch07-odometry,7장>>의 제1사분면(``0°``~``90°``) 룩업 테이블 ``cosQuadLUT``와 ``sinQuadLUT``를 그대로 가져와, 반열린 구간 **``[-1800, 1799]``**의 모든 각도로 확장합니다. 대칭 규칙만 적용하면 ROM 테이블을 키우지 않고도 4개 사분면 전체를 덮을 수 있습니다.
+
+* **``cos(-θ) = cos(θ)``**, **``cos(180° - θ) = -cos(θ)``**
+* **``sin(-θ) = -sin(θ)``**, **``sin(180° - θ) = sin(θ)``**
+
+[source,lean]
+----
+-- Slam/SE2.lean
+namespace Nand2AI.Slam
+
+def piD10 : Int := 1800
+def twoPiD10 : Int := 3600
+def trigScale : Int := 1000
+
+/-- 제4권 7장 TrigLUT와 동일한 우선순위 비교 탐색. -/
+def TrigLUT := List (Int × Int)
+
+def approxTrig (lut : TrigLUT) (thetaD10 : Int) : Int :=
+  match lut.find? (fun p => thetaD10 ≤ p.1) with
+  | some (_, v) => v
+  | none => (lut.getLast?.map Prod.snd).getD 0
+
+/-- 제4권 7장의 15° 간격 제1사분면 LUT(0°~90°). -/
+def cosQuadLUT : TrigLUT :=
+  [(0, 1000), (150, 966), (300, 866), (450, 707), (600, 500), (750, 259), (900, 0)]
+
+def sinQuadLUT : TrigLUT :=
+  [(0, 0), (150, 259), (300, 500), (450, 707), (600, 866), (750, 966), (900, 1000)]
+
+/-- 각도를 반열린 구간 [-1800, 1799] (0.1° 단위)로 정규화. -/
+def wrapDeg10 (a : Int) : Int :=
+  ((a + piD10) % twoPiD10) - piD10
+
+/-- 사분면 대칭 확장 cos (1/1000 스케일). -/
+def cos10 (a : Int) : Int :=
+  let w := wrapDeg10 a
+  let aa := if w < 0 then -w else w
+  if aa ≤ 900 then approxTrig cosQuadLUT aa
+  else -approxTrig cosQuadLUT (1800 - aa)
+
+/-- 사분면 대칭 확장 sin (1/1000 스케일). -/
+def sin10 (a : Int) : Int :=
+  let w := wrapDeg10 a
+  let sgn := if w < 0 then -1 else 1
+  let aa := if w < 0 then -w else w
+  if aa ≤ 900 then sgn * approxTrig sinQuadLUT aa
+  else sgn * approxTrig sinQuadLUT (1800 - aa)
+
+theorem cos10_zero : cos10 0 = 1000 := by decide
+theorem sin10_zero : sin10 0 = 0 := by decide
+
+end Nand2AI.Slam
+----
+
+=== ``Pose2D``, 합성, 역원 및 Lean 4 증명
+
+이제 ``Pose2D``와 ``identityPose``, ``composePose``, ``inversePose``를 정의하고, **``wrapDeg10_in_bounds``**와 **좌·우 항등원 정리(``compose_identity_left``, ``compose_identity_right``)**를 ``axiom``·``sorry`` 없이 증명합니다. 정규화된 자세(``inBounds : -1800 ≤ p.thetaD10 ∧ p.thetaD10 < 1800``)라면 항등원 합성이 값의 손실 없이 정확히 원본을 되돌립니다.
+
+[source,lean]
+----
+-- Slam/SE2.lean (계속)
+namespace Nand2AI.Slam
+
+/-- 평면 강체 자세 SE(2) 고정소수점 표현. -/
+structure Pose2D where
+  xMm      : Int
+  yMm      : Int
+  thetaD10 : Int
+  deriving DecidableEq, Repr
+
+def Pose2D.inBounds (p : Pose2D) : Prop :=
+  -1800 ≤ p.thetaD10 ∧ p.thetaD10 < 1800
+
+def identityPose : Pose2D := { xMm := 0, yMm := 0, thetaD10 := 0 }
+
+/-- 고정소수점 SE(2) 합성: T1 ∘ T2. -/
+def composePose (a b : Pose2D) : Pose2D :=
+  let c := cos10 a.thetaD10
+  let s := sin10 a.thetaD10
+  { xMm      := a.xMm + (c * b.xMm - s * b.yMm) / trigScale
+  , yMm      := a.yMm + (s * b.xMm + c * b.yMm) / trigScale
+  , thetaD10 := wrapDeg10 (a.thetaD10 + b.thetaD10) }
+
+/-- 고정소수점 SE(2) 역원: T⁻¹. -/
+def inversePose (a : Pose2D) : Pose2D :=
+  let c := cos10 a.thetaD10
+  let s := sin10 a.thetaD10
+  { xMm      := -(c * a.xMm + s * a.yMm) / trigScale
+  , yMm      := (s * a.xMm - c * a.yMm) / trigScale
+  , thetaD10 := wrapDeg10 (-a.thetaD10) }
+
+/-- 어떤 정수 각도를 넣어도 wrapDeg10의 결과는 항상 [-1800, 1799] 안이다. -/
+theorem wrapDeg10_in_bounds (a : Int) :
+    -1800 ≤ wrapDeg10 a ∧ wrapDeg10 a < 1800 := by
+  unfold wrapDeg10 piD10 twoPiD10
+  have hpos : (0 : Int) < 3600 := by decide
+  have hlo : 0 ≤ (a + 1800) % 3600 := Int.emod_nonneg (a + 1800) (by omega)
+  have hhi : (a + 1800) % 3600 < 3600 := Int.emod_lt_of_pos (a + 1800) hpos
+  omega
+
+/-- 이미 [-1800, 1799] 안에 있는 각도는 wrapDeg10을 통과해도 변하지 않는다. -/
+theorem wrapDeg10_id_of_bounds (a : Int) (hlo : -1800 ≤ a) (hhi : a < 1800) :
+    wrapDeg10 a = a := by
+  unfold wrapDeg10 piD10 twoPiD10
+  have hmod : (a + 1800) % 3600 = a + 1800 :=
+    Int.emod_eq_of_lt (by omega) (by omega)
+  omega
+
+/-- 합성 결과의 각도는 입력 범위와 무관하게 항상 정규화 경계 안이다. -/
+theorem composePose_theta_in_bounds (a b : Pose2D) :
+    (composePose a b).inBounds := by
+  unfold Pose2D.inBounds composePose
+  exact wrapDeg10_in_bounds (a.thetaD10 + b.thetaD10)
+
+/-- 좌 항등원: identity ∘ p = p (p의 각도가 정규화되어 있을 때). -/
+theorem compose_identity_left (p : Pose2D) (hb : p.inBounds) :
+    composePose identityPose p = p := by
+  rcases hb with ⟨hlo, hhi⟩
+  unfold composePose identityPose trigScale
+  rw [cos10_zero, sin10_zero]
+  have hx : (1000 * p.xMm - 0 * p.yMm) / 1000 = p.xMm := by
+    have : 1000 * p.xMm - 0 * p.yMm = p.xMm * 1000 := by omega
+    rw [this]; exact Int.mul_ediv_cancel p.xMm (by omega)
+  have hy : (0 * p.xMm + 1000 * p.yMm) / 1000 = p.yMm := by
+    have : 0 * p.xMm + 1000 * p.yMm = p.yMm * 1000 := by omega
+    rw [this]; exact Int.mul_ediv_cancel p.yMm (by omega)
+  have ht : wrapDeg10 (0 + p.thetaD10) = p.thetaD10 := by
+    rw [Int.zero_add]; exact wrapDeg10_id_of_bounds p.thetaD10 hlo hhi
+  simp only [Int.zero_add, hx, hy, ht]
+
+/-- 우 항등원: p ∘ identity = p (p의 각도가 정규화되어 있을 때). -/
+theorem compose_identity_right (p : Pose2D) (hb : p.inBounds) :
+    composePose p identityPose = p := by
+  rcases hb with ⟨hlo, hhi⟩
+  unfold composePose identityPose trigScale
+  have hx : (cos10 p.thetaD10 * 0 - sin10 p.thetaD10 * 0) / 1000 = 0 := by simp
+  have hy : (sin10 p.thetaD10 * 0 + cos10 p.thetaD10 * 0) / 1000 = 0 := by simp
+  have ht : wrapDeg10 (p.thetaD10 + 0) = p.thetaD10 := by
+    rw [Int.add_zero]; exact wrapDeg10_id_of_bounds p.thetaD10 hlo hhi
+  simp only [hx, hy, ht, Int.add_zero]
+
+end Nand2AI.Slam
+----
+
+=== 수치 트레이스: 회전·평행이동과 고정소수점 반올림 오차
+
+구체적인 숫자로 손계산을 따라가 봅시다. 로봇이 ``T₁ = (1000 mm, 500 mm, 30.0°)``에 있고, 상대 변위 ``T₂ = (400 mm, 200 mm, 60.0°)``만큼 이동한다고 가정합니다. ``cos10(300) = 866``, ``sin10(300) = 500``입니다.
+
+[cols="1.7,2.5,1.8",options="header"]
+|===
+| 연산 | 정수 분자 계산 (C99 0 방향 절삭) | 결과 ``(x, y, θ)``
+
+| ``T₁ ∘ T₂``
+| ``nx = 866×400 − 500×200 = 246,400`` +
+  ``ny = 500×400 + 866×200 = 373,200``
+| ``(1246, 873, 900)``
+
+| ``T₁⁻¹``
+| ``nx = −(866×1000 + 500×500) = −1,116,000`` +
+  ``ny = 500×1000 − 866×500 = 67,000``
+| ``(−1116, 67, −300)``
+
+| ``T₁ ∘ T₁⁻¹``
+| ``c² + s² = 866² + 500² = 999,956`` +
+  ``nx = −999,956``, ``ny = −499,978``
+| ``(1, 1, 0)``
+
+| ``T₁⁻¹ ∘ T₁``
+| ``c(−300) = 866, s(−300) = −500`` +
+  ``nx = 1,116,000``, ``ny = −67,000``
+| ``(0, 0, 0)``
+|===
+
+[NOTE]
+====
+*왜 ``T₁ ∘ T₁⁻¹``이 ``(0, 0, 0)``이 아니라 ``(1, 1, 0)``인가요?* ``866² + 500² = 999,956``이 정확한 ``1,000,000``보다 ``44`` 작기 때문에, C99 정수 나눗셈(0 방향 절삭)에서 ``−999,956 / 1000 = −999``가 되어 **``1 mm`` 반올림 잔차**가 남습니다. 이것이 실수 ``SE(2)`` 군과 고정소수점 근사 ``SE(2)``의 결정적 차이입니다. 따라서 Lean 4에서는 항등원 법칙은 **정확한 등식**으로, 역원 합성 ``T ∘ T⁻¹``은 실전 검증 시 **허용 오차 ``±2 mm``** 이내 계약으로 분리해 다룹니다.
+====
+
+또한 **빔 투영(beam projection)**도 같은 ``composePose``로 처리됩니다. 로봇이 ``T₁ = (1000, 500, 300)``에서 ``+30°`` 방향 거리 ``r = 2000 mm`` 반사를 얻으면, 로컬 끝점 ``(1732, 1000, 0)``을 ``T₁ ∘ T_local``에 넣어 월드 좌표 **``(1999 mm, 2232 mm)``**를 얻습니다.
+
+=== C99 구현 (``examples/slam_core.h`` 호환)
+
+C99의 ``%`` 연산자는 음수 피연산자에 대해 음수를 반환하므로, Lean 4의 유클리드 나머지 ``Int.emod``와 정확히 같아지도록 ``while`` 또는 이중 모듈로 보정을 넣어야 합니다.
+
+[source,c]
+----
+/* examples/slam_core.h 발췌: 고정소수점 SE(2) 핵심 연산 */
+typedef struct {
+    int32_t x_mm;
+    int32_t y_mm;
+    int32_t theta_d10;  /* [-1800, 1799], 0.1 deg */
+} SlamPose2D;
+
+static inline int32_t slam_wrap_deg10(int32_t a) {
+    int32_t m = (a + 1800) % 3600;
+    if (m < 0) m += 3600;
+    return m - 1800;
+}
+
+static inline int32_t slam_cos_d10(int32_t theta_d10); /* 4권 7장 LUT 대칭 */
+static inline int32_t slam_sin_d10(int32_t theta_d10); /* 4권 7장 LUT 대칭 */
+
+static inline SlamPose2D slam_pose_compose(SlamPose2D a, SlamPose2D b) {
+    int32_t c = slam_cos_d10(a.theta_d10);
+    int32_t s = slam_sin_d10(a.theta_d10);
+    int32_t nx = c * b.x_mm - s * b.y_mm;
+    int32_t ny = s * b.x_mm + c * b.y_mm;
+    SlamPose2D out = {
+        a.x_mm + (nx / 1000),
+        a.y_mm + (ny / 1000),
+        slam_wrap_deg10(a.theta_d10 + b.theta_d10)
+    };
+    return out;
+}
+
+static inline SlamPose2D slam_pose_inverse(SlamPose2D a) {
+    int32_t c = slam_cos_d10(a.theta_d10);
+    int32_t s = slam_sin_d10(a.theta_d10);
+    int32_t nx = -(c * a.x_mm + s * a.y_mm);
+    int32_t ny = s * a.x_mm - c * a.y_mm;
+    SlamPose2D out = {
+        nx / 1000,
+        ny / 1000,
+        slam_wrap_deg10(-a.theta_d10)
+    };
+    return out;
+}
+----
+
+=== 이 장의 핵심 요약
+
+* 제4권 7장의 ``cosQuadLUT``/``sinQuadLUT``를 사분면 대칭으로 확장해 FPU 없는 ``RV32I``에서 ``SE(2)`` 합성·역원·빔 투영을 수행합니다.
+* Lean 4로 ``wrapDeg10_in_bounds``, ``wrapDeg10_id_of_bounds``, ``compose_identity_left``, ``compose_identity_right``를 공리·미완 증명 없이 증명했습니다.
+* 수치 트레이스로 고정소수점 역원의 ``±1 mm`` 반올림 잔차를 확인해, 이후 3부 스캔 매칭의 허용 오차 설계 근거를 마련했습니다.
+* 다음 <<slam-ch03-scan-filter,3장>>에서는 실제 센서 스캔에 섞여 들어오는 이상치와 과도한 빔 개수를 걸러내는 **스캔 필터링·서브샘플링·신선도 가드**를 증명합니다.

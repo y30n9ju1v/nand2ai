@@ -1,7 +1,7 @@
 [[rob-ch12-capstone]]
-== 캡스톤: 2륜 자율 주행 로버 통합과 4부작 검증 매트릭스
+== 캡스톤: 2륜 자율 주행 로버 통합과 1~4권 검증 매트릭스
 
-드디어 NAND 게이트에서 시작한 4부작의 종착역입니다. 제1·2권(``hw-cpu/``·``hw-accel/``)의 ``RV32I``·GPU(HDMI)·NPU와 제3권(``sw/``)의 트랩·스케줄러·MPU·더블 버퍼·NPU 취소 위에, 제4권(``robotics/``)의 로봇 주변장치·PID·Fail-safe 상태 기계·``SE(2)`` 오도메트리·실시간 HUD·SIL 브리지를 한 덩어리로 묶습니다.
+NAND 게이트에서 시작한 제1~4권의 통합 지점입니다(이후 제5권 ``slam/``에서 2D 고정소수점 지도작성과 루프 클로저가 이어집니다). 제1·2권(``hw-cpu/``·``hw-accel/``)의 ``RV32I``·GPU(HDMI)·NPU와 제3권(``sw/``)의 트랩·스케줄러·MPU·더블 버퍼·NPU 취소 위에, 제4권(``robotics/``)의 로봇 주변장치·PID·Fail-safe 상태 기계·``SE(2)`` 오도메트리·실시간 HUD·SIL 브리지를 한 덩어리로 묶습니다.
 
 === 세 단계 통합 데모 시나리오
 
@@ -166,7 +166,7 @@ Normal run: pose=(2.43, -0.02, 0.31), dist_to_goal=0.08, state=RUNNING
 Fault run:  state=ESTOP, pwm=(0, 0), npu_in_doubt=True
 ----
 
-=== 4부작(``hw-cpu/`` + ``hw-accel/`` + ``sw/`` + ``robotics/``) 전권 통합 검증 매트릭스
+=== 1~4권(``hw-cpu/`` + ``hw-accel/`` + ``sw/`` + ``robotics/``) 통합 검증 매트릭스
 
 NAND 게이트에서 자율 주행 로버까지 세 권 전체가 무엇을 증명했고 무엇을 교차검증·TCB·범위 밖으로 남겼는지 한 표로 마감합니다.
 

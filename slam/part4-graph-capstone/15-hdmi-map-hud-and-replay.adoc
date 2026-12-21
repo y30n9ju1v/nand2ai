@@ -1,0 +1,225 @@
+[[slam-ch15-hdmi-map]]
+== HDMI 지도 HUD 뷰포트와 블랙박스 리플레이
+
+제4권 10장에서 확인했듯 제2권 GPU의 ``1280×720`` HDMI 출력에 **``scaleShift = 3``(8배 정수 확대)**을 적용하면 화면에 실제로 보이는 논리 뷰포트는 **``160×90``**입니다(``160×120`` 버퍼의 아래 30행은 잘림). 이 장에서는 그 **``160×90`` 가시 영역 안에 ``80×80`` 점유 격자 지도, 로버 화살표, 궤적, 초록색 루프 에지, 우측 사이드바 텔레메트리**를 단 1픽셀도 잘리지 않게 배치합니다. 더불어 모든 쓰기가 **``backBuf`` 전용**임을 증명하고, **제4권 11c장의 24바이트 ``CRC-16`` 블랙박스 로그**로 지도를 사후 리플레이하는 파이프라인을 완성합니다.
+
+[[fig-slam-hdmi-viewport]]
+.720p HDMI (scaleShift=3) 160×90 뷰포트 지도 HUD 레이아웃과 더블 버퍼 스왑 경로
+image::slam-hdmi-viewport.svg[160x90 뷰포트 내부에 (8,5) 위치의 80x80 점유 격자 지도와 (94,5) 위치의 58x80 텔레메트리 사이드바를 배치하고 backBuf에서 vsync를 거쳐 frontBuf로 스왑하는 구조도,width=96%,align=center]
+
+=== ``160×90`` 뷰포트 정확한 레이아웃
+
+전체 논리 화면 ``160×90``을 왼쪽 **지도 영역**과 오른쪽 **텔레메트리 사이드바** 두 사각형으로 분리해 6픽셀 여백을 둡니다.
+
+[cols="1.4,1.1,1.0,1.3,2.2",options="header"]
+|===
+| 레이어 | 좌표 ``(x, y)`` | 크기 ``(w×h)`` | 점유 범위 | 표시 내용
+| 지도 영역 (``mapRect``) | ``(8, 5)`` | ``80×80`` | ``x∈[8,87], y∈[5,84]`` | ``80×80`` 점유 격자(``1 px/cell``)
+| 로버·궤적 오버레이 | 지도 내부 | ``80×80`` | ``x∈[8,87], y∈[5,84]`` | 파란 궤적 · 초록 루프 에지 · 빨간 화살표
+| 사이드바 (``sideRect``) | ``(94, 5)`` | ``58×80`` | ``x∈[94,151], y∈[5,84]`` | 상태 배지 · ``KF`` · ``LOOP`` · ``DRIF`` · CPU 바
+| 안전 여백 | 좌·우·상·하 | ``≥ 5 px`` | ``x≤159, y≤89`` | 오버스캔 및 글리프 클리핑 방지
+|===
+
+점유 격자 **셀 ``(gx, gy)``**는 그대로 픽셀 좌표 **``(8 + gx, 5 + gy)``**에 1:1 매핑됩니다. ``80×80``이 ``1 px/cell``로 정사각형 그대로 들어가므로 1280×720 화면에서는 각 셀이 선명한 ``8×8`` 정사각형 픽셀 블록으로 확대되어 멀리서도 벽·기둥·루프 에지가 또렷하게 보입니다.
+
+[cols="1.2,1.2,2.6",options="header"]
+|===
+| 셀 / 오버레이 | RGB 색상 | 의미
+| ``lo ≥ 20`` (점유) | ``#0F172A`` | 벽·장애물 셀
+| ``-20 < lo < 20`` | ``#334155`` | 미탐색 셀
+| ``lo ≤ -20`` (자유) | ``#E2E8F0`` | 주행 가능 자유 공간
+| 키프레임 궤적 | ``#2563EB`` | 파란색 ``pose[i]`` 연결선
+| 수락된 루프 에지 | ``#16A34A`` | 초록색 루프 클로저 연결선
+| 현재 로버 위치 | ``#EF4444`` | 진행 방향을 가리키는 화살표 마커
+|===
+
+=== 더블 버퍼 격리: ``backBuf`` 전용 쓰기
+
+제3권 8장·제4권 10장의 메모리 맵을 그대로 계승합니다.
+
+* ``frontBuf`` (읽기 전용 HDMI 스캔아웃): ``0x00010000``–``0x0002FFFF`` (``128 KB``)
+* ``backBuf`` (쓰기 전용 렌더링 버퍼): ``0x00030000``–``0x0004FFFF`` (``128 KB``)
+* ``DISP_BACK_ADDR`` 레지스터: ``0x00054084`` (``vsync`` 경계에서만 포인터 스왑)
+
+``160×90`` 뷰포트가 사용하는 RGBA32 바이트 수는 ``160 × 90 × 4 = 57,600 B``(``56.25 KB``)로 ``128 KB`` 영역의 절반도 쓰지 않습니다. 렌더링 루틴은 절대 ``frontBuf`` 주소를 직접 참조하지 않고 오직 ``backBuf``에만 쓴 뒤 ``vsync``에서 원자적으로 스왑하므로, 지도가 리프레시되는 도중에도 화면이 위아래로 갈라지는 티어링(tearing)이 발생하지 않습니다.
+
+=== Lean 4 명세: 뷰포트 경계와 ``front``/``back`` 비간섭
+
+아래 명세는 **``map_pixel_in_viewport``**(모든 ``80×80`` 격자 픽셀과 사이드바 픽셀이 ``160×90`` 뷰포트 안에 엄격히 포함됨)와 **``writeBack_distinct_from_front``**(렌더링 쓰기 주소가 어떤 경우에도 ``frontBuf`` 범위와 겹치지 않음)를 ``axiom=0, sorry=0``으로 증명합니다.
+
+[source,lean]
+----
+-- Slam/HdmiMapHud.lean
+namespace Nand2AI.Slam
+
+def vpWidth  : Nat := 160
+def vpHeight : Nat := 90
+
+def mapOriginX : Nat := 8
+def mapOriginY : Nat := 5
+def mapSize    : Nat := 80
+
+def sideOriginX : Nat := 94
+def sideOriginY : Nat := 5
+def sideWidth   : Nat := 58
+def sideHeight  : Nat := 80
+
+def frontBufBase : Nat := 0x00010000
+def frontBufEnd  : Nat := 0x0002FFFF
+def backBufBase  : Nat := 0x00030000
+def backBufEnd   : Nat := 0x0004FFFF
+
+/-- 지도 셀 (gx, gy)를 160x90 뷰포트 픽셀 좌표로 변환한다. -/
+def mapCellToPixel (gx gy : Nat) : Nat × Nat :=
+  (mapOriginX + gx, mapOriginY + gy)
+
+/-- 핵심 정리 1: 유효한 80x80 지도 셀은 항상 160x90 뷰포트 안에 들어간다. -/
+theorem map_pixel_in_viewport (gx gy : Nat) (hx : gx < mapSize) (hy : gy < mapSize) :
+    (mapCellToPixel gx gy).1 < vpWidth ∧ (mapCellToPixel gx gy).2 < vpHeight := by
+  unfold mapCellToPixel mapOriginX mapOriginY mapSize vpWidth vpHeight at *
+  constructor <;> omega
+
+/-- 사이드바 내부 모든 픽셀도 160x90 안에 있고 지도 영역과 겹치지 않는다. -/
+theorem sidebar_in_viewport_and_disjoint (dx dy : Nat)
+    (hx : dx < sideWidth) (hy : dy < sideHeight) :
+    sideOriginX + dx < vpWidth ∧
+    sideOriginY + dy < vpHeight ∧
+    mapOriginX + mapSize ≤ sideOriginX + dx := by
+  unfold sideOriginX sideOriginY sideWidth sideHeight vpWidth vpHeight
+  unfold mapOriginX mapSize
+  omega
+
+/-- 더블 버퍼 상태: frontBuf와 backBuf의 기준 주소를 분리 보관한다. -/
+structure DoubleBufState where
+  frontAddr : Nat
+  backAddr  : Nat
+  deriving DecidableEq, Repr
+
+/-- 유효한 더블 버퍼 불변식: 두 영역은 정확히 서로 다른 128 KB 슬롯에 놓인다. -/
+def DoubleBufValid (s : DoubleBufState) : Prop :=
+  (s.frontAddr = frontBufBase ∧ s.backAddr = backBufBase) ∨
+  (s.frontAddr = backBufBase  ∧ s.backAddr = frontBufBase)
+
+/-- vsync 경계에서만 두 주소를 교환한다. -/
+def swapAtVsync (s : DoubleBufState) : DoubleBufState :=
+  { frontAddr := s.backAddr, backAddr := s.frontAddr }
+
+theorem swapAtVsync_preserves_valid (s : DoubleBufState) (hv : DoubleBufValid s) :
+    DoubleBufValid (swapAtVsync s) := by
+  rcases hv with ⟨hf, hb⟩ | ⟨hf, hb⟩
+  · right; exact ⟨hb, hf⟩
+  · left;  exact ⟨hb, hf⟩
+
+/-- backBuf 내 바이트 오프셋 (160*90*4 = 57600 B < 128 KB). -/
+def writeBackAddr (s : DoubleBufState) (px py : Nat) : Nat :=
+  s.backAddr + (py * vpWidth + px) * 4
+
+/-- 핵심 정리 2: 유효한 160x90 픽셀 쓰기 주소는 절대 frontBuf 구간과 겹치지 않는다. -/
+theorem writeBack_distinct_from_front (s : DoubleBufState) (px py : Nat)
+    (hv : DoubleBufValid s) (hx : px < vpWidth) (hy : py < vpHeight) :
+    writeBackAddr s px py < s.frontAddr ∨
+    writeBackAddr s px py ≥ s.frontAddr + 0x20000 := by
+  have hbound : (py * vpWidth + px) * 4 < 0x20000 := by
+    unfold vpWidth vpHeight at *
+    have hpy : py ≤ 89 := by omega
+    have hpx : px ≤ 159 := by omega
+    have hidx : py * 160 + px ≤ 89 * 160 + 159 := by
+      have : py * 160 ≤ 89 * 160 := Nat.mul_le_mul_right 160 hpy
+      omega
+    omega
+  unfold writeBackAddr
+  rcases hv with ⟨hf, hb⟩ | ⟨hf, hb⟩
+  · right
+    rw [hf, hb]
+    unfold frontBufBase backBufBase
+    omega
+  · left
+    rw [hf, hb]
+    unfold frontBufBase backBufBase
+    omega
+
+end Nand2AI.Slam
+----
+
+=== C99 ``backBuf`` 지도 렌더러 스니펫
+
+모든 렌더링 함수는 ``frontBuf``가 아니라 인자로 받은 ``backBuf`` 포인터만 참조하며, 픽셀 쓰기 전에 **뷰포트 경계 ``(px < 160 && py < 90)``**를 한 번 더 확인합니다.
+
+[source,c]
+----
+/* examples/slam_core.h — backBuf 전용 160x90 지도 픽셀 출력 */
+#define VP_W         160
+#define VP_H         90
+#define MAP_ORIGIN_X 8
+#define MAP_ORIGIN_Y 5
+
+static inline void vp_put_px(uint32_t *back_buf, int px, int py, uint32_t rgb) {
+  if (px < 0 || px >= VP_W || py < 0 || py >= VP_H) return;
+  back_buf[py * VP_W + px] = rgb;
+}
+
+static void slam_draw_occupancy_map(uint32_t *back_buf, const int8_t grid[80][80]) {
+  for (int gy = 0; gy < 80; gy++) {
+    for (int gx = 0; gx < 80; gx++) {
+      int8_t lo = grid[gy][gx];
+      uint32_t col = 0x334155u;         /* 미탐색 */
+      if (lo >= 20)       col = 0x0F172Au; /* 점유(벽·장애물) */
+      else if (lo <= -20) col = 0xE2E8F0u; /* 자유 공간 */
+      vp_put_px(back_buf, MAP_ORIGIN_X + gx, MAP_ORIGIN_Y + gy, col);
+    }
+  }
+}
+----
+
+``slam_draw_occupancy_map``은 ``6,400``픽셀만 쓰므로 ``RV32I``에서도 수백 마이크로초 안에 끝납니다. 그 위에 궤적 polyline(파랑), 12장에서 수락된 루프 에지(초록), 현재 로버 위치 화살표(빨강)를 순서대로 덮어 그린 뒤, 우측 사이드바 ``(94, 5)``–``(151, 84)``에 텔레메트리 텍스트와 CPU 막대를 채웁니다.
+
+=== 제4권 11c장 24B ``CRC-16`` 블랙박스 로그 사후 리플레이
+
+실시간 HDMI 뷰어는 “지금 로버가 어디 있는가”를 보여주지만, **사후 디버깅과 파라미터 튜닝**에는 동일한 주행을 다시 재생할 수 있는 **결정론적 리플레이(replay)**가 필수입니다. 4권 11c장에서 설계한 **24바이트 리틀 엔디안 ``CRC-16-CCITT`` 블랙박스 레코드**를 그대로 입력으로 삼습니다.
+
+[cols="1.2,1.1,2.7",options="header"]
+|===
+| 오프셋 | 필드 (4권 11c장) | 5권 SLAM 리플레이 활용
+| ``0..3`` | ``tick_ms`` (``u32``) | 단조 증가 검사 및 5 Hz 키프레임 샘플링 시각
+| ``4..9`` | ``x, y, yaw`` (``i16×3``) | 리플레이용 오도메트리 prior 포즈 복원
+| ``10..13`` | ``pwm_l, pwm_r`` (``i16×2``) | 슬립 의심 구간 · 정지 프레임 식별
+| ``14..15`` | ``mode, flags`` (``u8×2``) | ``DEGRADED``/``ESTOP`` 감축 및 루프 거부 코드 대조
+| ``16..19`` | ``lat_err, obs`` (``i16, u16``) | 장애물 최근접 거리 교차 확인
+| ``20..21`` | ``seq`` (``u16``) | 링 버퍼 덮어쓰기·드롭 구간 탐지
+| ``22..23`` | ``crc16`` (``u16``) | 손상(torn) 레코드 폐기(불일치 시 스킵)
+|===
+
+[source,c]
+----
+/* examples/slam_core.h — 11c 블랙박스 24B CRC-16 검증 리플레이어 */
+static uint16_t slam_crc16_ccitt(const uint8_t *buf, uint32_t len) {
+  uint16_t crc = 0xFFFFu;
+  for (uint32_t i = 0; i < len; i++) {
+    crc ^= (uint16_t)buf[i] << 8;
+    for (int b = 0; b < 8; b++) {
+      crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u) : (uint16_t)(crc << 1);
+    }
+  }
+  return crc;
+}
+
+static int slam_replay_record(
+    const uint8_t rec24[24], Pose2D *out_pose, uint8_t *out_mode) {
+  uint16_t expected = (uint16_t)rec24[22] | ((uint16_t)rec24[23] << 8);
+  if (slam_crc16_ccitt(rec24, 22) != expected) {
+    return 0; /* 손상 레코드 폐기 — 지도 오염 방지 */
+  }
+  out_pose->x_mm      = (int16_t)(rec24[4] | (rec24[5] << 8));
+  out_pose->y_mm      = (int16_t)(rec24[6] | (rec24[7] << 8));
+  out_pose->theta_d10 = (int16_t)(rec24[8] | (rec24[9] << 8));
+  *out_mode           = rec24[14];
+  return 1;
+}
+----
+
+리플레이 과정에서 ``CRC-16``이 일치하지 않는 레코드는 **단 한 건도 포즈 그래프나 점유 격자에 반영하지 않고 건너뜁니다.** 전원 순단으로 반쯤 써진 바이트가 들어와도 사후 분석 지도가 오염되지 않습니다.
+
+* **드롭 탐지**: 연속 레코드 사이 ``seq_cur != seq_prev + 1``이면 덮어쓰기로 빈 구간이 생겼음을 리플레이 로그에 표시하고, 해당 구간에서는 루프 클로저 대신 새 키프레임 재동기화를 수행합니다.
+* **비트 동일 재현**: 같은 블랙박스 파일과 같은 정수 ``slam_core.h`` 바이너리를 넣으면 호스트 PC와 ``RV32I``에서 **정확히 동일한 ``80×80`` 격자 해시(``CRC-16``)**가 나옵니다.
+
+이제 마지막 16장에서는 **``slam_core.h`` · ``slam_sim.py`` · ``viser_slam_demo.py``** 폐루프 실내 매핑 캡스톤을 하나로 묶고, **1권부터 5권까지(``hw-cpu/`` + ``hw-accel/`` + ``sw/`` + ``robotics/`` + ``slam/``) 전권 통합 검증 매트릭스**로 대장정을 마감합니다.

@@ -1,0 +1,224 @@
+[[slam-ch10-icp]]
+== 고정소수점 2D ICP 미세 정렬과 발산 거부
+
+9장의 CSM은 오도메트리 드리프트를 **``±50 mm`` · ``±1.5°`` 이내**로 좁히는 데 강하지만, 격자 셀 크기(``100 mm``)보다 더 미세한 오차는 없앨 수 없습니다. 그렇다고 부동소수점 SVD(특이값 분해)와 동적 KD-트리를 ``RV32I`` 베어메탈에 올릴 수도 없습니다. 이 장에서는 **정수 좌표 점-대-점(point-to-point) 최소 2D ICP**를 거리 게이트 ``maxDistMm``, 반복 상한 ``MAX_ICP_ITERS = 8``, 그리고 **잔차 악화·소수 인라이어 거부 규칙**으로 묶어 Lean 4와 C99로 구현합니다.
+
+=== CSM과 ICP의 역할 분담
+
+[cols="1.3,1.8,1.8,1.5",options="header"]
+|===
+| 항목 | 9장 정수 CSM | 10장 고정소수점 ICP | 결합 효과
+| 탐색 방식 | ``5×5×5 = 125`` 이산 격자 | 반복 최근접점 매칭 | 국소 최소 회피 + 정밀화
+| 출력 해상도 | ``100 mm`` · ``3.0°`` | ``1 mm`` · ``0.1°`` | 서브셀 정합 달성
+| 초기 오차 내성 | ``±200 mm`` · ``±6.0°`` | ``< 300 mm`` 대응 게이트 | CSM이 ICP 수렴권 진입
+| 실패 시 동작 | 동점은 prior 유지 | ``prevResidual`` 악화 시 거부 | 오도메트리 보호
+|===
+
+실시간 임베디드 SLAM에서 가장 위험한 실패 모드는 ICP가 **가짜 대응점을 끌어안고 포즈를 더 나쁜 곳으로 끌고 가는 발산(divergence)**입니다. 따라서 본 장의 핵심 원칙은 “수렴을 억지로 가정하지 않는다”입니다. **더 좋아질 때만 수락하고, 조금이라도 나빠지거나 대응점이 부족하면 직전 안전 포즈(또는 모션 prior)로 즉시 되돌립니다.**
+
+=== 대응점 거리 게이트와 정수 갱신식
+
+기준 스캔(또는 추출된 벽면 점군) ``Q = {q_j}``와 현재 포즈 ``p``로 변환된 소스 스캔 ``P(p) = {p ⊕ s_i}``가 주어집니다. 각 소스 점 ``p_i``에 대해 제곱 거리 ``d² = (p_i.x - q_j.x)² + (p_i.y - q_j.y)²``가 가장 작은 점 ``q_j``를 찾되, **``d² ≤ maxDistMm²``**(기본 ``maxDistMm = 300 mm``, 즉 ``d² ≤ 90,000``)를 만족하는 쌍만 인라이어 집합 ``I``에 넣습니다. ``sqrt``는 한 번도 호출하지 않습니다.
+
+유효 인라이어 수 ``|I|``가 최소 기준 ``MIN_ICP_INLIERS = 12`` 미만이면 정렬을 포기하고 직전 포즈를 반환합니다. 충분한 대응점이 확보되면 **병진 오프셋은 무게중심 차이의 정수 평균**, **회전 오프셋은 외적 평균을 근사한 소각(small-angle) 갱신**으로 계산합니다.
+
+[stem]
+++++
+\Delta x = \frac{1}{|I|}\sum_{(p,q)\in I}(q_x - p_x), \qquad
+\Delta y = \frac{1}{|I|}\sum_{(p,q)\in I}(q_y - p_y)
+++++
+
+[stem]
+++++
+\Delta\theta_{0.1^\circ} \approx \operatorname{clamp}\!\left(
+\frac{573 \cdot \sum_{(p,q)\in I} \bigl(\tilde{p}_x \tilde{q}_y - \tilde{p}_y \tilde{q}_x\bigr)}
+{\max\!\bigl(1, \sum_{(p,q)\in I}(\tilde{p}_x^2 + \tilde{p}_y^2)\bigr)},\;
+-60,\; 60\right)
+++++
+
+여기서 ``573 ≈ 1800 / π``(``1 rad``를 ``0.1°`` 단위로 환산한 상수)이며, ``p̃, q̃``는 각 무게중심을 뺀 상대 좌표(``mm``)입니다. **나눗셈 분모를 ``max(1, ·)``로 가드**해 0으로 나누기 트랩을 피하고, 회전 보정은 한 스텝당 ``±6.0°``로 클램프해 과도한 회전을 차단합니다.
+
+=== 잔차 수렴 손계산 추적표
+
+``MAX_ICP_ITERS = 8`` 제한 아래, 9장 CSM 결과(오차 약 ``dx=+42 mm, dy=-28 mm, dθ=+1.4°``)에서 출발한 전형적 수렴 사례와 벽면이 가려진(occlusion) 실패 사례를 비교합니다. 잔차 ``R``은 인라이어 **평균 제곱 거리** ``(1/|I|) ∑ d²`` [``mm²``]입니다.
+
+[cols="0.8,1.0,1.2,1.2,1.2,1.4",options="header"]
+|===
+| 반복 ``k`` | 인라이어 ``{vbar}I{vbar}`` | 직전 잔차 ``R_{k-1}`` | 후보 잔차 ``R_k`` | 보정 ``(Δx, Δy, Δθ)`` | 결정
+| 0 (CSM) | ``30`` | ``—`` | ``3,840`` | 초기 포즈 | 기준 잔차 설정
+| 1 | ``31`` | ``3,840`` | ``1,620`` | ``(+26, -17, +8)`` | **수락** (``1620 < 3840``)
+| 2 | ``32`` | ``1,620`` | ``790`` | ``(+11, -8, +4)`` | **수락** (``790 < 1620``)
+| 3 | ``32`` | ``790`` | ``460`` | ``(+4, -2, +2)`` | **수락** (``460 < 790``)
+| 4 | ``32`` | ``460`` | ``455`` | ``(+1, 0, 0)`` | **수락** (미세 수렴)
+| 5 | ``32`` | ``455`` | ``468`` | ``(0, -1, 0)`` | **거부·종료** (악화!)
+|===
+
+반복 ``5``에서 후보 잔차가 ``468 ≥ 455``로 소폭 커지자 **즉시 반복 4의 포즈(``R = 455 mm²``, RMS 약 ``21.3 mm``)를 유지하고 조기 종료**합니다. 반대로 가림이 심해 인라이어가 ``|I| = 8 < 12``로 떨어지는 프레임에서는 첫 스텝에서 곧장 거부하고 **9장 CSM 또는 오도메트리 모션 prior로 폴백**합니다.
+
+=== Lean 4 명세: 단조 수락 · 반복 상한 · 소수 인라이어 거부
+
+아래 Lean 4 명세는 세 가지 핵심 보장을 증명합니다.
+
+1. **``acceptIfBetter_monotone``**: 수락된 잔차는 절대 직전 잔차보다 나빠지지 않습니다.
+2. **``icp_iter_bounded``**: 어떤 입력이 들어와도 실제 수행 반복 수는 ``MAX_ICP_ITERS = 8``을 넘지 않으며, 잔차는 초기 ``prior`` 잔차 이하로 유지됩니다.
+3. **``reject_on_small_inliers``**: 인라이어 수가 ``minInliers = 12`` 미만이면 후보 포즈는 무조건 거부되고 ``fallback`` 포즈가 그대로 반환됩니다.
+
+[source,lean]
+----
+-- Slam/Icp.lean
+namespace Nand2AI.Slam
+
+def maxIcpIters   : Nat := 8
+def maxDistMm     : Int := 300
+def minIcpInliers : Nat := 12
+
+structure IcpPose where
+  xMm      : Int
+  yMm      : Int
+  thetaD10 : Int
+  deriving DecidableEq, Repr
+
+structure IcpState where
+  pose     : IcpPose
+  residual : Nat   -- 평균 제곱 잔차 [mm^2]
+  iters    : Nat   -- 수행된 반복 횟수
+  accepted : Bool  -- 최소 1회 개선 수락 여부
+  deriving DecidableEq, Repr
+
+/-- 대응점 거리 게이트 술어: 제곱근 없이 d² ≤ maxDistMm² 검사. -/
+def inDistGate (dx dy : Int) : Prop :=
+  dx * dx + dy * dy ≤ maxDistMm * maxDistMm
+
+/-- 잔차가 엄격히 작고 인라이어가 충분할 때만 후보 상태를 수락한다. -/
+def acceptIfBetter (cur : IcpState) (candPose : IcpPose)
+    (candRes : Nat) (inliers : Nat) : IcpState :=
+  if inliers ≥ minIcpInliers ∧ candRes < cur.residual ∧ cur.iters < maxIcpIters then
+    { pose := candPose, residual := candRes, iters := cur.iters + 1, accepted := true }
+  else
+    cur
+
+/-- 핵심 정리 1: 한 스텝의 수락/거부 결과는 항상 잔차가 단조 비증가한다. -/
+theorem acceptIfBetter_monotone (cur : IcpState) (candPose : IcpPose)
+    (candRes : Nat) (inliers : Nat) :
+    (acceptIfBetter cur candPose candRes inliers).residual ≤ cur.residual := by
+  unfold acceptIfBetter
+  split <;> omega
+
+/-- 핵심 정리 2: 인라이어가 minIcpInliers 미만이면 후보를 무조건 거부한다. -/
+theorem reject_on_small_inliers (cur : IcpState) (candPose : IcpPose)
+    (candRes : Nat) (inliers : Nat) (hsmall : inliers < minIcpInliers) :
+    acceptIfBetter cur candPose candRes inliers = cur := by
+  unfold acceptIfBetter
+  have hnot : ¬ (inliers ≥ minIcpInliers ∧ candRes < cur.residual ∧
+      cur.iters < maxIcpIters) := by omega
+  simp [hnot]
+
+/-- 반복 상한을 넘지 않는 스텝 보존 정리. -/
+theorem acceptIfBetter_iter_le (cur : IcpState) (candPose : IcpPose)
+    (candRes : Nat) (inliers : Nat) (hb : cur.iters ≤ maxIcpIters) :
+    (acceptIfBetter cur candPose candRes inliers).iters ≤ maxIcpIters := by
+  unfold acceptIfBetter
+  split <;> omega
+
+/-- 유계 후보 시퀀스에 대해 ICP 루프를 fold로 실행한다. -/
+def runIcpSteps (cur : IcpState) : List (IcpPose × Nat × Nat) → IcpState
+  | []                        => cur
+  | (p, r, inl) :: rest       =>
+    runIcpSteps (acceptIfBetter cur p r inl) rest
+
+/-- 핵심 정리 3: 임의 길이의 후보 시퀀스에서도 반복 횟수는 8 이하이고
+    최종 잔차는 초기(prior/CSM) 잔차 이하이다. -/
+theorem icp_iter_bounded (cur : IcpState) (steps : List (IcpPose × Nat × Nat))
+    (hb : cur.iters ≤ maxIcpIters) :
+    (runIcpSteps cur steps).iters ≤ maxIcpIters ∧
+    (runIcpSteps cur steps).residual ≤ cur.residual := by
+  induction steps generalizing cur with
+  | nil =>
+    exact ⟨hb, by omega⟩
+  | cons s rest ih =>
+    rcases s with ⟨p, r, inl⟩
+    have hiter := acceptIfBetter_iter_le cur p r inl hb
+    have hres  := acceptIfBetter_monotone cur p r inl
+    rcases ih (acceptIfBetter cur p r inl) hiter with ⟨hiter2, hres2⟩
+    exact ⟨hiter2, by omega⟩
+
+end Nand2AI.Slam
+----
+
+[IMPORTANT]
+====
+``acceptIfBetter``는 **반복 수 상한을 ``cur.iters < maxIcpIters``로 직접 가드**하고 ``candRes < cur.residual``의 엄격 부등식을 요구합니다. 덕분에 부동소수점 반올림 진동이나 동일한 두 포즈 사이를 영원히 오가는 무한 루프가 구조적으로 불가능합니다.
+====
+
+=== C99 폴백 구조와 호스트 검증 포인트
+
+``examples/slam_core.h``의 ``slam_icp_refine``은 반복마다 (1) 현재 포즈로 대응점을 모으고 (2) ``inliers < MIN_ICP_INLIERS``면 즉시 종료하며 (3) 후보 포즈의 실제 잔차 ``cand_res``를 재평가한 뒤 (4) ``cand_res < cur_res``일 때만 갱신합니다.
+
+[source,c]
+----
+/* examples/slam_core.h — 유계 2D 정수 ICP 발산 거부 루프 */
+#define MAX_ICP_ITERS    8
+#define MAX_ICP_DIST_MM  300
+#define MIN_ICP_INLIERS  12
+
+typedef struct {
+  Pose2D   pose;
+  uint32_t residual_mm2;
+  uint16_t inliers;
+  uint8_t  iters;
+  uint8_t  improved;
+} IcpResult;
+
+static IcpResult slam_icp_refine(
+    const ScanPointMm *src, uint16_t n_src,
+    const ScanPointMm *ref, uint16_t n_ref,
+    Pose2D prior) {
+  IcpResult cur = { prior, 0, 0, 0, 0 };
+  if (!icp_eval_residual(src, n_src, ref, n_ref, prior,
+                         &cur.residual_mm2, &cur.inliers) ||
+      cur.inliers < MIN_ICP_INLIERS) {
+    return cur; /* 모션 prior 유지 */
+  }
+  for (int it = 0; it < MAX_ICP_ITERS; it++) {
+    Pose2D cand;
+    uint16_t inl = 0;
+    if (!icp_propose_step(src, n_src, ref, n_ref, cur.pose, &cand, &inl)) break;
+    if (inl < MIN_ICP_INLIERS) break;
+    uint32_t cand_res = 0;
+    uint16_t cand_inl = 0;
+    if (!icp_eval_residual(src, n_src, ref, n_ref, cand, &cand_res, &cand_inl)) break;
+    if (cand_inl < MIN_ICP_INLIERS || cand_res >= cur.residual_mm2) break;
+    cur.pose = cand;
+    cur.residual_mm2 = cand_res;
+    cur.inliers = cand_inl;
+    cur.iters = (uint8_t)(it + 1);
+    cur.improved = 1;
+  }
+  return cur;
+}
+----
+
+=== 호스트 단위 테스트가 확인할 경계 조건
+
+* **정상 수렴**: ``(+40 mm, -30 mm, +1.5°)`` 초기 오차를 주입했을 때 잔차가 단조 감소하고 최종 오차가 ``< 15 mm``로 수렴하는지 확인합니다.
+* **가림/소수 인라이어**: ``ref`` 점군에서 대부분을 제거해 인라이어를 ``6``개로 낮추면 ``improved == 0``이고 반환 포즈가 ``prior``와 비트 단위로 동일한지 검증합니다.
+* **반복 상한**: 어떤 입력에서도 ``result.iters <= MAX_ICP_ITERS``(8)임을 확인합니다.
+* **잔차 악화 거부**: 의도적으로 대칭 벽면에 노이즈 점을 끼워 넣어 ``cand_res``가 직전 값보다 커지도록 만들었을 때, 직전 포즈가 정확히 유지되고 루프가 즉시 빠져나오는지 확인합니다.
+
+=== 구현상 자주 만나는 함정과 방어 규칙
+
+[cols="1.5,1.8,2.7",options="header"]
+|===
+| 함정 | 증상 | 본 장의 방어 규칙
+| 제곱 거리 오버플로 | ``dx{asterisk}dx``가 32비트 초과 | 좌표 범위를 ``±8,000 mm``로 클램프하고 ``int64_t`` 누적 사용
+| ``sqrt`` 호출 혼입 | ``RV32I`` 소프트 플로트 폭증 | 게이트와 잔차를 모두 **제곱 거리(``mm²``)**로 비교
+| 공허 평균(0 나눗셈) | ``inliers == 0`` 트랩 | ``MIN_ICP_INLIERS = 12`` 선제 검사 및 분모 ``max(1, ·)``
+| 소각 근사 과보정 | ``dθ``가 ``±30°``로 튐 | 스텝당 ``clamp(dθ, -60, +60)`` (``±6.0°``) 강제
+|===
+
+[TIP]
+====
+**점-대-점 대 점-대-선(point-to-line) ICP**: 긴 복도에서 주행 방향 평행 벽만 보이면 점-대-점 ICP가 종방향으로 천천히 미끄러질 수 있습니다. 제5권은 법선 추정 오차와 부동소수점 부담을 피하기 위해 점-대-점을 택했지만, **9장 CSM의 점유 격자 점수**가 종방향 모서리 일치를 선제적으로 잡아 주는 이중 방어 구조를 취합니다.
+====
+
+9장과 10장으로 연속된 두 스캔 사이의 **국소 정합(front-end scan matching)**이 끝났습니다. 하지만 국소 정합이 아무리 정밀해도 한 바퀴 크게 돌고 오면 오차가 조금씩 쌓입니다. 11장에서는 제2권의 **INT8 NPU**를 이용해 과거 키프레임 전체에서 “여기 전에 와 본 곳 아닌가?”를 빠르게 찾아내는 **루프 클로저 기술자(descriptor)**를 설계합니다.

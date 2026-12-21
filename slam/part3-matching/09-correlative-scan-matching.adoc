@@ -1,0 +1,225 @@
+[[slam-ch09-csm]]
+== 정수 상관 스캔 매칭(CSM)과 GPU 병렬 채점
+
+2부에서 우리는 **``80×80`` 점유 격자(셀 크기 ``100 mm``)** 위에 로그-오즈를 누적하고, 정수 Bresenham 레이캐스팅과 더블 버퍼 스냅샷까지 검증했습니다. 하지만 4권 7장의 바퀴 오도메트리(``SE(2)``)는 바퀴 슬립이나 작은 단차 때문에 매 스캔마다 수 센티미터, 수 도씩 드리프트합니다. 드리프트를 그대로 지도에 찍으면 벽이 이중으로 번지고 복도가 휘어집니다. 이 장에서는 **FPU 없이 정수 연산만으로 동작하는 상관 스캔 매칭(Correlative Scan Matching, CSM)**을 유계 탐색 창 위에 설계하고, **125개 후보 포즈의 병렬 채점을 제2권 2부의 SIMT GPU로 오프로드**한 뒤, Lean 4로 ``argmax`` 최적성과 탐색 창 경계 보존을 증명합니다.
+
+=== 왜 유계 정수 CSM이 첫 번째 매칭 계층인가
+
+스캔 매칭 알고리즘은 크게 **전역/국소 격자 탐색(CSM)**과 **연속 미세 정렬(ICP)**로 나뉩니다. ICP는 초기 포즈가 이미 참값에 가까울 때는 정밀하지만, 오도메트리가 ``200 mm``나 ``5°``쯤 어긋나면 엉뚱한 벽에 대응점을 잡아 국소 최소(local minimum)에 갇힙니다. 반대로 CSM은 **오도메트리 예측 포즈 주변의 이산 격자를 전수 조사**하므로 초기 오차에 둔감하고, 점유 격자 배열을 그대로 조회 테이블(LUT)로 써서 미분·역행렬·부동소수점이 전혀 필요 없습니다.
+
+탐색 창은 실시간 예산(14장)과 오도메트리 최대 단일 스텝 오차(1부 4장)를 기준으로 고정합니다.
+
+[cols="1.2,1.6,1.0,2.2",options="header"]
+|===
+| 축 | 탐색 집합 | 후보 수 | 물리 범위 및 설계 근거
+| ``Δx`` (셀) | ``{-2, -1, 0, 1, 2}`` | ``5`` | ``±200 mm`` (셀 ``100 mm`` 기준)
+| ``Δy`` (셀) | ``{-2, -1, 0, 1, 2}`` | ``5`` | ``±200 mm`` (셀 ``100 mm`` 기준)
+| ``Δθ`` (``0.1°``) | ``{-60, -30, 0, 30, 60}`` | ``5`` | ``±6.0°``, 간격 ``3.0°``
+| 전체 곱집합 | ``Δx × Δy × Δθ`` | **``125``** | ``5 × 5 × 5 = 125`` 고정 평가 수
+|===
+
+후보 수가 **``125``개로 컴파일 타임 상수**라는 점이 임베디드 SLAM에서 결정적입니다. 최악 실행시간(WCET)이 데이터 분포에 따라 흔들리지 않으므로, 14장의 고정 우선순위 응답시간 분석(RTA)에 그대로 숫자로 넣을 수 있습니다.
+
+=== 후보 점수 함수와 손계산 예제
+
+후보 오프셋 ``c = (Δx, Δy, Δθ)``에 대해 예측 포즈 ``p₀ = (x₀, y₀, θ₀)``를 이동시킨 후보 포즈를 ``p_c = (x₀ + Δx·100, y₀ + Δy·100, wrap(θ₀ + Δθ))``라 합니다. 필터링된 스캔 점 ``M``개(예: ``M = 36``)를 ``p_c``로 월드 좌표계에 투영해 셀 ``(gx, gy)``를 얻고, 점유 격자 ``grid[gy][gx]``의 로그-오즈 값과 유효 범위를 합산합니다.
+
+[stem]
+++++
+S(c) = \sum_{k=0}^{M-1} \operatorname{hitScore}(gx_k(c), gy_k(c))
+++++
+
+격자 경계 안 ``(0 ≤ gx < 80, 0 ≤ gy < 80)``에서 로그-오즈 ``lo ≥ 20``이면 점유 일치(``+10``점, 인라이어 +1), ``-20 < lo < 20``이면 미탐색(``+1``점), ``lo ≤ -20``이면 자유 공간 충돌(``-4``점)을 부여합니다. 격자 바깥 점은 ``0``점으로 무시해 메모리 초과 접근을 원천 차단합니다.
+
+아래 표는 복도 벽이 실제로 ``(+1, 0, +30)``만큼 어긋나 있을 때 ``M = 36`` 스캔 점에 대한 대표 후보 점수(가상 측정 예제)입니다.
+
+[cols="1.3,1.0,1.0,1.0,1.1,1.5",options="header"]
+|===
+| 후보 ``(Δx, Δy, Δθ)`` | 점유 일치 | 자유 충돌 | 미탐색 | 총점 ``S(c)`` | 판정
+| ``(0, 0, 0)`` (prior) | ``14`` | ``18`` | ``4`` | ``72`` | 드리프트로 불일치
+| ``(+1, 0, 0)`` | ``21`` | ``11`` | ``4`` | ``170`` | 위치 맞으나 회전 오차
+| ``(0, 0, +30)`` | ``19`` | ``13`` | ``4`` | ``142`` | 회전 맞으나 병진 오차
+| ``(+1, 0, +30)`` | **``30``** | **``2``** | **``4``** | **``296``** | **``argmax`` 선택**
+| ``(+2, +1, +60)`` | ``9`` | ``23`` | ``4`` | ``2`` | 과보정
+|===
+
+동점이 발생하면 **오도메트리 예측에 가장 가까운 후보**(또는 더 작은 후보 인덱스)를 우선 유지해 불필요한 점프를 억제합니다.
+
+=== 제2권 SIMT GPU 병렬 후보 채점
+
+``125``개 후보는 **서로 완전히 독립**이며, 모두 동일한 읽기 전용 스냅샷 지도(2부 8장)와 동일한 스캔 배열을 읽습니다. 따라서 제2권 2부의 **32-레인 SIMT 워프**에 그대로 매핑하기 이상적입니다.
+
+[cols="1.3,1.1,1.1,2.5",options="header"]
+|===
+| 워프 ID | 레인 범위 | 활성 마스크 | 담당 후보 인덱스 ``cid``
+| 워프 ``0`` | ``0..31`` | ``0xFFFFFFFF`` | ``0..31`` (32개 활성)
+| 워프 ``1`` | ``0..31`` | ``0xFFFFFFFF`` | ``32..63`` (32개 활성)
+| 워프 ``2`` | ``0..31`` | ``0xFFFFFFFF`` | ``64..95`` (32개 활성)
+| 워프 ``3`` | ``0..31`` | ``0x1FFFFFFF`` | ``96..124`` (상위 3레인 비활성)
+|===
+
+워프 ``3``의 상위 3개 레인(``29, 30, 31``)은 하드웨어 활성 마스크로 꺼집니다. 제2권 2부에서 증명한 **마스크 무간섭 정리** 덕분에 비활성 레인은 점수 버퍼 ``score[125]`` 바깥을 건드리지 않습니다. CPU에서 순차 실행하면 ``125 × 36 = 4,500``회의 좌표 변환과 격자 조회가 필요하지만, 4개 워프 병렬 채점은 이론상 ``4 × 36 = 144`` 스텝 분량의 메모리 조회로 줄고, CPU는 마지막 ``125``회 ``argmax`` 축약만 수행합니다.
+
+=== Lean 4 명세: ``argmax`` 최적성과 탐색 창 경계
+
+아래 명세는 **``csm_within_search_window``**(반환된 후보의 모든 오프셋이 정해진 창 안에 머무름)와 **``argmax_ge_all``**(선형 축약이 모든 후보 점수 이상을 달성함) 두 핵심 정리를 ``axiom=0, sorry=0``으로 증명합니다.
+
+[source,lean]
+----
+-- Slam/Csm.lean
+namespace Nand2AI.Slam
+
+structure CsmCandidate where
+  dxCells   : Int
+  dyCells   : Int
+  dthetaD10 : Int
+  score     : Int
+  inliers   : Nat
+  deriving DecidableEq, Repr
+
+/-- CSM 탐색 창 불변식: Δx, Δy ∈ [-2, 2], Δθ ∈ [-60, 60]. -/
+def InSearchWindow (c : CsmCandidate) : Prop :=
+  (-2 ≤ c.dxCells ∧ c.dxCells ≤ 2) ∧
+  (-2 ≤ c.dyCells ∧ c.dyCells ≤ 2) ∧
+  (-60 ≤ c.dthetaD10 ∧ c.dthetaD10 ≤ 60)
+
+/-- 점수가 엄격히 클 때만 교체하는 선택기 (동점은 기존 후보 유지). -/
+def pickBetter (best cand : CsmCandidate) : CsmCandidate :=
+  if cand.score > best.score then cand else best
+
+theorem pickBetter_ge_left (best cand : CsmCandidate) :
+    (pickBetter best cand).score ≥ best.score := by
+  unfold pickBetter
+  split <;> omega
+
+theorem pickBetter_ge_right (best cand : CsmCandidate) :
+    (pickBetter best cand).score ≥ cand.score := by
+  unfold pickBetter
+  split <;> omega
+
+theorem pickBetter_preserves_window (best cand : CsmCandidate)
+    (hb : InSearchWindow best) (hc : InSearchWindow cand) :
+    InSearchWindow (pickBetter best cand) := by
+  unfold pickBetter
+  split
+  · exact hc
+  · exact hb
+
+/-- 후보 리스트 전체에 대해 선형 argmax 축약을 수행한다. -/
+def argmaxCand (best : CsmCandidate) : List CsmCandidate → CsmCandidate
+  | []      => best
+  | c :: cs => argmaxCand (pickBetter best c) cs
+
+/-- 축약 결과는 초기 best보다 점수가 절대 낮아지지 않는다. -/
+theorem argmax_ge_init (best : CsmCandidate) (cs : List CsmCandidate) :
+    (argmaxCand best cs).score ≥ best.score := by
+  induction cs generalizing best with
+  | nil => omega
+  | cons c rest ih =>
+    have h1 := pickBetter_ge_left best c
+    have h2 := ih (pickBetter best c)
+    omega
+
+/-- 핵심 정리 1: argmax 결과의 점수는 초기 후보 및 리스트 모든 원소 이상이다. -/
+theorem argmax_ge_all (best : CsmCandidate) (cs : List CsmCandidate) :
+    (argmaxCand best cs).score ≥ best.score ∧
+    ∀ x ∈ cs, (argmaxCand best cs).score ≥ x.score := by
+  induction cs generalizing best with
+  | nil =>
+    constructor
+    · omega
+    · intro x hx
+      cases hx
+  | cons c rest ih =>
+    have hleft  := pickBetter_ge_left best c
+    have hright := pickBetter_ge_right best c
+    rcases ih (pickBetter best c) with ⟨hinit, hrest⟩
+    constructor
+    · omega
+    · intro x hx
+      cases hx with
+      | head => omega
+      | tail _ hmem => exact hrest x hmem
+
+/-- 핵심 정리 2: 초기값과 모든 후보가 탐색 창 안에 있으면 결과도 창 안에 있다. -/
+theorem csm_within_search_window (best : CsmCandidate) (cs : List CsmCandidate)
+    (hb : InSearchWindow best) (hall : ∀ x ∈ cs, InSearchWindow x) :
+    InSearchWindow (argmaxCand best cs) := by
+  induction cs generalizing best with
+  | nil => exact hb
+  | cons c rest ih =>
+    have hc : InSearchWindow c := hall c (List.Mem.head rest)
+    have hrest : ∀ x ∈ rest, InSearchWindow x :=
+      fun x hx => hall x (List.Mem.tail c hx)
+    exact ih (pickBetter best c) (pickBetter_preserves_window best c hb hc) hrest
+
+end Nand2AI.Slam
+----
+
+=== C99 정수 CSM 구현 스니펫
+
+호스트 테스트(``examples/slam_core.h``)와 베어메탈 ``RV32I``가 공유하는 순수 C99 루프입니다. 각도 ``cos``/``sin``은 1부 2장의 ``Q10``(``1024 = 1.0``) 정수 LUT를 재사용하고, **동적 메모리·부동소수점·재귀가 모두 0**입니다.
+
+[source,c]
+----
+/* examples/slam_core.h — 정수 유계 CSM 핵심 루프 */
+#define CSM_CELL_MM   100
+#define CSM_DTH_COUNT 5
+static const int16_t kCsmDth[CSM_DTH_COUNT] = {-60, -30, 0, 30, 60};
+
+typedef struct {
+  int32_t score;
+  int16_t dx_cells;
+  int16_t dy_cells;
+  int16_t dth_d10;
+  uint16_t inliers;
+} CsmResult;
+
+static CsmResult slam_csm_match(
+    const int8_t grid[80][80], const ScanPointMm *pts, uint16_t npts,
+    Pose2D prior) {
+  CsmResult best = { -2147483647, 0, 0, 0, 0 };
+  for (int ti = 0; ti < CSM_DTH_COUNT; ti++) {
+    int16_t dth = kCsmDth[ti];
+    int16_t th = wrap_angle_d10((int32_t)prior.theta_d10 + dth);
+    int32_t c = cos_d10_q10(th), s = sin_d10_q10(th);
+    for (int dy = -2; dy <= 2; dy++) {
+      for (int dx = -2; dx <= 2; dx++) {
+        int32_t px = (int32_t)prior.x_mm + dx * CSM_CELL_MM;
+        int32_t py = (int32_t)prior.y_mm + dy * CSM_CELL_MM;
+        int32_t sc = 0;
+        uint16_t inl = 0;
+        for (uint16_t k = 0; k < npts; k++) {
+          int32_t wx = px + ((c * pts[k].x_mm - s * pts[k].y_mm) >> 10);
+          int32_t wy = py + ((s * pts[k].x_mm + c * pts[k].y_mm) >> 10);
+          int gx = (wx + 4000) / CSM_CELL_MM;
+          int gy = (wy + 4000) / CSM_CELL_MM;
+          if (gx < 0 || gx >= 80 || gy < 0 || gy >= 80) continue;
+          int8_t lo = grid[gy][gx];
+          if (lo >= 20)      { sc += 10; inl++; }
+          else if (lo <= -20){ sc -= 4; }
+          else               { sc += 1; }
+        }
+        if (sc > best.score) {
+          best = (CsmResult){ sc, (int16_t)dx, (int16_t)dy, dth, inl };
+        }
+      }
+    }
+  }
+  return best;
+}
+----
+
+[NOTE]
+====
+**이산 양자화 한계**: ``CSM_CELL_MM = 100``과 ``dθ`` 간격 ``3.0°`` 때문에 CSM 결과는 최대 ``±50 mm``, ``±1.5°``의 양자화 오차를 남깁니다. 이 거친(coarse) 정합을 출발점으로 삼아 **10장의 정수 2D ICP**가 서브셀 단위로 미세 정렬합니다.
+====
+
+=== 다음 장으로 넘기는 계약
+
+9장의 산출물은 다음 두 가지입니다.
+
+* **유계 보장**: ``csm_within_search_window``가 보장하듯 CSM은 오도메트리 예측에서 ``±200 mm``, ``±6.0°`` 바깥으로 절대 튀지 않습니다.
+* **인라이어 수(``inliers``)**: 12장의 오검출 루프 거부 게이트가 요구하는 **인라이어 비율 ``≥ 60%``** 판정의 직접 입력으로 쓰입니다.
+
+10장에서는 이 후보 포즈를 받아 유계 반복(``MAX_ICP_ITERS = 8``)과 발산·악화 거부 규칙을 갖춘 **고정소수점 2D 점-대-점 ICP**를 완성합니다.

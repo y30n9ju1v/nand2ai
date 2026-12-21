@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 340" font-family="KoPubWorldDotum, sans-serif">
+  <defs>
+    <marker id="arr-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1e40af"/>
+    </marker>
+    <marker id="arr-g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#15803d"/>
+    </marker>
+  </defs>
+
+  <rect width="820" height="340" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="410" y="27" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0f172a">720p HDMI (scaleShift=3) 160×90 뷰포트 지도 HUD 레이아웃</text>
+
+  <!-- Left: 160x90 viewport scaled 3x => 480x270 at (36, 46) -->
+  <rect x="36" y="46" width="480" height="270" rx="4" fill="#0f172a" stroke="#334155" stroke-width="2"/>
+  <!-- Viewport coordinate labels -->
+  <text x="36" y="40" font-size="9" font-weight="700" fill="#475569">(0, 0)</text>
+  <text x="516" y="40" text-anchor="end" font-size="9" font-weight="700" fill="#475569">(160, 0)</text>
+  <text x="516" y="328" text-anchor="end" font-size="9" font-weight="700" fill="#475569">(160, 90)</text>
+  <text x="36" y="328" font-size="9" font-weight="700" fill="#475569">(0, 90) · 1280×720 출력(×8 스케일)</text>
+
+  <!-- 80x80 Occupancy Map at (8,5) => x=36+24=60, y=46+15=61, w=240, h=240 -->
+  <rect x="60" y="61" width="240" height="240" fill="#334155" stroke="#94a3b8" stroke-width="1.5"/>
+  <!-- Free space interior (room) -->
+  <rect x="84" y="85" width="192" height="192" fill="#e2e8f0"/>
+  <!-- Room walls (occupied cells) -->
+  <rect x="80" y="81" width="200" height="8" fill="#0f172a"/>
+  <rect x="80" y="273" width="200" height="8" fill="#0f172a"/>
+  <rect x="80" y="81" width="8" height="200" fill="#0f172a"/>
+  <rect x="272" y="81" width="8" height="200" fill="#0f172a"/>
+  <!-- Interior pillar obstacle -->
+  <rect x="168" y="156" width="28" height="28" fill="#0f172a"/>
+  <!-- Trajectory polyline -->
+  <polyline points="112,244 236,244 236,118 112,118 112,232" fill="none" stroke="#2563eb" stroke-width="2.5"/>
+  <!-- Green loop-closure edge -->
+  <line x1="112" y1="232" x2="112" y2="248" stroke="#16a34a" stroke-width="3.5"/>
+  <line x1="112" y1="244" x2="236" y2="118" stroke="#16a34a" stroke-width="1.8" stroke-dasharray="5,3"/>
+  <!-- Robot pose arrow -->
+  <polygon points="112,216 104,234 120,234" fill="#ef4444" stroke="#7f1d1d" stroke-width="1"/>
+  <!-- Keyframe dots -->
+  <circle cx="112" cy="244" r="3.5" fill="#1d4ed8"/>
+  <circle cx="236" cy="244" r="3.5" fill="#1d4ed8"/>
+  <circle cx="236" cy="118" r="3.5" fill="#1d4ed8"/>
+  <circle cx="112" cy="118" r="3.5" fill="#1d4ed8"/>
+  <!-- Map label overlay -->
+  <rect x="66" y="65" width="144" height="16" rx="2" fill="#0f172a" fill-opacity="0.8"/>
+  <text x="72" y="76" font-size="8.7" font-weight="700" fill="#f8fafc">80×80 지도 (8,5) · 1px/cell</text>
+
+  <!-- Map coordinate hint -->
+  <text x="180" y="311" text-anchor="middle" font-size="8.5" fill="#cbd5e1">파랑: 궤적 · 초록: 루프 에지 · 빨강: 로버</text>
+
+  <!-- Right Sidebar Telemetry at (94, 5) size 58x80 => x=36+282=318, y=46+15=61, w=174, h=240 -->
+  <rect x="318" y="61" width="174" height="240" rx="3" fill="#1e293b" stroke="#38bdf8" stroke-width="1.5"/>
+  <rect x="326" y="69" width="158" height="26" rx="3" fill="#0f766e"/>
+  <text x="405" y="86" text-anchor="middle" font-size="10.2" font-weight="700" fill="#f0fdfa">STATE: MAPPING</text>
+
+  <text x="330" y="114" font-size="9.5" fill="#e2e8f0" font-family="monospace">KF  : 024 / 064</text>
+  <text x="330" y="132" font-size="9.5" fill="#4ade80" font-family="monospace">LOOP: 003 OK</text>
+  <text x="330" y="150" font-size="9.5" fill="#fbbf24" font-family="monospace">REJ : 002</text>
+  <text x="330" y="168" font-size="9.5" fill="#e2e8f0" font-family="monospace">DRIF: 042 mm</text>
+  <text x="330" y="186" font-size="9.5" fill="#e2e8f0" font-family="monospace">CPU : 78%</text>
+
+  <!-- Mini CPU bar -->
+  <rect x="330" y="196" width="150" height="14" rx="2" fill="#334155"/>
+  <rect x="330" y="196" width="117" height="14" rx="2" fill="#38bdf8"/>
+  <line x1="465" y1="194" x2="465" y2="212" stroke="#ef4444" stroke-width="1.5"/>
+  <text x="330" y="224" font-size="8.4" fill="#94a3b8">90% 임계선 (초과 시 감축)</text>
+
+  <!-- CRC & Blackbox indicator -->
+  <rect x="326" y="236" width="158" height="24" rx="3" fill="#0f172a" stroke="#475569" stroke-width="1"/>
+  <text x="405" y="252" text-anchor="middle" font-size="8.8" fill="#cbd5e1" font-family="monospace">CRC-16: 0x9A4F OK</text>
+
+  <text x="405" y="280" text-anchor="middle" font-size="8.5" fill="#38bdf8">사이드바 (94,5) · 58×80</text>
+  <text x="405" y="294" text-anchor="middle" font-size="8.1" fill="#94a3b8">x ∈ [94,151], y ∈ [5,84]</text>
+
+  <!-- Right Panel: Double buffering & Replay pipeline -->
+  <rect x="542" y="46" width="248" height="270" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"/>
+  <text x="666" y="68" text-anchor="middle" font-size="11.2" font-weight="700" fill="#0f172a">더블 버퍼 렌더링 · 스왑</text>
+
+  <rect x="562" y="84" width="208" height="44" rx="6" fill="#dbeafe" stroke="#1d4ed8" stroke-width="1.4"/>
+  <text x="666" y="102" text-anchor="middle" font-size="10.1" font-weight="700" fill="#1e3a8a">backBuf (쓰기 전용)</text>
+  <text x="666" y="118" text-anchor="middle" font-size="8.9" fill="#1e40af" font-family="monospace">0x00030000 – 0x0004FFFF</text>
+
+  <line x1="666" y1="128" x2="666" y2="156" stroke="#1e40af" stroke-width="1.6" marker-end="url(#arr-b)"/>
+  <text x="720" y="146" text-anchor="middle" font-size="8.8" font-weight="700" fill="#1e40af">vsync 경계 스왑</text>
+
+  <rect x="562" y="158" width="208" height="44" rx="6" fill="#dcfce7" stroke="#15803d" stroke-width="1.4"/>
+  <text x="666" y="176" text-anchor="middle" font-size="10.1" font-weight="700" fill="#14532d">frontBuf (HDMI 출력)</text>
+  <text x="666" y="192" text-anchor="middle" font-size="8.9" fill="#166534" font-family="monospace">0x00010000 – 0x0002FFFF</text>
+
+  <line x1="666" y1="202" x2="666" y2="226" stroke="#15803d" stroke-width="1.6" marker-end="url(#arr-g)"/>
+
+  <rect x="562" y="228" width="208" height="36" rx="6" fill="#0f172a"/>
+  <text x="666" y="250" text-anchor="middle" font-size="9.5" font-weight="700" fill="#f8fafc">writeBack_distinct_from_front</text>
+
+  <rect x="562" y="274" width="208" height="30" rx="5" fill="#fef3c7" stroke="#b45309" stroke-width="1.2"/>
+  <text x="666" y="293" text-anchor="middle" font-size="9" font-weight="700" fill="#78350f">11c 24B CRC-16 블랙박스 리플레이</text>
+</svg>

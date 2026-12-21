@@ -1,0 +1,280 @@
+[[slam-ch01-lidar-mmio]]
+== 2D 스캔 MMIO와 ``LIDAR_SCAN`` 메모리 계약
+
+제4권(``robotics/``)에서는 ``RV32I`` CPU·GPU(+HDMI)·NPU와 미니 커널 위에 **PWM · Encoder/IMU · WDT** 세 영역을 붙여 총 **10개 통합 메모리 맵**을 완성했습니다. 이제 제5권(``slam/``)에서 로버가 낯선 실내 공간의 지도를 스스로 그리려면, 주변 벽과 장애물까지의 거리를 **360° 평면 스캔**으로 받아오는 하드웨어 창구가 필요합니다. 이 장에서는 기존 10개 영역을 단 1바이트도 옮기지 않은 채 11번째 MMIO 영역 **``LIDAR_SCAN``(``0x000542C0``–``0x000542FF``, 64 B)**을 추가하고, 쌍별 비중첩·4바이트 정렬·스캔 패킷 불변식을 Lean 4(``Nand2AI.Slam``)로 검증합니다.
+
+=== 제1~4권 통합 스택에서 11번째 영역의 위치
+
+제4권 <<rob-ch01-arch,1장>>이 미매핑 가드 갭으로 남겨 둔 ``0x000542C0``–``0x000FFFFF``(**703,808 B**)의 선두 **64 B(16워드)**를 스캔 컨트롤러에 할당합니다. 나머지 **703,744 B**(``0x00054300``–``0x000FFFFF``)는 여전히 미매핑 가드 갭으로 보존되므로 사용자 RAM(``0x00100000``)과의 격리 경계는 그대로 유지됩니다.
+
+[cols="2.2,0.9,1.1,3.2",options="header"]
+|===
+| 주소 범위 (포함) | 크기 | 권한 | 용도
+
+| ``0x00000000``–``0x0000FFFF`` | 64 KB | ``M-mode`` | 커널 코드, 전역 데이터, 트랩 스택 (1~3권)
+| ``0x00010000``–``0x0002FFFF`` | 128 KB | ``M-mode`` | HDMI ``Buffer A`` (``160×120`` / ``160×90``)
+| ``0x00030000``–``0x0004FFFF`` | 128 KB | ``M-mode`` | HDMI ``Buffer B`` (더블 버퍼)
+| ``0x00050000``–``0x00053FFF`` | 16 KB | ``M-mode`` | 키보드 및 타이머(``mtime``/``mtimecmp``) MMIO
+| ``0x00054000``–``0x000540FF`` | 256 B | ``M-mode`` | GPU / DISP 커맨드·상태 MMIO (2권)
+| ``0x00054100``–``0x000541FF`` | 256 B | ``M-mode`` | NPU 제어·데이터 MMIO (2권)
+| ``0x00054200``–``0x0005423F`` | 64 B | ``M-mode`` | **PWM** (좌/우 모터·서보, E-stop 게이트)
+| ``0x00054240``–``0x0005427F`` | 64 B | ``M-mode`` | **Encoder & IMU** (엔코더·자이로/가속도·시간)
+| ``0x00054280``–``0x000542BF`` | 64 B | ``M-mode`` | **WDT** (워치독 카운터·kick·만료→E-stop)
+| ``0x000542C0``–``0x000542FF`` | 64 B | ``M-mode`` | **``LIDAR_SCAN``** (2D 36빔 스캔 컨트롤러)
+| ``0x00100000``–``0x001FFFFF`` | 1 MB | ``U``/``M-mode`` | 사용자 프로세스 코드, 데이터, 힙
+|===
+
+[NOTE]
+====
+*왜 64 B 안에 36개 빔 전체를 직접 매핑하지 않나요?* 16비트 거리값 36개만 해도 72 B입니다. 기존 로봇 주변장치 규격(64 B/블록)을 유지하면서도 임의의 빔 개수 확장에 대비하기 위해, ``LIDAR_SCAN`` MMIO는 **제어·상태·메타데이터와 DMA 버퍼 포인터**를 담고 실제 거리 배열(``uint16_t[36]`` = 72 B)은 ``M-mode`` 커널 전용 링 버퍼에 이중 버퍼로 기록합니다.
+====
+
+=== ``LIDAR_SCAN`` 레지스터 레이아웃 (64 B = 16워드)
+
+모든 레지스터는 32비트 폭, 4바이트 정렬이며 리틀 엔디안으로 접근합니다. 예약(``RESERVED``) 오프셋은 읽기 시 ``0``, 쓰기 시 무시(RAZ/WI) 계약을 따릅니다.
+
+[cols="1.1,0.7,1.4,2.8",options="header"]
+|===
+| 오프셋 | 접근 | 역할 | 비트 정의 / 단위
+
+| ``+0x00`` | RW | 제어 레지스터 | bit0: ``ENABLE``, bit1: ``SINGLE_SHOT``, bit2: ``IRQ_EN``
+| ``+0x04`` | RO | 상태 레지스터 | bit0: ``READY``, bit1: ``BUSY``, bit2: ``OVERRUN``, bit3: ``FAULT``
+| ``+0x08`` | RO | 스캔 시퀀스 | 단조 증가 ``uint32_t`` 프레임 번호 (랩어라운드 제외)
+| ``+0x0C`` | RO | 타임스탬프 | 스캔 캡처 시각 ``capturedAtMs`` (``ms``, ``mtime`` 동기)
+| ``+0x10`` | RO | 빔 개수 | 기본 ``N = 36`` (``10°`` 등간격 360° 스캔)
+| ``+0x14`` | RO | 최소 유효 거리 | ``minRangeMm`` (기본 ``150 mm``, 로버 반경 회피)
+| ``+0x18`` | RO | 최대 유효 거리 | ``maxRangeMm`` (기본 ``4000 mm``, 4 m 실내 한계)
+| ``+0x1C`` | RW | DMA 베이스 | 완료 스캔이 기록된 ``M-mode`` 버퍼 물리 주소 (4 B 정렬)
+| ``+0x20`` | RO | 각도 시작/간격 | 하위 16비트: ``theta0`` (``0.1°``), 상위 16비트: ``step`` (``100``)
+| ``+0x24`` | RO | 품질 비트맵 | 상위 ``[31:0]`` 빔 0..31 유효 플래그 (1=정상, 0=무반사)
+| ``+0x28`` | RO | 품질 비트맵 확장 | 하위 ``[3:0]`` 빔 32..35 유효 플래그
+| ``+0x2C`` | W1C | 인터럽트 클리어 | bit0: ``READY_CLR``, bit2: ``OVERRUN_CLR``
+| ``+0x30``–``+0x3F`` | RO | 예약 영역 | 4워드 (``0x00000000`` 고정, 추후 ``CRC-16``/다중 에코)
+|===
+
+레지스터 이름을 코드 식별자로 다룰 때는 아래 정의 목록을 기준으로 C99 헤더(``examples/slam_core.h``)와 RTL 디코더를 일치시킵니다.
+
+``LIDAR_REG_CTRL`` (``0x000542C0``):: 스캔 수집 활성화 및 단일 샷 트리거.
+``LIDAR_REG_STATUS`` (``0x000542C4``):: ``READY`` 비트 확인 후에만 ``DMA`` 버퍼를 읽도록 강제.
+``LIDAR_REG_SEQ`` (``0x000542C8``):: 프레임 누락 탐지용 단조 증가 시퀀스 번호.
+``LIDAR_REG_TS_MS`` (``0x000542CC``):: 제4권 ``03b``장 ``mtime``과 같은 클록 도메인에서 찍힌 캡처 시각.
+``LIDAR_REG_BEAM_COUNT`` (``0x000542D0``):: 1회전에 담긴 빔 수(``N = 36``).
+``LIDAR_REG_DMA_ADDR`` (``0x000542DC``):: 72 B 거리 배열(``uint16_t ranges[36]``)의 시작 주소.
+
+=== ``MemRegion11``과 11개 영역 비중첩 증명
+
+제4권 <<rob-ch01-arch,1장>>의 반열림 구간 ``[base, base + size)`` 판정 패턴을 그대로 확장해, **11개 영역 전체의 쌍별 비중첩(``no_overlap``)**과 **4바이트 정렬(``slam_regions_aligned4``)**을 ``axiom``·``sorry`` 없이 닫습니다.
+
+[source,lean]
+----
+-- Slam/MemoryMap.lean
+namespace Nand2AI.Slam
+
+/-- 메모리 영역 서술자: 반열림 구간 [base, base + size). -/
+structure MemRegion11 where
+  name : String
+  base : Nat
+  size : Nat
+  deriving DecidableEq, Repr
+
+def MemRegion11.disjoint (a b : MemRegion11) : Prop :=
+  a.base + a.size ≤ b.base ∨ b.base + b.size ≤ a.base
+
+def MemRegion11.disjointB (a b : MemRegion11) : Bool :=
+  (a.base + a.size ≤ b.base) || (b.base + b.size ≤ a.base)
+
+def allDisjointFrom (r : MemRegion11) : List MemRegion11 → Prop
+  | [] => True
+  | x :: xs => r.disjoint x ∧ allDisjointFrom r xs
+
+def allDisjointFromB (r : MemRegion11) : List MemRegion11 → Bool
+  | [] => true
+  | x :: xs => r.disjointB x && allDisjointFromB r xs
+
+def pairwiseDisjoint : List MemRegion11 → Prop
+  | [] => True
+  | x :: xs => allDisjointFrom x xs ∧ pairwiseDisjoint xs
+
+def pairwiseDisjointB : List MemRegion11 → Bool
+  | [] => true
+  | x :: xs => allDisjointFromB x xs && pairwiseDisjointB xs
+
+theorem disjointB_sound {a b : MemRegion11} (h : a.disjointB b = true) :
+    a.disjoint b := by
+  unfold MemRegion11.disjointB MemRegion11.disjoint at *
+  simp only [Bool.or_eq_true, decide_eq_true_eq] at h
+  exact h
+
+theorem allDisjointFromB_sound (r : MemRegion11) : ∀ xs,
+    allDisjointFromB r xs = true → allDisjointFrom r xs
+  | [], _ => trivial
+  | x :: xs, h => by
+      simp only [allDisjointFromB, Bool.and_eq_true] at h
+      exact ⟨disjointB_sound h.1, allDisjointFromB_sound r xs h.2⟩
+
+theorem pairwiseDisjointB_sound : ∀ xs,
+    pairwiseDisjointB xs = true → pairwiseDisjoint xs
+  | [], _ => trivial
+  | x :: xs, h => by
+      simp only [pairwiseDisjointB, Bool.and_eq_true] at h
+      exact ⟨allDisjointFromB_sound x xs h.1, pairwiseDisjointB_sound xs h.2⟩
+
+/-- 제5권 통합 메모리 맵: 제4권 10개 + LIDAR_SCAN 1개 = 총 11개 영역. -/
+def slamMemoryMap : List MemRegion11 :=
+  [ { name := "kernel",     base := 0x00000000, size := 0x00010000 }
+  , { name := "hdmi_a",     base := 0x00010000, size := 0x00020000 }
+  , { name := "hdmi_b",     base := 0x00030000, size := 0x00020000 }
+  , { name := "kbd_tim",    base := 0x00050000, size := 0x00004000 }
+  , { name := "gpu_mmio",   base := 0x00054000, size := 0x00000100 }
+  , { name := "npu_mmio",   base := 0x00054100, size := 0x00000100 }
+  , { name := "pwm_mmio",   base := 0x00054200, size := 0x00000040 }
+  , { name := "sns_mmio",   base := 0x00054240, size := 0x00000040 }
+  , { name := "wdt_mmio",   base := 0x00054280, size := 0x00000040 }
+  , { name := "lidar_mmio", base := 0x000542C0, size := 0x00000040 }
+  , { name := "user_ram",   base := 0x00100000, size := 0x00100000 } ]
+
+/-- 핵심 정리: 11개 모든 영역은 단 한 바이트도 겹치지 않는다. -/
+theorem no_overlap : pairwiseDisjoint slamMemoryMap :=
+  pairwiseDisjointB_sound slamMemoryMap (by decide)
+
+def allAligned4 : List MemRegion11 → Prop
+  | [] => True
+  | r :: rs => (r.base % 4 = 0 ∧ r.size % 4 = 0) ∧ allAligned4 rs
+
+def allAligned4B : List MemRegion11 → Bool
+  | [] => true
+  | r :: rs => (r.base % 4 == 0) && (r.size % 4 == 0) && allAligned4B rs
+
+theorem allAligned4B_sound : ∀ rs, allAligned4B rs = true → allAligned4 rs
+  | [], _ => trivial
+  | r :: rs, h => by
+      simp only [allAligned4B, Bool.and_eq_true, beq_iff_eq] at h
+      exact ⟨⟨h.1.1, h.1.2⟩, allAligned4B_sound rs h.2⟩
+
+theorem slam_regions_aligned4 : allAligned4 slamMemoryMap :=
+  allAligned4B_sound slamMemoryMap (by decide)
+
+/-- 가드 갭 검증: LIDAR 끝(0x00054300)부터 user_ram 전까지 703,744 B 격리. -/
+theorem lidar_guard_gap_bytes :
+    0x00100000 - (0x000542C0 + 0x00000040) = 703744 := by decide
+
+end Nand2AI.Slam
+----
+
+=== ``ScanPacket`` 불변식과 단조 타임스탬프 계약
+
+하드웨어가 ``READY`` 비트를 올린 순간 커널이 DMA 버퍼에서 읽어 들인 한 프레임은 **``ScanPacket``** 구조체로 모델링합니다. 이 구조체는 단순 레코드가 아니라 **빔 수 ``N = 36``(``10°`` 간격)**, **유효 최대 거리 상한 ``maxRangeMm``**, **모든 측정 거리의 상한 준수**를 타입 필드에 직접 내장합니다.
+
+[source,lean]
+----
+-- Slam/ScanContract.lean
+namespace Nand2AI.Slam
+
+/-- 10° 간격 360° 스캔의 표준 빔 수 (36 * 100 = 3600 = 360.0°). -/
+def scanBeamCount : Nat := 36
+def scanStepDeg10 : Nat := 100
+
+theorem full_circle_scan_coverage :
+    scanBeamCount * scanStepDeg10 = 3600 := by decide
+
+/-- 검증된 2D 스캔 패킷 계약. -/
+structure ScanPacket where
+  seq        : Nat
+  capturedAt : Nat      -- 단조 증가 타임스탬프 [ms]
+  minRangeMm : Nat
+  maxRangeMm : Nat
+  rangesMm   : List Nat
+  h_count    : rangesMm.length = scanBeamCount
+  h_span     : minRangeMm < maxRangeMm
+  h_bounded  : ∀ r ∈ rangesMm, r ≤ maxRangeMm
+
+/-- 연속 두 스캔의 인과적 단조성: 시퀀스와 시각이 동시에 뒤로 가지 않는다. -/
+def isMonotonicPair (prev next : ScanPacket) : Prop :=
+  prev.seq < next.seq ∧ prev.capturedAt ≤ next.capturedAt
+
+def isMonotonicPairB (prev next : ScanPacket) : Bool :=
+  (prev.seq < next.seq) && (prev.capturedAt ≤ next.capturedAt)
+
+theorem isMonotonicPairB_sound (prev next : ScanPacket)
+    (h : isMonotonicPairB prev next = true) : isMonotonicPair prev next := by
+  unfold isMonotonicPairB isMonotonicPair at *
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  exact h
+
+/-- 시간이 역행한 패킷은 반드시 거부된다. -/
+theorem backward_ts_rejected (prev next : ScanPacket)
+    (h : next.capturedAt < prev.capturedAt) :
+    isMonotonicPairB prev next = false := by
+  unfold isMonotonicPairB
+  have hle : ¬ (prev.capturedAt ≤ next.capturedAt) := by omega
+  simp [hle]
+
+/-- 유효 패킷은 항상 정확히 36개의 거리값을 가지며 maxRangeMm을 넘지 않는다. -/
+theorem valid_scan_beam_bound (pkt : ScanPacket) (r : Nat)
+    (hr : r ∈ pkt.rangesMm) : r ≤ pkt.maxRangeMm :=
+  pkt.h_bounded r hr
+
+end Nand2AI.Slam
+----
+
+=== C99 MMIO 드라이버 발췌
+
+``RV32I`` 펌웨어에서는 ``volatile uint32_t *``로 레지스터를 읽고, ``READY`` 확인 → ``DMA`` 복사 → ``W1C`` 클리어 순서를 지킵니다. 특히 버퍼를 복사한 **직후**에 ``seq``를 다시 읽어 복사 도중 덮어쓰기(torn scan)가 일어나지 않았는지 이중 확인하는 것이 실전 임베디드 방어 습관입니다.
+
+[source,c]
+----
+/* examples/slam_core.h 발췌: LIDAR_SCAN MMIO 상수 및 폴링 리더 */
+#define SLAM_LIDAR_BASE      0x000542C0U
+#define SLAM_LIDAR_CTRL      (*(volatile uint32_t *)(SLAM_LIDAR_BASE + 0x00U))
+#define SLAM_LIDAR_STATUS    (*(volatile uint32_t *)(SLAM_LIDAR_BASE + 0x04U))
+#define SLAM_LIDAR_SEQ       (*(volatile uint32_t *)(SLAM_LIDAR_BASE + 0x08U))
+#define SLAM_LIDAR_TS_MS     (*(volatile uint32_t *)(SLAM_LIDAR_BASE + 0x0CU))
+#define SLAM_LIDAR_MIN_MM    (*(volatile uint32_t *)(SLAM_LIDAR_BASE + 0x14U))
+#define SLAM_LIDAR_MAX_MM    (*(volatile uint32_t *)(SLAM_LIDAR_BASE + 0x18U))
+#define SLAM_LIDAR_DMA_ADDR  (*(volatile uint32_t *)(SLAM_LIDAR_BASE + 0x1CU))
+#define SLAM_LIDAR_CLR       (*(volatile uint32_t *)(SLAM_LIDAR_BASE + 0x2CU))
+
+#define SLAM_NUM_BEAMS       36U
+#define SLAM_STATUS_READY    (1U << 0)
+#define SLAM_STATUS_OVERRUN  (1U << 2)
+
+typedef struct {
+    uint32_t seq;
+    uint32_t captured_at_ms;
+    uint16_t min_range_mm;
+    uint16_t max_range_mm;
+    uint16_t ranges_mm[SLAM_NUM_BEAMS];
+} SlamScanPacket;
+
+static inline int slam_poll_scan(SlamScanPacket *out, uint32_t last_seq,
+                                 uint32_t last_ts_ms) {
+    uint32_t st = SLAM_LIDAR_STATUS;
+    if ((st & SLAM_STATUS_READY) == 0U || (st & SLAM_STATUS_OVERRUN) != 0U) {
+        if ((st & SLAM_STATUS_OVERRUN) != 0U) SLAM_LIDAR_CLR = SLAM_STATUS_OVERRUN;
+        return 0;
+    }
+    uint32_t seq1 = SLAM_LIDAR_SEQ;
+    uint32_t ts   = SLAM_LIDAR_TS_MS;
+    const volatile uint16_t *dma = (const volatile uint16_t *)SLAM_LIDAR_DMA_ADDR;
+    for (uint32_t i = 0; i < SLAM_NUM_BEAMS; ++i) out->ranges_mm[i] = dma[i];
+    uint32_t seq2 = SLAM_LIDAR_SEQ;
+    if (seq1 != seq2 || seq1 <= last_seq || ts < last_ts_ms) return -1;
+    out->seq = seq1;
+    out->captured_at_ms = ts;
+    out->min_range_mm = (uint16_t)SLAM_LIDAR_MIN_MM;
+    out->max_range_mm = (uint16_t)SLAM_LIDAR_MAX_MM;
+    SLAM_LIDAR_CLR = SLAM_STATUS_READY;
+    return 1;
+}
+----
+
+[TIP]
+====
+*실제 하드웨어 포트와 시뮬레이션의 이음새*: 제4권 ``robotics/``의 ``examples/robot_sim.py``에서 가상 레이저 스캐너를 붙일 때도 동일한 ``uint16_t[36]`` 배열과 ``10°`` 간격, ``ms`` 타임스탬프 계약을 쓰면 호스트 테스트와 RTL 시뮬레이션 사이에서 상위 SLAM 알고리즘 코드를 단 한 줄도 수정할 필요가 없습니다.
+====
+
+=== 이 장의 핵심 요약
+
+* 제4권의 10개 통합 메모리 맵을 전혀 건드리지 않고 가드 갭 선두 ``0x000542C0``–``0x000542FF``(64 B)에 ``LIDAR_SCAN``을 추가해 **11개 영역 비중첩(``no_overlap``)**과 **4바이트 정렬**을 증명했습니다.
+* 36개 빔(``10°`` 간격, ``36 × 100 = 3600``), ``minRangeMm < maxRangeMm``, 모든 빔의 상한 준수, 단조 타임스탬프를 ``ScanPacket`` 불변식으로 못 박았습니다.
+* 다음 <<slam-ch02-se2-group,2장>>에서는 이 스캔 점을 로봇 좌표계에서 월드 좌표계로 옮기는 **고정소수점 ``SE(2)`` 강체 변환군**을 설계합니다.
