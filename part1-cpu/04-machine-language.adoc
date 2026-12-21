@@ -1,0 +1,372 @@
+[[cpu-04-machine-language]]
+== 기계어: RISC-V(RV32I) 32비트 명령어 집합
+
+
+이 장은 회로가 아니라 데이터 형식을 다루므로 CIRCT/Verilator는 쓰지 않습니다. 대신 Lean4로 오픈 표준 **RISC-V ``RV32I``** 핵심 서브셋의 인코더·디코더를 실제로 실행 가능한 프로그램으로 만들고, Verilog 시뮬레이터가 ``$readmemh``로 바로 읽어 들일 수 있는 **``.hex`` 파일**(32비트 16진수 8자리, 한 줄에 한 명령어)을 손으로 만들어보는 것이 목표입니다.
+
+=== 왜 독자 16비트 Hack 대신 RV32I인가
+
+초기 교육용 컴퓨터(예: nand2tetris의 Hack)는 16비트 독자 명령어 집합을 씁니다. 단순하다는 장점은 크지만, 이 책처럼 2~4부에서 GPU·NPU·트랜스포머까지 이어지는 로드맵에서는 네 가지 현실적인 벽에 부딪힙니다.
+
+* **``x0 = 0`` 불변식과 32개 범용 레지스터**: ``A``/``D`` 두 레지스터만 쓰는 Hack에서는 주소 계산과 데이터 연산이 늘 충돌합니다. RV32I는 32개의 32비트 레지스터(``x0``~``x31``)를 두고 ``x0``을 하드웨어적으로 0에 고정해, 비교·이동·무조건 점프를 별도 회로 없이 자연스럽게 유도합니다.
+* **32비트 INT32 자연 정렬**: 3~4부 NPU/트랜스포머에서 INT8×INT8 곱을 누적하면 누산기(accumulator)가 자연스럽게 32비트(INT32)가 됩니다. 명령어와 데이터 폭을 처음부터 32비트로 통일하면 부호 확장·상하위 워드 분할 오버헤드가 크게 줄어듭니다.
+* **공식 확장 슬롯 ``custom-0``**: RISC-V는 ``opcode = 0b0001011``(``0x0b``)을 ``custom-0`` 사용자 확장 공간으로 공식 예약해 둡니다. 덕분에 기본 ISA 인코딩을 건드리지 않고도 2~4부의 GPU·NPU 코프로세서 명령어를 그대로 얹을 수 있습니다.
+* **실제 오픈 생태계**: 독자 16비트 ISA는 책 밖에서 고립되지만, RV32I는 ``spike``, ``riscv-tests``, ``gcc``/``llvm`` 같은 검증된 도구 생태계와 그대로 연결됩니다.
+
+그리고 기술적인 이유도 하나 더 있습니다. 기존 16비트 Hack 스타일 인코딩에서는 ``cInstr``에 ``usesM``("``a`` 비트")을 따로 배정하지 못해 ``A`` 연산과 ``M`` 연산이 같은 비트 패턴으로 겹치는 1비트 인코딩 충돌 위험이 있었습니다. RV32I처럼 고정 32비트 필드로 ``opcode``·``funct3``·``funct7``을 넉넉히 나누면 그런 충돌 자체를 구조적으로 없앨 수 있습니다.
+
+=== RV32I 6개 형식과 ``custom-0`` 한눈에 보기
+
+이 책에서 채택하는 범위는 **RV32I 핵심 기본 명령어 17개**와 코프로세서 확장 예약 슬롯 **``custom-0`` 1개**(총 18개 생성자)입니다. 모든 명령어는 32비트 고정 폭이며, LSB(비트 0)에서 MSB(비트 31)까지 아래 표처럼 배치됩니다.
+
+[cols="1,1,5,2",options="header"]
+|===
+| 형식 | ``opcode [6:0]`` | 비트 배치 (31 → 0) | 채택 명령어
+
+| **R-type**
+| ``0110011`` (``0x33``)
+| ``funct7[31:25] \| rs2[24:20] \| rs1[19:15] \| funct3[14:12] \| rd[11:7] \| opcode[6:0]``
+| ``ADD``, ``SUB``, ``SLL``, ``SLT``, ``XOR``, ``SRL``, ``OR``, ``AND``
+
+| **I-type** (ALU)
+| ``0010011`` (``0x13``)
+| ``imm[11:0][31:20] \| rs1[19:15] \| funct3[14:12] \| rd[11:7] \| opcode[6:0]``
+| ``ADDI`` (``funct3=000``)
+
+| **I-type** (Load)
+| ``0000011`` (``0x03``)
+| ``imm[11:0][31:20] \| rs1[19:15] \| funct3[14:12] \| rd[11:7] \| opcode[6:0]``
+| ``LW`` (``funct3=010``)
+
+| **I-type** (JALR)
+| ``1100111`` (``0x67``)
+| ``imm[11:0][31:20] \| rs1[19:15] \| funct3[14:12] \| rd[11:7] \| opcode[6:0]``
+| ``JALR`` (``funct3=000``)
+
+| **S-type**
+| ``0100011`` (``0x23``)
+| ``imm[11:5][31:25] \| rs2[24:20] \| rs1[19:15] \| funct3[14:12] \| imm[4:0][11:7] \| opcode[6:0]``
+| ``SW`` (``funct3=010``)
+
+| **B-type**
+| ``1100011`` (``0x63``)
+| ``imm[12][31] \| imm[10:5][30:25] \| rs2[24:20] \| rs1[19:15] \| funct3[14:12] \| imm[4:1][11:8] \| imm[11][7] \| opcode[6:0]``
+| ``BEQ`` (``000``), ``BNE`` (``001``), ``BLT`` (``100``)
+
+| **U-type**
+| ``0110111`` (``0x37``)
+| ``imm[31:12][31:12] \| rd[11:7] \| opcode[6:0]``
+| ``LUI``
+
+| **J-type**
+| ``1101111`` (``0x6f``)
+| ``imm[20][31] \| imm[10:1][30:21] \| imm[11][20] \| imm[19:12][19:12] \| rd[11:7] \| opcode[6:0]``
+| ``JAL``
+
+| **``custom-0``**
+| ``0001011`` (``0x0b``)
+| ``funct7[31:25] \| rs2[24:20] \| rs1[19:15] \| funct3[14:12] \| rd[11:7] \| opcode[6:0]``
+| Part 2~4 GPU/NPU 확장 예약
+|===
+
+R-type 8개 명령어의 ``funct3``/``funct7`` 조합은 다음과 같습니다. ``SUB``만 ``funct7 = 0100000``이고 나머지 7개는 모두 ``0000000``입니다.
+
+[cols="1,1,1,3",options="header"]
+|===
+| 니모닉 | ``funct3`` | ``funct7`` | 연산 의미
+
+| ``ADD`` | ``000`` | ``0000000`` | ``rd ← rs1 + rs2``
+| ``SUB`` | ``000`` | ``0100000`` | ``rd ← rs1 - rs2``
+| ``SLL`` | ``001`` | ``0000000`` | ``rd ← rs1 << rs2[4:0]``
+| ``SLT`` | ``010`` | ``0000000`` | ``rd ← (signed(rs1) < signed(rs2)) ? 1 : 0``
+| ``XOR`` | ``100`` | ``0000000`` | ``rd ← rs1 ^ rs2``
+| ``SRL`` | ``101`` | ``0000000`` | ``rd ← rs1 >>ᵤ rs2[4:0]`` (논리 우시프트)
+| ``OR``  | ``110`` | ``0000000`` | ``rd ← rs1 \| rs2``
+| ``AND`` | ``111`` | ``0000000`` | ``rd ← rs1 & rs2``
+|===
+
+[NOTE]
+====
+**B-type과 J-type의 즉치수(immediate)가 뒤섞여 있는 이유**: 처음 보면 ``imm[12|10:5|4:1|11]``이나 ``imm[20|10:1|11|19:12]`` 배치가 이상하게 보입니다. 하지만 모든 형식에서 부호 비트(MSB)는 **항상 비트 31**에, ``rs1``은 항상 ``[19:15]``에, ``rs2``는 항상 ``[24:20]``에, ``rd``는 항상 ``[11:7]``에 오도록 고정한 결과입니다. 소프트웨어 인코더가 몇 비트 더 재배열하는 대신, 실제 하드웨어 디코더의 멀티플렉서 배선과 팬아웃(fan-out)을 크게 줄이기 위한 RV32I의 유명한 설계 선택입니다.
+====
+
+=== 명령어 귀납 타입과 32비트 인코딩
+
+Lean4의 표준 ``BitVec w`` 타입을 쓰면 비트 폭이 타입 수준에서 강제되어, 32비트에서 1비트라도 모자라거나 넘치는 인코딩은 애초에 컴파일되지 않습니다.
+
+[source,lean]
+----
+-- Gates/Isa.lean
+namespace Nand2AI
+
+/-- 5비트 레지스터 인덱스 (x0..x31).
+    3장의 `Fin 32`와 `r.toFin` / `BitVec.ofFin`으로 1:1 대응합니다. -/
+abbrev RegIdx := BitVec 5
+
+/-- 부호 확장 헬퍼: w비트 값을 n비트로 부호 확장. -/
+def signExt {w : Nat} (v : BitVec w) (n : Nat) : BitVec n :=
+  v.signExtend n
+
+/-- RV32I 핵심 기본 명령어 17종 + custom-0 확장 1종. -/
+inductive Instruction where
+  -- R-type (opcode = 0b0110011)
+  | add  (rd rs1 rs2 : RegIdx)
+  | sub  (rd rs1 rs2 : RegIdx)
+  | sll  (rd rs1 rs2 : RegIdx)
+  | slt  (rd rs1 rs2 : RegIdx)
+  | xor  (rd rs1 rs2 : RegIdx)
+  | srl  (rd rs1 rs2 : RegIdx)
+  | or   (rd rs1 rs2 : RegIdx)
+  | and  (rd rs1 rs2 : RegIdx)
+  -- I-type
+  | addi (rd rs1 : RegIdx) (imm : BitVec 12)   -- opcode = 0b0010011
+  | lw   (rd rs1 : RegIdx) (imm : BitVec 12)   -- opcode = 0b0000011
+  | jalr (rd rs1 : RegIdx) (imm : BitVec 12)   -- opcode = 0b1100111
+  -- S-type (opcode = 0b0100011)
+  | sw   (rs1 rs2 : RegIdx) (imm : BitVec 12)
+  -- B-type (opcode = 0b1100011), 바이트 오프셋(imm[0] = 0)
+  | beq  (rs1 rs2 : RegIdx) (imm : BitVec 13)
+  | bne  (rs1 rs2 : RegIdx) (imm : BitVec 13)
+  | blt  (rs1 rs2 : RegIdx) (imm : BitVec 13)
+  -- U-type (opcode = 0b0110111)
+  | lui  (rd : RegIdx) (imm : BitVec 20)
+  -- J-type (opcode = 0b1101111), 바이트 오프셋(imm[0] = 0)
+  | jal  (rd : RegIdx) (imm : BitVec 21)
+  -- Custom-0 (opcode = 0b0001011): Part 2~4 GPU/NPU 코프로세서 예약
+  | custom0 (funct3 : BitVec 3) (rs1 rs2 rd : RegIdx) (funct7 : BitVec 7)
+  deriving DecidableEq, Repr
+
+/-- opcode 상수 정의. -/
+def opR       : BitVec 7 := 0b0110011#7
+def opIAlu    : BitVec 7 := 0b0010011#7
+def opLoad    : BitVec 7 := 0b0000011#7
+def opJalr    : BitVec 7 := 0b1100111#7
+def opStore   : BitVec 7 := 0b0100011#7
+def opBranch  : BitVec 7 := 0b1100011#7
+def opLui     : BitVec 7 := 0b0110111#7
+def opJal     : BitVec 7 := 0b1101111#7
+def opCustom0 : BitVec 7 := 0b0001011#7
+
+private def encodeR (funct7 : BitVec 7) (rs2 rs1 : RegIdx)
+    (funct3 : BitVec 3) (rd : RegIdx) (opcode : BitVec 7) : BitVec 32 :=
+  funct7 ++ rs2 ++ rs1 ++ funct3 ++ rd ++ opcode
+
+private def encodeI (imm : BitVec 12) (rs1 : RegIdx)
+    (funct3 : BitVec 3) (rd : RegIdx) (opcode : BitVec 7) : BitVec 32 :=
+  imm ++ rs1 ++ funct3 ++ rd ++ opcode
+
+private def encodeS (imm : BitVec 12) (rs2 rs1 : RegIdx)
+    (funct3 : BitVec 3) : BitVec 32 :=
+  let hi := imm.extractLsb' 5 7    -- imm[11:5]
+  let lo := imm.extractLsb' 0 5    -- imm[4:0]
+  hi ++ rs2 ++ rs1 ++ funct3 ++ lo ++ opStore
+
+private def encodeB (imm : BitVec 13) (rs2 rs1 : RegIdx)
+    (funct3 : BitVec 3) : BitVec 32 :=
+  let b12   := imm.extractLsb' 12 1   -- imm[12]
+  let b10_5 := imm.extractLsb' 5 6    -- imm[10:5]
+  let b4_1  := imm.extractLsb' 1 4    -- imm[4:1]
+  let b11   := imm.extractLsb' 11 1   -- imm[11]
+  b12 ++ b10_5 ++ rs2 ++ rs1 ++ funct3 ++ b4_1 ++ b11 ++ opBranch
+
+private def encodeJ (imm : BitVec 21) (rd : RegIdx) : BitVec 32 :=
+  let b20    := imm.extractLsb' 20 1  -- imm[20]
+  let b10_1  := imm.extractLsb' 1 10  -- imm[10:1]
+  let b11    := imm.extractLsb' 11 1  -- imm[11]
+  let b19_12 := imm.extractLsb' 12 8  -- imm[19:12]
+  b20 ++ b10_1 ++ b11 ++ b19_12 ++ rd ++ opJal
+
+def encode : Instruction → BitVec 32
+  | .add  rd rs1 rs2 => encodeR 0b0000000#7 rs2 rs1 0b000#3 rd opR
+  | .sub  rd rs1 rs2 => encodeR 0b0100000#7 rs2 rs1 0b000#3 rd opR
+  | .sll  rd rs1 rs2 => encodeR 0b0000000#7 rs2 rs1 0b001#3 rd opR
+  | .slt  rd rs1 rs2 => encodeR 0b0000000#7 rs2 rs1 0b010#3 rd opR
+  | .xor  rd rs1 rs2 => encodeR 0b0000000#7 rs2 rs1 0b100#3 rd opR
+  | .srl  rd rs1 rs2 => encodeR 0b0000000#7 rs2 rs1 0b101#3 rd opR
+  | .or   rd rs1 rs2 => encodeR 0b0000000#7 rs2 rs1 0b110#3 rd opR
+  | .and  rd rs1 rs2 => encodeR 0b0000000#7 rs2 rs1 0b111#3 rd opR
+  | .addi rd rs1 imm => encodeI imm rs1 0b000#3 rd opIAlu
+  | .lw   rd rs1 imm => encodeI imm rs1 0b010#3 rd opLoad
+  | .jalr rd rs1 imm => encodeI imm rs1 0b000#3 rd opJalr
+  | .sw   rs1 rs2 imm => encodeS imm rs2 rs1 0b010#3
+  | .beq  rs1 rs2 imm => encodeB imm rs2 rs1 0b000#3
+  | .bne  rs1 rs2 imm => encodeB imm rs2 rs1 0b001#3
+  | .blt  rs1 rs2 imm => encodeB imm rs2 rs1 0b100#3
+  | .lui  rd imm      => imm ++ rd ++ opLui
+  | .jal  rd imm      => encodeJ imm rd
+  | .custom0 funct3 rs1 rs2 rd funct7 => encodeR funct7 rs2 rs1 funct3 rd opCustom0
+
+end Nand2AI
+----
+
+``encodeR``, ``encodeI``, ``encodeS``, ``encodeB``, ``encodeJ`` 각각에서 ``++``(비트 벡터 연결)로 이어 붙인 폭의 합이 정확히 32비트인지 Lean4 타입 체커가 즉시 확인합니다. 예를 들어 ``encodeJ``의 ``1 + 10 + 1 + 8 + 5 + 7 = 32``가 하나라도 어긋나면 컴파일이 거부됩니다.
+
+=== 디코더와 왕복 정리
+
+디코더는 인코딩의 정확한 역연산입니다. 특히 ``B-type``과 ``J-type``에서는 뒤섞여 저장된 비트를 제자리에 모은 뒤 최하위 1비트에 ``0#1``을 붙여 바이트 오프셋을 복원합니다.
+
+[source,lean]
+----
+namespace Nand2AI
+
+def decode (w : BitVec 32) : Option Instruction :=
+  let opcode := w.extractLsb' 0 7
+  let rd     := w.extractLsb' 7 5
+  let funct3 := w.extractLsb' 12 3
+  let rs1    := w.extractLsb' 15 5
+  let rs2    := w.extractLsb' 20 5
+  let funct7 := w.extractLsb' 25 7
+  if opcode == opR then
+    match funct3, funct7 with
+    | 0b000#3, 0b0000000#7 => some (.add rd rs1 rs2)
+    | 0b000#3, 0b0100000#7 => some (.sub rd rs1 rs2)
+    | 0b001#3, 0b0000000#7 => some (.sll rd rs1 rs2)
+    | 0b010#3, 0b0000000#7 => some (.slt rd rs1 rs2)
+    | 0b100#3, 0b0000000#7 => some (.xor rd rs1 rs2)
+    | 0b101#3, 0b0000000#7 => some (.srl rd rs1 rs2)
+    | 0b110#3, 0b0000000#7 => some (.or  rd rs1 rs2)
+    | 0b111#3, 0b0000000#7 => some (.and rd rs1 rs2)
+    | _, _                 => none
+  else if opcode == opIAlu then
+    if funct3 == 0b000#3 then some (.addi rd rs1 (w.extractLsb' 20 12)) else none
+  else if opcode == opLoad then
+    if funct3 == 0b010#3 then some (.lw rd rs1 (w.extractLsb' 20 12)) else none
+  else if opcode == opJalr then
+    if funct3 == 0b000#3 then some (.jalr rd rs1 (w.extractLsb' 20 12)) else none
+  else if opcode == opStore then
+    if funct3 == 0b010#3 then
+      let immS : BitVec 12 := (w.extractLsb' 25 7) ++ (w.extractLsb' 7 5)
+      some (.sw rs1 rs2 immS)
+    else none
+  else if opcode == opBranch then
+    let immB : BitVec 13 :=
+      (w.extractLsb' 31 1) ++ (w.extractLsb' 7 1) ++
+      (w.extractLsb' 25 6) ++ (w.extractLsb' 8 4) ++ 0#1
+    match funct3 with
+    | 0b000#3 => some (.beq rs1 rs2 immB)
+    | 0b001#3 => some (.bne rs1 rs2 immB)
+    | 0b100#3 => some (.blt rs1 rs2 immB)
+    | _       => none
+  else if opcode == opLui then
+    some (.lui rd (w.extractLsb' 12 20))
+  else if opcode == opJal then
+    let immJ : BitVec 21 :=
+      (w.extractLsb' 31 1) ++ (w.extractLsb' 12 8) ++
+      (w.extractLsb' 20 1) ++ (w.extractLsb' 21 10) ++ 0#1
+    some (.jal rd immJ)
+  else if opcode == opCustom0 then
+    some (.custom0 funct3 rs1 rs2 rd funct7)
+  else
+    none
+
+/-- B-type/J-type 즉치수가 2바이트 정렬(LSB = 0)인지 검사하는 술어. -/
+def Instruction.immAligned : Instruction → Prop
+  | .beq _ _ imm => imm.extractLsb' 0 1 = 0#1
+  | .bne _ _ imm => imm.extractLsb' 0 1 = 0#1
+  | .blt _ _ imm => imm.extractLsb' 0 1 = 0#1
+  | .jal _ imm   => imm.extractLsb' 0 1 = 0#1
+  | _            => True
+
+/-- 인코딩 후 디코딩하면 원래 명령어로 돌아온다는 왕복 정리. -/
+theorem decode_encode (i : Instruction) (h : i.immAligned) :
+    decode (encode i) = some i := by
+  cases i <;>
+    simp [encode, decode, encodeR, encodeI, encodeS, encodeB, encodeJ,
+          Instruction.immAligned, opR, opIAlu, opLoad, opJalr, opStore,
+          opBranch, opLui, opJal, opCustom0] at h ⊢
+  all_goals sorry  -- 연습 문제: BitVec.extractLsb' / append 분배 성질(또는 bv_decide)로 각 분기를 닫습니다
+
+end Nand2AI
+----
+
+[NOTE]
+====
+``decode_encode``에 ``sorry``를 남긴 이유는 지면상 18개 분기의 ``BitVec.extractLsb'``·``append`` 재결합 보조정리를 전부 펼치지 않기 위해서입니다. 실제로 여러분의 로컬 Lean4 환경에서는 각 분기마다 비트 추출 구간이 서로 겹치지 않는다는 표준 성질(``extractLsb'_append`` 계열)을 적용하면 기계적으로 닫힙니다. 특히 **B-type/J-type에서 ``h : i.immAligned`` 전제가 필수**라는 점에 주목하세요 — ``imm[0] = 1``인 홀수 오프셋은 인코딩 시 비트 0이 버려지고 디코딩 시 ``0#1``로 복원되므로 왕복 성질이 성립하지 않습니다. 이 전제를 빠뜨리면 정리가 거짓이 됩니다.
+====
+
+[TIP]
+====
+*확인*: ``decode_encode``를 로컬에서 완성해 ``lake env lean Gates/Isa.lean``이 ``sorry`` 없이 통과하면, RV32I 핵심 17개 명령어와 ``custom-0`` 전체에 대해 필드 겹침·비트 순서 오류가 없음을 형식적으로 확인한 셈입니다. 5장에서 CPU가 명령 메모리에서 읽어온 32비트 워드를 해석할 때, 그리고 6장에서 어셈블러가 방출한 ``.hex`` 워드가 유효한지 따질 때 이 정리 하나가 바탕이 됩니다.
+====
+
+=== 손으로 프로그램 짜서 ``.hex`` 파일 만들기
+
+아직 어셈블러(6장)가 없으므로, 아주 짧은 프로그램을 **손으로** ``Instruction`` 목록으로 적어 32비트 **``.hex`` 파일**(8자리 16진수, 한 줄에 한 워드)로 만들어봅니다. ``MEM[0]``과 ``MEM[4]``(바이트 주소, 각각 4바이트 정렬된 32비트 워드)의 값을 더해 ``MEM[8]``에 저장하는 프로그램입니다.
+
+[source,text]
+----
+lw   x1, 0(x0)     // pc=0x00: x1 = MEM[0]
+lw   x2, 4(x0)     // pc=0x04: x2 = MEM[4]
+add  x3, x1, x2    // pc=0x08: x3 = x1 + x2
+sw   x3, 8(x0)     // pc=0x0c: MEM[8] = x3
+----
+
+``x0``은 항상 0이므로 ``0(x0)``, ``4(x0)``, ``8(x0)``은 그대로 절대 주소 ``0``, ``4``, ``8``을 가리킵니다.
+
+[source,lean]
+----
+namespace Nand2AI
+
+def addProgram : List Instruction :=
+  [ .lw  1#5 0#5 0#12      -- lw  x1, 0(x0)
+  , .lw  2#5 0#5 4#12      -- lw  x2, 4(x0)
+  , .add 3#5 1#5 2#5       -- add x3, x1, x2
+  , .sw  0#5 3#5 8#12      -- sw  x3, 8(x0)
+  ]
+
+def hexDigit (n : Nat) : Char :=
+  match n with
+  | 0 => '0' | 1 => '1' | 2 => '2' | 3 => '3'
+  | 4 => '4' | 5 => '5' | 6 => '6' | 7 => '7'
+  | 8 => '8' | 9 => '9' | 10 => 'a' | 11 => 'b'
+  | 12 => 'c' | 13 => 'd' | 14 => 'e' | _ => 'f'
+
+def bitVec32ToHex (w : BitVec 32) : String :=
+  let v := w.toNat
+  String.mk ((List.range 8).reverse.map fun i => hexDigit ((v >>> (i * 4)) &&& 0xf))
+
+def emitHexFile (prog : List Instruction) : String :=
+  String.intercalate "\n" (prog.map (fun i => bitVec32ToHex (encode i)))
+
+end Nand2AI
+
+def main : IO Unit := IO.println (Nand2AI.emitHexFile Nand2AI.addProgram)
+----
+
+[source,bash]
+----
+lake env lean --run Main.lean > mlir/add.hex
+cat mlir/add.hex
+----
+
+기대되는 출력(8자리 16진수 4줄, Verilog ``$readmemh``에 바로 넣을 수 있는 형식):
+
+[source,text]
+----
+00002083
+00402103
+002081b3
+00302423
+----
+
+각 줄을 직접 검증해 볼 수도 있습니다. 예를 들어 세 번째 줄 ``0x002081b3``을 이진수로 풀면 다음과 같습니다.
+
+* ``funct7 [31:25]`` = ``0000000``
+* ``rs2 [24:20]`` = ``00010`` (``x2``)
+* ``rs1 [19:15]`` = ``00001`` (``x1``)
+* ``funct3 [14:12]`` = ``000``
+* ``rd [11:7]`` = ``00011`` (``x3``)
+* ``opcode [6:0]`` = ``0110011`` (``0x33``, R-type → ``ADD``)
+
+[TIP]
+====
+*확인*: 4줄이 모두 정확히 8자리 소문자 16진수여야 합니다. ``00002083``, ``00402103``, ``002081b3``, ``00302423``이 순서대로 나오면, 다음 장 Verilator 테스트벤치의 ``$readmemh("prog.hex", imem)``에 그대로 먹일 준비가 끝난 것입니다.
+====
+
+=== 이 장에서 확정한 것
+
+* 16비트 독자 명령어 집합 대신 오픈 표준 **RV32I 핵심 17개 명령어 + ``custom-0`` 확장 1개**를 채택한 이유(``x0=0``, INT32 자연 정렬, 코프로세서 확장, 생태계 호환성, 인코딩 충돌 제거)를 정리했습니다.
+* 6개 기본 형식(R/I/S/B/U/J)과 ``custom-0``의 공식 비트 배치, ``signExt`` 헬퍼, ``encode``/``decode`` 함수, 정렬 전제(``immAligned``)를 포함한 왕복 정리(``decode_encode``)의 구조를 세웠습니다.
+* 손으로 작성한 4줄짜리 덧셈 프로그램을 Verilog ``$readmemh`` 호환 ``.hex`` 파일(``add.hex``)로 방출했습니다.
+
+다음 장에서는 이 32비트 RV32I 명령어 집합을 실제로 실행하는 단일 사이클 CPU를 설계하고, 방금 만든 ``add.hex``를 Verilator로 돌려 ``MEM[8]``에 ``MEM[0] + MEM[4]``가 저장되는지 확인합니다.

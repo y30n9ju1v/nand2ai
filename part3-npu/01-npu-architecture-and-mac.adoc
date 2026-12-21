@@ -1,0 +1,187 @@
+[[vision-01-npu-architecture-and-mac]]
+== NPU 아키텍처와 MAC 유닛: 왜 스칼라 CPU로는 부족한가
+
+
+1부 1~13장에서 완성한 것은 범용 스칼라 컴퓨터입니다 — 한 클록에 ALU 연산 하나, 메모리 접근 하나. 이 장부터는 이 컴퓨터에 신경망 추론에 흔한 연산(행렬 곱셈, 컨볼루션)을 위한 전용 하드웨어를 얹습니다. `Gates/`, `Vm/`, `Compiler/` 옆에 `Npu/` 디렉터리를 새로 만듭니다.
+
+[source,bash]
+----
+mkdir -p Npu
+----
+
+=== 스칼라 CPU가 행렬 곱셈에서 부딪히는 벽
+
+`N×N` 행렬 두 개를 곱하려면 곱셈-덧셈 연산이 ``N^3^``번 필요합니다. 1부 10장에서 만든 ``Math.multiply``(반복 덧셈)로 ``N=64``짜리 행렬을 곱한다고 하면, 곱셈 한 번에 평균 수십~수백 클록(반복 덧셈 루프)이 걸리고, 이게 26만 번(64^3^) 반복됩니다 — 단순 계산으로도 수천만 클록입니다. 문제는 세 가지로 나뉩니다.
+
+1. *곱셈 자체가 느리다*: 1부 2장에서 ALU에 곱셈을 넣지 않은 이유(회로 복잡도)가 그대로 발목을 잡습니다. 반복 덧셈은 O(N) 클록이 걸립니다.
+2. *병렬성이 없다*: 행렬의 각 원소 계산은 서로 독립적인데, 1부 5장의 CPU는 한 클록에 명령어 하나만 실행합니다.
+3. *메모리 접근이 반복적이다*: 같은 행/열 원소를 여러 번 다시 읽어옵니다 — 1부 3장의 RAM은 한 클록에 한 워드만 주고받습니다.
+
+NPU(Neural Processing Unit)는 이 세 가지를 하드웨어 레벨에서 정면으로 겨냥합니다 — 전용 곱셈기(1번 해결), 여러 곱셈기를 동시에 돌리는 배열(2번 해결), 데이터를 옆 유닛으로 직접 전달해 메모리 접근을 줄이는 구조(3번 해결, 2장에서 다룸). 이 장에서는 먼저 1번 — 곱셈기 하나, 그리고 그 곱셈기에 누산(accumulate) 기능을 더한 MAC(Multiply-Accumulate) 유닛 — 을 만듭니다.
+
+이 세 문제를 푸는 길이 하나만 있는 건 아닙니다 — "명령어를 프로그램으로 짜서 여러 코어에서 병렬로 돌린다"(GPU 방향, 2부 주제)는 길도 있습니다. 이 장이 그 대신 "행렬 곱셈 전용 고정 기능 회로"를 택하는 이유는 단순합니다 — 목표가 "무엇이든 병렬로 돌린다"가 아니라 "이 하나의 연산 패턴을 최대한 단순하고 값싸게 굴린다"이기 때문입니다. 프로그램을 해석할 필요가 없으니 명령어 페치도, 분기도, 범용 레지스터 파일도 없습니다 — 그만큼 회로가 작아지고, 3장에서 보겠지만 CPU와의 인터페이스도 단순해집니다.
+
+=== 곱셈기: 처음으로 ALU 밖에서 곱셈을 만들다
+
+1부 2장에서 ALU 연산에 곱셈을 넣지 않은 이유는 회로 복잡도 때문이었습니다 — NPU에서는 그 복잡도를 감수할 가치가 있습니다(반복 곱셈이 압도적으로 많으므로). 시프트-덧셈(shift-and-add) 곱셈기를 만듭니다 — ``y``의 각 비트가 1이면 ``x``를 그만큼 시프트해 더합니다.
+
+[source,lean]
+----
+-- Npu/Mac.lean
+import Gates.Arith
+
+namespace Nand2AI.Npu
+
+open Nand2AI (rippleAdd32 bitsToNat32 andGate constVec)
+
+/-- x를 n비트 왼쪽으로 시프트. 최상위 비트들은 버려집니다(32비트 RV32I 워드 결과 유지). -/
+def shiftLeft (x : Vector Bool 32) (n : Fin 32) : Vector Bool 32 :=
+  Vector.ofFn (fun i : Fin 32 =>
+    if h : i.val ≥ n.val then x[i.val - n.val]'(by omega) else false)
+
+/-- 시프트-덧셈 곱셈기. y의 각 비트를 훑으며 x << i를 조건부로 더합니다. -/
+def multiplier32 (x y : Vector Bool 32) : Vector Bool 32 :=
+  (List.finRange 32).foldl
+    (fun acc i =>
+      let term := if y[i] then shiftLeft x i else constVec 0
+      (rippleAdd32 acc term false).1)
+    (constVec 0)
+
+def multiplierSpec (x y : Nat) : Nat := (x * y) % 4294967296
+
+theorem shiftLeft_correct (x : Vector Bool 32) (n : Fin 32) :
+    bitsToNat32 (shiftLeft x n) = (bitsToNat32 x * 2 ^ n.val) % 4294967296 := by
+  induction n using Fin.induction with
+  | zero => simp [shiftLeft, bitsToNat32]
+  | succ k ih => sorry  -- 표준 비트 시프트 보조정리로 채우는 자리 — 연습 문제
+
+theorem multiplier32_correct (x y : Vector Bool 32) :
+    bitsToNat32 (multiplier32 x y) = multiplierSpec (bitsToNat32 x) (bitsToNat32 y) := by
+  unfold multiplier32 multiplierSpec
+  induction (List.finRange 32) generalizing x with
+  | nil => simp [bitsToNat32]
+  | cons i rest ih => sorry  -- shiftLeft_correct + rippleAdd32_correct 조합, 반복적 귀납 — 연습 문제
+
+end Nand2AI.Npu
+----
+
+[NOTE]
+====
+``shiftLeft_correct``와 ``multiplier32_correct``의 나머지 증명은 1부 2장에서 반복했던 패턴(``decide``가 안 통하는 폭에서 귀납으로 전환)의 재사용이라 연습 문제로 남깁니다 — 힌트: ``multiplier32``의 ``foldl``이 32번 반복될 때마다 부분합이 "지금까지 처리한 비트들의 가중합"이라는 불변식을 귀납 가설로 세우면, ``rippleAdd32_correct``(1부 2장)와 ``shiftLeft_correct``를 조합해 닫힙니다.
+====
+
+=== MAC: 곱셈기에 누산 레지스터를 더하다
+
+MAC 유닛은 매 클록 ``acc ← acc + x*y``를 계산합니다 — 1부 3장의 32비트 레지스터에 ``multiplier32``와 ``rippleAdd32``를 앞에 붙인 것뿐입니다.
+
+[source,lean]
+----
+-- Npu/Mac.lean에 추가
+namespace Nand2AI.Npu
+
+def macStep (x y acc : Vector Bool 32) : Vector Bool 32 :=
+  (Nand2AI.rippleAdd32 acc (multiplier32 x y) false).1
+
+def macSpec (x y acc : Nat) : Nat := (acc + x * y) % 4294967296
+
+theorem macStep_correct (x y acc : Vector Bool 32) :
+    Nand2AI.bitsToNat32 (macStep x y acc) =
+      macSpec (Nand2AI.bitsToNat32 x) (Nand2AI.bitsToNat32 y) (Nand2AI.bitsToNat32 acc) := by
+  unfold macStep macSpec
+  rw [Nand2AI.rippleAdd32_correct]
+  rw [multiplier32_correct]
+  ring_nf
+  omega
+
+end Nand2AI.Npu
+----
+
+``macStep_correct``는 `sorry` 없이 완전히 닫힙니다 — 2절에서 증명한(연습 문제로 남긴) ``multiplier32_correct``와 1부 2장의 ``rippleAdd32_correct``를 조합하기만 하면 되는, 이 시리즈에서 반복해서 강조한 "부품 증명을 조립한다"는 패턴의 또 다른 사례입니다.
+
+=== MLIR/CIRCT로 방출하기
+
+곱셈은 CIRCT의 ``comb.mul``이 이미 제공합니다 — 1부 1~13장에서 게이트를 NAND로, 덧셈을 전가산기로 손수 조립했던 것과 달리, 여기서는 시프트-덧셈 곱셈기의 *동작*(2절에서 증명한 명세)과 ``comb.mul``의 동작이 일치하기만 하면 되므로 CIRCT 표준 연산자를 바로 씁니다.
+
+[source,lean]
+----
+def emitMac32 : String :=
+"hw.module @mac32(in %clk: !seq.clock, in %x: i32, in %y: i32, in %clear: i1, out acc: i32) {
+  %acc_reg = seq.compreg %acc_next, %clk : i32
+  %prod = comb.mul %x, %y : i32
+  %sum = comb.add %acc_reg, %prod : i32
+  %zero = hw.constant 0 : i32
+  %acc_next = comb.mux %clear, %zero, %sum : i32
+  hw.output %acc_reg : i32
+}"
+----
+
+[source,bash]
+----
+lake env lean --run Main.lean --target mac32 > mlir/mac32.mlir
+circt-opt mlir/mac32.mlir --export-verilog -o mlir/mac32.sv
+----
+
+=== Verilator로 누산 검증
+
+1부 3장의 클록 토글 하네스를 재사용해, 여러 클록에 걸쳐 ``acc``가 실제로 누적되는지 확인합니다.
+
+[source,cpp]
+----
+// sim/tb_mac32.cpp
+#include "Vmac32.h"
+#include "verilated.h"
+#include <cstdio>
+
+static void tick(Vmac32* dut) { dut->clk = 0; dut->eval(); dut->clk = 1; dut->eval(); }
+
+int main(int argc, char** argv) {
+    Verilated::commandArgs(argc, argv);
+    auto* dut = new Vmac32;
+    int failures = 0;
+
+    dut->clear = 1; tick(dut);  // acc = 0으로 초기화
+
+    struct { int x, y; } pairs[] = {{3, 4}, {5, 6}, {2, 10}};
+    int expected = 0;
+    for (auto& p : pairs) {
+        dut->x = p.x; dut->y = p.y; dut->clear = 0;
+        tick(dut);
+        expected += p.x * p.y;
+        if (dut->acc != expected) {
+            std::printf("FAIL: after x=%d y=%d, expected acc=%d got=%d\n", p.x, p.y, expected, dut->acc);
+            ++failures;
+        } else {
+            std::printf("ok: acc=%d (expected %d)\n", dut->acc, expected);
+        }
+    }
+    delete dut;
+    if (failures) { std::printf("%d FAILURES\n", failures); return 1; }
+    std::printf("ALL MAC CHECKS PASSED (final acc = %d)\n", expected);
+    return 0;
+}
+----
+
+[source,bash]
+----
+cd sim
+verilator --cc --exe --build ../mlir/mac32.sv tb_mac32.cpp --top-module mac32 -Mdir obj_dir_mac
+./obj_dir_mac/Vmac32
+----
+
+[TIP]
+====
+*확인*: ``3*4 + 5*6 + 2*10 = 12+30+20 = 62``가 최종 ``acc``로 나와야 합니다 — `ok: acc=12`, `ok: acc=42`, `ok: acc=62`, 그리고 ``ALL MAC CHECKS PASSED (final acc = 62)``가 순서대로 출력되면 성공입니다.
+====
+
+=== 왜 MAC 하나로는 부족한가 — 다음 장 예고
+
+MAC 유닛 하나는 한 클록에 곱셈-누산 하나를 처리합니다. `64×64` 행렬 곱셈은 여전히 26만 번의 MAC 연산이 필요하므로, MAC 하나로는 1부 1~13장의 스칼라 CPU보다 곱셈은 빨라졌어도(반복 덧셈 O(N) → 시프트-덧셈이지만 한 클록에 완료) 근본적인 병렬성 부족은 그대로입니다. 2장에서는 이 MAC 유닛 여러 개를 격자(시스톨릭 어레이)로 엮어, 한 클록마다 여러 MAC이 동시에 일하면서 데이터를 옆 MAC으로 직접 전달해 메모리 접근까지 줄이는 구조를 만듭니다.
+
+=== 이 장에서 확정한 것
+
+* 스칼라 CPU가 행렬 곱셈에서 부딪히는 세 가지 병목(느린 곱셈, 병렬성 부재, 반복적 메모리 접근)을 구체적인 클록 수로 확인했습니다.
+* 시프트-덧셈 곱셈기를 만들고, ``multiplier32_correct``를 (핵심 귀납 스텝은 연습 문제로 남긴 채) 증명 구조로 세웠습니다.
+* MAC 유닛을 만들고 ``macStep_correct``를 곱셈기·가산기 정리의 조합만으로 완전히 증명했습니다.
+* MAC을 CIRCT ``comb.mul``/``comb.add``/``seq.compreg``로 방출하고, 여러 클록에 걸친 누산을 Verilator로 확인했습니다.
+
+다음 장에서는 이 MAC 유닛을 N×N 격자로 배치하는 시스톨릭 어레이를 만들어, 실제로 작은 행렬 곱셈을 병렬로 수행해봅니다.

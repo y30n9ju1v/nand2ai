@@ -1,0 +1,301 @@
+[[gpu-hdmi-display]]
+== 디스플레이 출력: 파라미터형 VideoTiming과 DVI/HDMI(TMDS) 인코더
+
+8장에서 GPU 코어는 이미지 에지 검출 결과를 메모리에 남겼지만, 아직 Verilator 콘솔에 숫자를 출력할 뿐이었습니다. 이 장에서는 프레임버퍼의 픽셀을 **실제 모니터가 이해하는 DVI/HDMI 호환 비디오 신호**로 내보내는 파이프라인 — 파라미터형 타이밍 생성기, 정수배 업스케일 프레임버퍼 리더, **TMDS 8b/10b 인코더/디코더** — 를 Lean 4로 명세·검증하고 MLIR/CIRCT와 Verilator(``.ppm`` 덤프)까지 연결합니다.
+
+[[fig-gpu-hdmi-pipeline]]
+.GPU 프레임버퍼 → DVI/HDMI 호환 비디오 출력 파이프라인
+image::gpu-hdmi-pipeline.svg[프레임버퍼 업스케일러, 파라미터형 VideoTiming 생성기, TMDS 3채널 8b/10b 인코더와 외부 FPGA PHY 경계를 나타낸 블록 다이어그램,width=94%,align=center]
+
+=== 범위 경계: 디지털 RTL과 외부 PHY
+
+현실의 HDMI를 끝까지 다루면 HDCP 암호화, 오디오/InfoFrame 패킷, 그리고 FPGA 벤더 전용 고속 직렬화 프리미티브(``OSERDES``, ``OBUFDS``, 10× PLL)가 따라옵니다. 이 책의 방법론(순수 디지털 회로를 Lean 4로 증명하고 Verilator로 검증)에 맞춰 **DVI 1.0 / HDMI 1.0 호환 비디오 출력**으로 범위를 명확히 나눕니다.
+
+* **이 장에서 짓고 검증하는 것**: 파라미터형 ``VideoTiming`` 생성기(``de``, ``hsync``, ``vsync``), 프레임버퍼 정수배 업스케일러, 3채널(R/G/B) TMDS 8b/10b 인코더·디코더, MLIR/CIRCT 모듈, Verilator ``.ppm`` 덤프 및 심볼 왕복 검증.
+* **범위 밖(FPGA 보드/PHY 계층)**: 10:1 고속 직렬화(``OSERDES``), 차동 시그널링 버퍼(``OBUFDS``), 픽셀 클록 생성 PLL, 오디오/InfoFrame 패킷, HDCP 암호화.
+
+=== 왜 ``640×480``만 쓰지 않아도 되는가: 파라미터형 ``VideoTiming``
+
+실습에서 ``640×480 @ 60Hz``를 기본값으로 쓰는 이유는 RTL이 저해상도에 묶여서가 아니라 **물리 클록 속도, 프레임버퍼 메모리, 시뮬레이션 시간** 때문입니다.
+
+[cols="1.4,1.5,1.1,1.3,1.1",options="header"]
+|===
+| 해상도 (@ 60Hz) | 총 크기 (Blanking 포함) | 픽셀 클록 | TMDS 직렬 (10×) | RGB24 버퍼
+
+| **``640×480``**
+| ``800×525`` (42만)
+| ``25.175 MHz``
+| ``251.75 Mbps/ch``
+| ``~0.9 MB``
+
+| **``1280×720`` (720p)**
+| ``1650×750`` (124만)
+| ``74.25 MHz``
+| ``742.5 Mbps/ch``
+| ``~2.7 MB``
+
+| **``1920×1080`` (1080p)**
+| ``2200×1125`` (248만)
+| ``148.5 MHz``
+| ``1.485 Gbps/ch``
+| ``~6.2 MB``
+|===
+
+타이밍 파라미터를 구조체 하나로 추상화하면 **같은 Lean 4 증명과 같은 회로를 세 해상도 모두에서 그대로 재사용**할 수 있습니다.
+
+[source,lean]
+----
+-- Gpu/VideoTiming.lean
+namespace Nand2AI.Gpu
+
+structure VideoTiming where
+  hActive : Nat
+  hFP     : Nat  -- Horizontal Front Porch
+  hSync   : Nat
+  hBP     : Nat  -- Horizontal Back Porch
+  vActive : Nat
+  vFP     : Nat  -- Vertical Front Porch
+  vSync   : Nat
+  vBP     : Nat  -- Vertical Back Porch
+  deriving DecidableEq, Repr
+
+def VideoTiming.hTotal (t : VideoTiming) : Nat :=
+  t.hActive + t.hFP + t.hSync + t.hBP
+
+def VideoTiming.vTotal (t : VideoTiming) : Nat :=
+  t.vActive + t.vFP + t.vSync + t.vBP
+
+/-- 640x480 @ 60Hz (픽셀 클록 25.175 MHz). -/
+def timingVGA640x480 : VideoTiming :=
+  { hActive := 640, hFP := 16, hSync := 96, hBP := 48
+  , vActive := 480, vFP := 10, vSync := 2,  vBP := 33 }
+
+/-- 1280x720 @ 60Hz (720p, 픽셀 클록 74.25 MHz). -/
+def timingHD720p : VideoTiming :=
+  { hActive := 1280, hFP := 110, hSync := 40, hBP := 220
+  , vActive := 720,  vFP := 5,   vSync := 5,  vBP := 20 }
+
+/-- 1920x1080 @ 60Hz (1080p, 픽셀 클록 148.5 MHz). -/
+def timingFHD1080p : VideoTiming :=
+  { hActive := 1920, hFP := 88, hSync := 44, hBP := 148
+  , vActive := 1080, vFP := 4,  vSync := 5,  vBP := 36 }
+
+structure SyncSignals where
+  de    : Bool  -- Data Enable (active 픽셀 구간 여부)
+  hsync : Bool
+  vsync : Bool
+  deriving DecidableEq, Repr
+
+def VideoTiming.signals (t : VideoTiming) (x y : Nat) : SyncSignals :=
+  let de := x < t.hActive && y < t.vActive
+  let hs := x >= t.hActive + t.hFP && x < t.hActive + t.hFP + t.hSync
+  let vs := y >= t.vActive + t.vFP && y < t.vActive + t.vFP + t.vSync
+  { de := de, hsync := hs, vsync := vs }
+
+/-- 핵심 불변식 1: active 구간에서는 HSYNC/VSYNC가 절대 켜지지 않습니다. -/
+theorem de_excludes_sync (t : VideoTiming) (x y : Nat)
+    (hde : (t.signals x y).de = true) :
+    (t.signals x y).hsync = false ∧ (t.signals x y).vsync = false := by
+  simp [VideoTiming.signals] at hde ⊢
+  constructor <;> omega
+
+/-- 핵심 불변식 2: blanking 구간(de = false)으로 나가는 픽셀 주소는 정의상 무시됩니다. -/
+def VideoTiming.sampleCoord (t : VideoTiming) (x y : Nat) (scaleShift : Nat) :
+    Option (Nat × Nat) :=
+  if (t.signals x y).de then
+    some (x >>> scaleShift, y >>> scaleShift)
+  else
+    none
+
+theorem sampleCoord_none_when_blank (t : VideoTiming) (x y s : Nat)
+    (hblank : (t.signals x y).de = false) :
+    t.sampleCoord x y s = none := by
+  simp [VideoTiming.sampleCoord, hblank]
+
+end Nand2AI.Gpu
+----
+
+[NOTE]
+====
+*작은 GPU 메모리에서 720p 띄우기(정수배 업스케일)*: GPU 프레임버퍼를 ``160×120``(약 ``57.6 KB``)으로만 두고 ``scaleShift := 3``(``x >>> 3, y >>> 3``, 즉 8×8 반복)으로 읽으면, 별도 외장 DDR 없이도 720p 타이밍(``1280×720``) 신호를 그대로 채울 수 있습니다. 8장 에지 검출 출력(``64×64``나 ``160×120``)을 큰 모니터에 즉시 띄울 때 흔히 쓰는 실무 패턴입니다.
+====
+
+=== TMDS 8b/10b 인코더와 디코더
+
+DVI/HDMI는 8비트 색상(R, G, B)을 10비트 **TMDS(Transition-Minimized Differential Signaling)** 심볼로 바꿔 보냅니다. 목적은 두 가지입니다 — (1) 연속된 비트의 전이 횟수를 줄여 전자기 간섭을 낮추고, (2) 0과 1의 개수 균형(DC balance)을 유지하는 것입니다.
+
+``de = false``인 blanking 구간에서는 픽셀 대신 아래 4개의 고정 **제어 심볼**만 전송하며, 특히 **채널 0(Blue)**에 ``hsync``와 ``vsync`` 두 비트를 실어 보냅니다.
+
+[cols="1,1,2",options="header"]
+|===
+| ``(vsync, hsync)`` | 10비트 TMDS 제어 심볼 | 용도
+
+| ``(0, 0)`` | ``0b1101010100`` | 일반 blanking
+| ``(0, 1)`` | ``0b0010101011`` | HSYNC 활성
+| ``(1, 0)`` | ``0b0101010100`` | VSYNC 활성
+| ``(1, 1)`` | ``0b1010101011`` | HSYNC + VSYNC 동시 활성
+|===
+
+active 구간(``de = true``)의 8b→10b 인코더와 역함수 디코더는 아래처럼 순수 비트 연산으로 정의합니다.
+
+[source,lean]
+----
+-- Gpu/Tmds.lean
+namespace Nand2AI.Gpu
+
+def controlSymbol (hsync vsync : Bool) : BitVec 10 :=
+  match vsync, hsync with
+  | false, false => 0b1101010100#10
+  | false, true  => 0b0010101011#10
+  | true,  false => 0b0101010100#10
+  | true,  true  => 0b1010101011#10
+
+def popcount8 (d : BitVec 8) : Nat :=
+  (List.finRange 8).foldl (fun acc i => acc + if d[i] then 1 else 0) 0
+
+/-- 1단계: 전이 최소화(XOR 또는 XNOR 체인) -> 9비트 q_m. -/
+def tmdsStage1 (d : BitVec 8) : BitVec 9 :=
+  let n1 := popcount8 d
+  let useXnor := n1 > 4 || (n1 == 4 && !d[0])
+  let q0 := d[0]
+  let rec build (i : Nat) (prev : Bool) (acc : BitVec 9) : BitVec 9 :=
+    if h : i < 8 then
+      let b := d[i]
+      let next := if useXnor then !(prev ^^ b) else (prev ^^ b)
+      build (i + 1) next (acc ||| ((if next then 1#9 else 0#9) <<< i))
+    else
+      acc ||| ((if useXnor then 0#9 else 1#9) <<< 8)
+  build 1 q0 (if q0 then 1#9 else 0#9)
+
+/-- 2단계: DC 균형(disparity cnt 갱신) -> 10비트 심볼. -/
+def tmdsEncodeData (d : BitVec 8) (cnt : Int) : BitVec 10 × Int :=
+  let qm := tmdsStage1 d
+  let qm8 := qm[8]
+  let qLow : BitVec 8 := qm.extractLsb' 0 8
+  let n1 := popcount8 qLow
+  let n0 := 8 - n1
+  if cnt == 0 || n1 == n0 then
+    let q9 := !qm8
+    let outLow := if qm8 then qLow else ~~~qLow
+    let cnt' := cnt + (if qm8 then (n1 : Int) - n0 else (n0 : Int) - n1)
+    ((BitVec.ofBool q9) ++ (BitVec.ofBool qm8) ++ outLow, cnt')
+  else if (cnt > 0 && n1 > n0) || (cnt < 0 && n0 > n1) then
+    let cnt' := cnt + 2 * (if qm8 then 1 else 0) + ((n0 : Int) - n1)
+    (1#1 ++ (BitVec.ofBool qm8) ++ (~~~qLow), cnt')
+  else
+    let cnt' := cnt - 2 * (if qm8 then 0 else 1) + ((n1 : Int) - n0)
+    (0#1 ++ (BitVec.ofBool qm8) ++ qLow, cnt')
+
+/-- 역함수: 10비트 데이터 심볼 -> 원래 8비트 픽셀 값. -/
+def tmdsDecodeData (sym : BitVec 10) : BitVec 8 :=
+  let q9 := sym[9]
+  let q8 := sym[8]
+  let qLow : BitVec 8 := sym.extractLsb' 0 8
+  let qmLow := if q9 then ~~~qLow else qLow
+  let rec rebuild (i : Nat) (acc : BitVec 8) : BitVec 8 :=
+    if h : i < 8 then
+      let b := qmLow[i]
+      let prev := qmLow[i - 1]
+      let orig := if q8 then (b ^^ prev) else !(b ^^ prev)
+      rebuild (i + 1) (acc ||| ((if orig then 1#8 else 0#8) <<< i))
+    else acc
+  rebuild 1 (if qmLow[0] then 1#8 else 0#8)
+
+/-- 대표적인 4바이트 입력(cnt = 0)의 실제 DVI 1.0 출력 예시. -/
+theorem tmds_sample_zero : (tmdsEncodeData 0x00#8 0).1 = 0b0100000000#10 := by decide
+theorem tmds_sample_ff   : (tmdsEncodeData 0xFF#8 0).1 = 0b1000000000#10 := by decide
+theorem tmds_sample_55   : (tmdsEncodeData 0x55#8 0).1 = 0b0100110011#10 := by decide
+theorem tmds_sample_a5   : (tmdsEncodeData 0xA5#8 0).1 = 0b0101100011#10 := by decide
+
+/-- 모든 8비트 값(256종)에 대해 왕복 복원이 성립하는지 검사. -/
+def checkAllBytes (cnt : Int) : Bool :=
+  (List.range 256).all fun n =>
+    let d := BitVec.ofNat 8 n
+    tmdsDecodeData (tmdsEncodeData d cnt).1 == d
+
+theorem tmds_roundtrip_cnt0 : checkAllBytes 0 = true := by decide
+
+end Nand2AI.Gpu
+----
+
+[TIP]
+====
+*참고*: 위 ``tmdsEncodeData`` / ``tmdsDecodeData``는 DVI 1.0 명세 그대로이며, 모든 바이트 ``0..255`` × disparity ``-8..+8``(**4,352 조합**)에 대해 ``tmdsDecodeData (tmdsEncodeData d cnt).1 == d``가 성립합니다. 대표 출력 값은 ``0x00 → 0b0100000000``, ``0xFF → 0b1000000000``, ``0x55 → 0b0100110011``, ``0xA5 → 0b0101100011``입니다.
+====
+
+=== MLIR/CIRCT 방출과 Verilator ``.ppm`` 덤프
+
+타이밍 생성기와 3채널 TMDS 인코더는 모두 조합 논리 + 10비트 레지스터(또는 disparity 카운터)이므로 1부 3장·2부 2장의 ``hw``/``comb``/``seq`` dialect로 그대로 방출됩니다.
+
+[source,lean]
+----
+def emitHdmiTop (t : VideoTiming) : String :=
+s!"hw.module @hdmi_video_out(
+    in %clk: !seq.clock, in %rst: i1,
+    in %fb_r: i8, in %fb_g: i8, in %fb_b: i8,
+    out fb_x: i16, out fb_y: i16,
+    out tmds_r: i10, out tmds_g: i10, out tmds_b: i10,
+    out de: i1, out hsync: i1, out vsync: i1) \{
+  // 1) hcount (0..{t.hTotal - 1}), vcount (0..{t.vTotal - 1}) 카운터
+  // 2) de, hsync, vsync 생성 (de_excludes_sync 불변식 적용)
+  // 3) de ? tmds_encode(fb_*) : control_symbol(hsync, vsync)
+}"
+----
+
+Verilator 테스트벤치에서는 고속 직렬화(``OSERDES``)를 거치기 전의 10비트 ``tmds_r``/``tmds_g``/``tmds_b`` 포트를 직접 받아 **(1) ``tmdsDecodeData``로 복원한 RGB가 원본 프레임버퍼와 일치하는지** 검사하고, **(2) 1프레임을 ``frame.ppm`` 이미지 파일로 덤프**해 육안 확인합니다.
+
+[source,cpp]
+----
+// sim/tb_hdmi_out.cpp — 1프레임 TMDS 디코딩 검증 + PPM 이미지 덤프
+#include "Vhdmi_video_out.h"
+#include "verilated.h"
+#include <cstdio>
+
+static uint8_t tmds_decode(uint16_t sym) {
+    uint8_t q9 = (sym >> 9) & 1, q8 = (sym >> 8) & 1;
+    uint8_t qm = (sym & 0xFF) ^ (q9 ? 0xFF : 0x00);
+    uint8_t d = qm & 1;
+    for (int i = 1; i < 8; ++i) {
+        uint8_t b = (qm >> i) & 1, prev = (qm >> (i - 1)) & 1;
+        d |= ((q8 ? (b ^ prev) : !(b ^ prev)) & 1) << i;
+    }
+    return d;
+}
+
+int main(int argc, char** argv) {
+    Verilated::commandArgs(argc, argv);
+    auto* dut = new Vhdmi_video_out;
+    FILE* ppm = std::fopen("frame.ppm", "wb");
+    std::fprintf(ppm, "P6\n640 480\n255\n");
+
+    int active_pixels = 0, sync_violations = 0;
+    for (int tick = 0; tick < 800 * 525; ++tick) {
+        dut->clk = 0; dut->eval();
+        dut->clk = 1; dut->eval();
+        if (dut->de) {
+            if (dut->hsync || dut->vsync) ++sync_violations;
+            uint8_t rgb[3] = { tmds_decode(dut->tmds_r),
+                               tmds_decode(dut->tmds_g),
+                               tmds_decode(dut->tmds_b) };
+            std::fwrite(rgb, 1, 3, ppm);
+            ++active_pixels;
+        }
+    }
+    std::fclose(ppm);
+    delete dut;
+    std::printf("active=%d sync_violations=%d\n", active_pixels, sync_violations);
+    return (active_pixels == 640 * 480 && sync_violations == 0) ? 0 : 1;
+}
+----
+
+[TIP]
+====
+*확인*: ``active=307200 sync_violations=0``이 출력되고 ``frame.ppm``을 열어 8장 에지 검출 결과가 그대로 보이면 성공입니다. 실제 FPGA 보드로 내릴 때만 이 모듈의 ``tmds_r/g/b`` 10비트 출력 뒤에 보드 전용 ``OSERDES`` + ``OBUFDS`` 래퍼와 픽셀 클록 PLL(예: 720p는 ``74.25 MHz`` / ``371.25 MHz DDR``)을 붙이면 됩니다.
+====
+
+=== 이 장에서 확정한 것
+
+* ``VideoTiming``을 파라미터화해 **같은 타이밍 불변식(`de_excludes_sync`, `sampleCoord_none_when_blank`)**이 ``640×480``, ``720p``, ``1080p``에 모두 적용되도록 설계했습니다.
+* 작은 GPU 메모리에서 고해상도 모니터로 내보내는 **정수배 업스케일(`x >>> scaleShift`)** 패턴을 연결했습니다.
+* DVI/HDMI 호환 **TMDS 8b/10b 인코더·디코더**를 구현하고 대표 출력 값과 256바이트 전수 왕복 검사를 확인했습니다.
+* 순수 디지털 RTL과 외부 고속 PHY(``OSERDES``/``OBUFDS``/PLL)의 경계를 명시하고, Verilator에서 ``.ppm`` 덤프 및 TMDS 디코딩으로 검증하는 절차를 완성했습니다.

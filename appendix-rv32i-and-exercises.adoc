@@ -1,0 +1,146 @@
+[appendix]
+[[appendix-rv32i-and-exercises]]
+== RV32I 치트시트, 생태계 교차검증, 연습 문제 인덱스
+
+이 부록은 1~4부를 읽으며 반복해서 찾아보는 **RV32I 명령어 인코딩 요약**, **오픈 소스 도구(`spike`·`riscv-tests`) 교차검증 가이드**, 그리고 본문에 의도적으로 남긴 **``sorry`` 연습 문제 17건 전체 목록**을 한 곳에 모은 참조 자료입니다.
+
+=== RV32I 핵심 명령어 17종 + ``custom-0`` 요약
+
+[cols="1,1,1,1,2",options="header"]
+|===
+| 형식 | opcode | 명령어 | funct3 / funct7 | 핵심 동작
+
+| R-type
+| ``0b0110011``
+| ``ADD`` / ``SUB``
+| ``000`` / ``0000000`` · ``0100000``
+| ``rd ← rs1 ± rs2``
+
+| R-type
+| ``0b0110011``
+| ``SLL`` / ``SRL``
+| ``001`` / ``101`` (``0000000``)
+| ``rd ← rs1 ≪/≫ (rs2 & 31)``
+
+| R-type
+| ``0b0110011``
+| ``SLT``
+| ``010`` / ``0000000``
+| 부호 있는 ``rs1 < rs2 ? 1 : 0``
+
+| R-type
+| ``0b0110011``
+| ``XOR`` / ``OR`` / ``AND``
+| ``100`` / ``110`` / ``111`` (``0000000``)
+| 비트 단위 논리 연산
+
+| I-type
+| ``0b0010011``
+| ``ADDI``
+| ``000`` / —
+| ``rd ← rs1 + signExt(imm12)``
+
+| I-type
+| ``0b0000011``
+| ``LW``
+| ``010`` / —
+| ``rd ← mem[rs1 + signExt(imm12)]`` (4B 정렬)
+
+| I-type
+| ``0b1100111``
+| ``JALR``
+| ``000`` / —
+| ``rd ← pc+4``, ``pc ← (rs1 + imm) & ~1``
+
+| S-type
+| ``0b0100011``
+| ``SW``
+| ``010`` / —
+| ``mem[rs1 + signExt(imm12)] ← rs2`` (4B 정렬)
+
+| B-type
+| ``0b1100011``
+| ``BEQ`` / ``BNE`` / ``BLT``
+| ``000`` / ``001`` / ``100``
+| 조건 성립 시 ``pc ← pc + signExt(imm13)``
+
+| U-type
+| ``0b0110111``
+| ``LUI``
+| — / —
+| ``rd ← imm20 ≪ 12``
+
+| J-type
+| ``0b1101111``
+| ``JAL``
+| — / —
+| ``rd ← pc+4``, ``pc ← pc + signExt(imm21)``
+
+| Custom-0
+| ``0b0001011``
+| ``custom0``
+| 사용자 정의
+| 2~4부 GPU/NPU 코프로세서 명령어 예약
+|===
+
+=== RV32I 주요 ABI 레지스터 별칭
+
+[cols="1,1,2,1",options="header"]
+|===
+| 번호 | ABI 이름 | 용도 | 보존 주체
+
+| ``x0`` | ``zero`` | 항상 ``0`` (쓰기 무시 불변식) | 하드웨어 고정
+| ``x1`` | ``ra`` | 복귀 주소 (return address) | 호출자(Caller)
+| ``x2`` | ``sp`` | 스택 포인터 (4바이트 정렬) | 피호출자(Callee)
+| ``x5``–``x7``, ``x28``–``x31`` | ``t0``–``t6`` | 임시 레지스터 | 호출자(Caller)
+| ``x8``–``x9``, ``x18``–``x27`` | ``s0``–``s11`` | 보존 레지스터 (VM ``LCL``/``ARG``/``THIS``/``THAT``) | 피호출자(Callee)
+| ``x10``–``x17`` | ``a0``–``a7`` | 함수 인자 · 반환값 | 호출자(Caller)
+|===
+
+=== ``spike`` 및 ``riscv-tests`` 교차검증 가이드
+
+오픈 표준 ``RV32I``를 채택한 가장 큰 이점은, 1부 5장에서 만든 ``CpuState.step``과 Verilator 시뮬레이션을 **외부 표준 참조 구현**과 나란히 대조할 수 있다는 점입니다.
+
+[source,bash]
+----
+# 1. 표준 RISC-V 어셈블러/objdump로 4장·6장 인코딩 교차 확인
+riscv64-unknown-elf-as -march=rv32i -mabi=ilp32 add.s -o add.o
+riscv64-unknown-elf-objdump -d add.o
+# 기대: 00002083 (lw x1,0(x0)), 00402103 (lw x2,4(x0)), 002081b3 (add x3,x1,x2), 00302423 (sw x3,8(x0))
+
+# 2. spike 참조 시뮬레이터로 실행 트레이스 비교 (rv32i ELF 기준)
+spike --isa=rv32i --log-commits add.elf
+
+# 3. 공식 riscv-tests (rv32ui-p-*)에서 본 책의 17종 서브셋 통과 여부 확인
+#    add, sub, sll, slt, xor, srl, or, and, addi, lw, sw, beq, bne, blt, lui, jal, jalr
+----
+
+[TIP]
+====
+표준 ``gcc``/``llvm``으로 컴파일한 프로그램과 대조할 때는 ``-march=rv32i -mabi=ilp32 -fno-builtin`` 옵션을 사용해 곱셈(``M`` 확장)이나 바이트 로드(``LB``/``SB``)가 섞이지 않도록 제한하세요.
+====
+
+=== 전권 ``sorry`` 연습 문제 인덱스 (총 17건, ``axiom`` 0건)
+
+[cols="18,29,22,7",options="header"]
+|===
+| 부 / 파일 | 대상 선언 | 핵심 아이디어 | 난이도
+
+| 1부 ``04-machine-language`` | ``decode_encode`` | B/J 정렬 전제 하 ``extractLsb'`` 재결합 | 중
+| 2부 ``03-warp-scheduler`` | ``iterateNext_&#8203;closed_form`` | 모듈러 순회 닫힌 식 귀납 | 하
+| 2부 ``03-warp-scheduler`` | ``no_warp_starves`` | ``numWarps`` 상한 내 실행 보장 | 중
+| 2부 ``04-shared-memory`` | ``scatterWrite_correct`` | 단사(``injective``) 가정 하 무충돌 보존 | 중
+| 2부 ``04-shared-memory`` | 반례 ``example`` | 상수 주소 충돌 반례 구성 | 하
+| 2부 ``05-tiling`` | ``tiled_matmul_correct`` | ``List.range`` 타일 분할·결합 | 중
+| 2부 ``05-tiling`` | ``processTile_&#8203;loop_correct`` | ``foldl`` ↔ ``List.sum`` 변환 | 중
+| 3부 ``01-npu-architecture-and-mac`` | ``shiftLeft_correct`` | 비트 시프트의 ``2^k`` 곱셈 동치 | 중
+| 3부 ``01-npu-architecture-and-mac`` | ``multiplier32_correct`` | 시프트-덧셈 곱셈기 귀납 | 상
+| 3부 ``02-systolic-array`` | ``systolic_partial_sum`` | 사이클 ``T``에 대한 부분합 귀납 | 상
+| 3부 ``04-quantization-fixed-point`` | ``mac32Step`` | INT8×INT8 + 32비트 가산기 연결 | 중
+| 3부 ``06-image-processing-pipeline`` | ``im2col_matches_conv`` | ``List.flatMap`` 순회 순서 재정렬 | 중
+| 3부 ``08-quantization-error-propagation`` | ``sum_error_bound`` | 리스트 합 삼각부등식 귀납 | 하
+| 4부 ``01-attention-as-matmul`` | ``project_identity`` | ``List.sum_eq_single`` 필터링 | 하
+| 4부 ``02-softmax-approximation`` | ``approxExp_monotonic`` | 단조 LUT ``find?`` 구간 비교 | 중
+| 4부 ``04-dynamic-sequence-length`` | ``padded_position_&#8203;gets_min_weight`` | 패딩 마스킹 후 최소 가중치 | 하
+| 4부 ``05-kv-cache`` | ``kv_cache_correct`` | 이전 ``K``/``V`` 불변성 + 끝 원소 추가 | 하
+|===

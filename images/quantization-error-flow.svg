@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 265" font-family="KoPubWorldDotum, sans-serif">
+  <defs>
+    <marker id="a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <marker id="a5r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#be123c"/>
+    </marker>
+  </defs>
+
+  <rect width="820" height="265" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="410" y="28" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0f172a">양자화 오차 전파 체인과 행동·토큰 의사결정 마진</text>
+
+  <!-- Row 1: FP32 reference -->
+  <text x="44" y="79" font-size="10.8" font-weight="700" fill="#0369a1">FP32 기준</text>
+  <rect x="128" y="56" width="110" height="40" rx="6" fill="#e0f2fe" stroke="#0369a1" stroke-width="1.3"/>
+  <text x="183" y="80" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0c4a6e">입력 x</text>
+
+  <rect x="276" y="56" width="122" height="40" rx="6" fill="#e0f2fe" stroke="#0369a1" stroke-width="1.3"/>
+  <text x="337" y="80" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0c4a6e">레이어 1 (실수)</text>
+
+  <rect x="436" y="56" width="122" height="40" rx="6" fill="#e0f2fe" stroke="#0369a1" stroke-width="1.3"/>
+  <text x="497" y="80" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0c4a6e">레이어 L (실수)</text>
+
+  <rect x="598" y="56" width="184" height="40" rx="6" fill="#e0f2fe" stroke="#0369a1" stroke-width="1.4"/>
+  <text x="690" y="74" text-anchor="middle" font-size="10.2" font-weight="700" fill="#0c4a6e">기준 로짓 y*</text>
+  <text x="690" y="89" text-anchor="middle" font-size="9.2" font-family="D2Coding, monospace" fill="#075985">top1 - top2 = Δ (마진)</text>
+
+  <line x1="238" y1="76" x2="274" y2="76" stroke="#475569" stroke-width="1.4" marker-end="url(#a5)"/>
+  <line x1="398" y1="76" x2="434" y2="76" stroke="#475569" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#a5)"/>
+  <line x1="558" y1="76" x2="596" y2="76" stroke="#475569" stroke-width="1.4" marker-end="url(#a5)"/>
+
+  <!-- Row 2: INT8 NPU -->
+  <text x="44" y="169" font-size="10.8" font-weight="700" fill="#0f766e">INT8 NPU</text>
+  <rect x="128" y="146" width="110" height="40" rx="6" fill="#ccfbf1" stroke="#0f766e" stroke-width="1.3"/>
+  <text x="183" y="170" text-anchor="middle" font-size="10.5" font-weight="700" fill="#115e59">양자화 x'</text>
+
+  <rect x="276" y="146" width="122" height="40" rx="6" fill="#ccfbf1" stroke="#0f766e" stroke-width="1.3"/>
+  <text x="337" y="170" text-anchor="middle" font-size="10.5" font-weight="700" fill="#115e59">MAC · Requant 1</text>
+
+  <rect x="436" y="146" width="122" height="40" rx="6" fill="#ccfbf1" stroke="#0f766e" stroke-width="1.3"/>
+  <text x="497" y="170" text-anchor="middle" font-size="10.5" font-weight="700" fill="#115e59">MAC · Requant L</text>
+
+  <rect x="598" y="146" width="184" height="40" rx="6" fill="#ecfdf5" stroke="#047857" stroke-width="1.4"/>
+  <text x="690" y="164" text-anchor="middle" font-size="10.2" font-weight="700" fill="#065f46">근사 로짓 ŷ</text>
+  <text x="690" y="179" text-anchor="middle" font-size="9.2" font-family="D2Coding, monospace" fill="#047857">argmax(ŷ) == argmax(y*)</text>
+
+  <line x1="238" y1="166" x2="274" y2="166" stroke="#475569" stroke-width="1.4" marker-end="url(#a5)"/>
+  <line x1="398" y1="166" x2="434" y2="166" stroke="#475569" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#a5)"/>
+  <line x1="558" y1="166" x2="596" y2="166" stroke="#475569" stroke-width="1.4" marker-end="url(#a5)"/>
+
+  <!-- Vertical error bounds -->
+  <line x1="183" y1="98" x2="183" y2="144" stroke="#be123c" stroke-width="1.3" stroke-dasharray="3 2" marker-end="url(#a5r)"/>
+  <text x="192" y="125" font-size="9.6" font-family="D2Coding, monospace" fill="#be123c">≤ ε₀</text>
+
+  <line x1="337" y1="98" x2="337" y2="144" stroke="#be123c" stroke-width="1.3" stroke-dasharray="3 2" marker-end="url(#a5r)"/>
+  <text x="346" y="125" font-size="9.6" font-family="D2Coding, monospace" fill="#be123c">≤ ε₁</text>
+
+  <line x1="497" y1="98" x2="497" y2="144" stroke="#be123c" stroke-width="1.3" stroke-dasharray="3 2" marker-end="url(#a5r)"/>
+  <text x="506" y="125" font-size="9.6" font-family="D2Coding, monospace" fill="#be123c">≤ ε_L</text>
+
+  <!-- Decision bound bar -->
+  <rect x="128" y="206" width="654" height="38" rx="7" fill="#fff1f2" stroke="#e11d48" stroke-width="1.2"/>
+  <text x="455" y="229" text-anchor="middle" font-size="11" font-weight="700" fill="#881337">보존 조건 (Lean 4 정리):   2 · ε_total &lt; Δ  ⇒  양자화 오차가 커져도 최종 선택(행동 · 토큰)은 동일</text>
+</svg>

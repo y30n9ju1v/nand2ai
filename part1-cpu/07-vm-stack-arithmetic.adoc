@@ -1,0 +1,206 @@
+[[cpu-07-vm-stack-arithmetic]]
+== 가상 머신 I: 스택 산술
+
+
+`Vm/` 디렉터리를 새로 만들고, 이 장의 코드 생성기가 만드는 것은 6장 파서가 그대로 읽을 수 있는 어셈블리 텍스트(``AsmInstr`` 목록이 아니라 ``String``)입니다 — VM 계층과 어셈블러 계층을 텍스트 인터페이스로 분리해두면, 8장에서 VM 프로그램을 직접 눈으로 읽고 디버깅하기 쉬워집니다.
+
+[source,bash]
+----
+mkdir -p Vm
+----
+
+=== VM 명령어와 세그먼트
+
+[source,lean]
+----
+-- Vm/Command.lean
+namespace Nand2AI.Vm
+
+inductive Segment where
+  | constant | static | temp | local_ | argument | this_ | that_
+  deriving DecidableEq, Repr
+
+inductive VmCommand where
+  | add | sub | neg | eq | gt | lt | and | or | not
+  | push (seg : Segment) (idx : Nat)
+  | pop (seg : Segment) (idx : Nat)
+  deriving Repr
+
+end Nand2AI.Vm
+----
+
+(``local``/``this``/``that``은 Lean4 예약어와 충돌하므로 `local_`, `this_`, ``that_``으로 이름 붙였습니다.)
+
+=== 어셈블리 텍스트를 조립하는 헬퍼
+
+스택 push/pop 패턴이 반복되므로, 공통 헬퍼를 먼저 만듭니다. ``RV32I``에서는 워드 크기가 **4바이트**이고 레지스터 파일(``x0``–``x31``)이 넉넉하므로, ``sp``(``x2``)를 스택 포인터로, ``s0``(``x8``)/``s1``(``x9``)/``s2``(``x18``)/``s3``(``x19``)을 ``LCL``/``ARG``/``THIS``/``THAT`` 베이스 레지스터로, ``t0``–``t2``(``x5``–``x7``)를 임시 레지스터로 사용합니다.
+
+[source,lean]
+----
+-- Vm/CodeGen.lean
+import Vm.Command
+
+namespace Nand2AI.Vm
+
+def lines (ls : List String) : String := String.intercalate "\n" ls
+
+/-- t0 레지스터의 값을 32비트 워드로 스택에 push하고 sp를 4바이트 증가시킴. -/
+def pushT0 : String :=
+  lines ["sw t0, 0(sp)", "addi sp, sp, 4"]
+
+/-- sp를 4바이트 감소시키고 스택 top(32비트 워드)을 t0에 로드. -/
+def popToT0 : String :=
+  lines ["addi sp, sp, -4", "lw t0, 0(sp)"]
+
+def segReg : Segment → String
+  | .local_   => "s0"   -- LCL
+  | .argument => "s1"   -- ARG
+  | .this_    => "s2"   -- THIS
+  | .that_    => "s3"   -- THAT
+  | _         => "s0"
+
+def compilePush : Segment → Nat → String
+  | .constant, n => lines [s!"addi t0, x0, {n}", pushT0]  -- 큰 상수는 li 의사명령 사용
+  | .temp, i     => lines [s!"lw t0, {0x20 + 4 * i}(x0)", pushT0]  -- temp 0..7 = 0x20..0x3C
+  | .static, i   => lines [s!"la t1, Static.{i}", "lw t0, 0(t1)", pushT0]
+  | .pointer, 0  => lines ["add t0, s2, x0", pushT0]     -- pointer 0 = THIS (s2)
+  | .pointer, _  => lines ["add t0, s3, x0", pushT0]     -- pointer 1 = THAT (s3)
+  | seg, i       => lines [s!"lw t0, {4 * i}({segReg seg})", pushT0]
+
+def compilePop : Segment → Nat → String
+  | .temp, i     => lines [popToT0, s!"sw t0, {0x20 + 4 * i}(x0)"]
+  | .static, i   => lines [popToT0, s!"la t1, Static.{i}", "sw t0, 0(t1)"]
+  | .pointer, 0  => lines [popToT0, "add s2, t0, x0"]
+  | .pointer, _  => lines [popToT0, "add s3, t0, x0"]
+  | seg, i       =>
+      -- 목적지 주소를 t1(임시 레지스터)에 먼저 계산해두고,
+      -- 그다음 pop한 값을 t0에 받아 그 주소에 씀 (주소와 값 레지스터 분리)
+      lines [s!"addi t1, {segReg seg}, {4 * i}", popToT0, "sw t0, 0(t1)"]
+  | .constant, _ => ""  -- constant는 pop 대상이 될 수 없음(호출부에서 배제)
+
+end Nand2AI.Vm
+----
+
+``compilePop``의 포인터 세그먼트 갈래에서 ``t1``을 목적지 주소 임시 저장소로 분리한 이유 — ``popToT0``가 스택에서 꺼낸 값을 ``t0``에 담기 때문에, 목적지 주소(``s0 + 4*i`` 등)도 같은 ``t0``에 두면 충돌합니다. ``RV32I``는 ``t0``–``t2`` 같은 범용 임시 레지스터를 별도로 제공하므로, 주소를 ``t1``에 먼저 저장해두고 pop한 값(``t0``)을 쓰는 순서로 충돌을 깔끔하게 피합니다.
+
+=== 산술·논리 명령어
+
+[source,lean]
+----
+namespace Nand2AI.Vm
+
+def compileBinaryArith (opLine : String) : String :=
+  lines [popToT0, "addi sp, sp, -4", "lw t1, 0(sp)", opLine, pushT0]
+  -- 주의: popToT0가 y를 t0에 꺼내고, 그다음 x를 t1에 로드하므로
+  -- opLine은 항상 t1(x)과 t0(y)의 순서로 계산해 결과를 t0에 둠
+
+def compileUnaryArith (opLine : String) : String :=
+  lines [popToT0, opLine, pushT0]
+
+def compileCompare (branchOp : String) (labelIdx : Nat) : String :=
+  let trueLabel := s!"COMPARE_TRUE{labelIdx}"
+  let endLabel := s!"COMPARE_END{labelIdx}"
+  lines
+    [ popToT0, "addi sp, sp, -4", "lw t1, 0(sp)"
+    , s!"{branchOp} {trueLabel}"
+    , "add t0, x0, x0", s!"jal x0, {endLabel}"
+    , s!"{trueLabel}:", "addi t0, x0, -1"
+    , s!"{endLabel}:"
+    , pushT0
+    ]
+
+/-- labelIdx는 eq/gt/lt처럼 프로그램 안에서 유일해야 하는 레이블에 쓰는 카운터입니다. -/
+def compileCommand (labelIdx : Nat) : VmCommand → String
+  | .add => compileBinaryArith "add t0, t1, t0"
+  | .sub => compileBinaryArith "sub t0, t1, t0"
+  | .neg => compileUnaryArith "sub t0, x0, t0"
+  | .and => compileBinaryArith "and t0, t1, t0"
+  | .or  => compileBinaryArith "or t0, t1, t0"
+  | .not => compileUnaryArith "xori t0, t0, -1"
+  | .eq  => compileCompare "beq t1, t0," labelIdx
+  | .gt  => compileCompare "blt t0, t1," labelIdx   -- x > y  <=>  y < x
+  | .lt  => compileCompare "blt t1, t0," labelIdx
+  | .push seg i => compilePush seg i
+  | .pop seg i => compilePop seg i
+
+end Nand2AI.Vm
+----
+
+``compileBinaryArith``에서 ``sub``는 ``"sub t0, t1, t0"``을 쓰는데(피연산자 순서에 주의), 이유는 스택이 `[..., x, y]` 순서로 쌓여 있고 ``y``가 먼저 pop되어 ``t0``에 들어가기 때문입니다. 그다음 ``x``를 ``t1``에 로드하므로, ``x - y``를 계산하려면 반드시 ``t1 - t0`` 순서여야 합니다. ``add``는 교환법칙이 성립하지만 ``sub``는 그렇지 않습니다.
+
+``compileCompare``가 조건부 비교를 구현하는 부분입니다 — ``RV32I``의 ``beq``/``blt``로 ``t1``(``x``)과 ``t0``(``y``)를 직접 비교하고, 참이면 ``-1``(32비트 모든 비트가 1, VM 관례상 "true"), 거짓이면 ``0``(``x0``)을 push합니다.
+
+=== 어셈블리 파일로 묶어 6장 어셈블러에 넘기기
+
+[source,lean]
+----
+-- VmMain.lean
+import Vm.CodeGen
+
+def compileProgram (cmds : List Nand2AI.Vm.VmCommand) : String :=
+  let go : Nat × List String → Nand2AI.Vm.VmCommand → Nat × List String :=
+    fun (idx, acc) cmd =>
+      let needsLabel := match cmd with | .eq | .gt | .lt => true | _ => false
+      (if needsLabel then idx + 1 else idx, acc ++ [Nand2AI.Vm.compileCommand idx cmd])
+  String.intercalate "\n" (cmds.foldl go (0, [])).2
+
+def main : IO Unit := do
+  let prog : List Nand2AI.Vm.VmCommand :=
+    [ .push .constant 7, .push .constant 8, .add
+    , .push .constant 10, .sub          -- (7+8) - 10 = 5
+    , .push .constant 5, .eq            -- 5 == 5 → -1(true)
+    ]
+  IO.println (compileProgram prog)
+----
+
+[source,bash]
+----
+lake build vmmain   -- lakefile.lean에 lean_exe «vmmain» where root := `VmMain 추가 후
+lake exe vmmain > examples/arith_test.asm
+cat examples/arith_test.asm
+lake exe assemble examples/arith_test.asm > examples/arith_test.hex
+----
+
+``examples/arith_test.hex``에 여러 줄의 32비트 ``RV32I`` 기계어(16진수 워드)가 나오면, 6장 어셈블러가 이 장의 코드 생성기가 만든 어셈블리를 문제없이 소화한 것입니다.
+
+=== Verilator 없이 스택 결과 확인하기
+
+5장의 CPU 시뮬레이션 하네스(``sim/tb_cpu_mini.cpp`` 계열)를 재사용해, ``arith_test.hex``를 명령 메모리에 로드하고 몇 클록 실행한 뒤 스택 최상단(``sp - 4`` 위치의 32비트 워드)을 확인합니다. 다만 5장의 ``cpu_mini``는 축소판이라 이 장의 전체 ``RV32I`` 명령어(예: ``and``, ``or``, ``xori``, ``blt`` 등)를 못 받아들일 수 있습니다 — 정식 CPU(5장에서 연습 문제로 남긴 ``Gates/CpuFull.lean``)로 시뮬레이션해야 이 장의 프로그램을 온전히 돌릴 수 있습니다. 이 지면에서는 순수 소프트웨어 검증으로 대체합니다 — Lean4로 작은 참조 인터프리터를 만들어, VM 코드 생성기가 만든 어셈블리와 별개로 "이 VM 명령어 시퀀스가 무엇을 계산해야 하는가"를 직접 계산해 봅니다.
+
+[source,lean]
+----
+-- Vm/Interp.lean (참조 인터프리터 — 코드 생성기와 별개로 손으로 짠 것이라야 교차검증 의미가 있음)
+namespace Nand2AI.Vm
+
+def interpArith (stack : List Int) : VmCommand → List Int
+  | .add => match stack with | y :: x :: rest => (x + y) :: rest | s => s
+  | .sub => match stack with | y :: x :: rest => (x - y) :: rest | s => s
+  | .eq  => match stack with | y :: x :: rest => (if x = y then -1 else 0) :: rest | s => s
+  | .push .constant n => (Int.ofNat n) :: stack
+  | _ => stack
+
+def runArith (cmds : List VmCommand) : List Int :=
+  cmds.foldl interpArith []
+
+#eval runArith
+  [ .push .constant 7, .push .constant 8, .add
+  , .push .constant 10, .sub
+  , .push .constant 5, .eq
+  ]
+-- 예상 출력: [-1]  (스택에 -1(참) 하나만 남음)
+
+end Nand2AI.Vm
+----
+
+[TIP]
+====
+*확인*: ``#eval runArith [...]``을 VS Code의 Lean4 확장이나 ``lake env lean Vm/Interp.lean``으로 실행하면 ``[-1]``이 나와야 합니다. ``interpArith``는 ``compileCommand``와 독립적으로 새로 짠 참조 구현이라, 둘의 결과가 일치한다는 것(이 경우 어셈블리를 CPU에서 돌려 스택 top이 -1인지 확인하는 것)이 코드 생성기 정확성에 대한 최소한의 교차검증입니다. 8장에서 스택 프레임까지 다루게 되면 이 참조 인터프리터도 ``local``/``argument`` 등을 흉내 낼 수 있게 확장합니다.
+====
+
+=== 이 장에서 확정한 것
+
+* ``constant``/``temp``/``static``/``pointer``/``local``/``argument``/``this``/``that`` 세그먼트에 대한 push/pop을 전부 실제 어셈블리 텍스트를 생성하는 코드로 구현했습니다.
+* ``sub``에서 피연산자 순서(``t1 - t0``), ``pop``에서 ``t1``을 목적지 주소 임시 저장소로 분리하는 레지스터 충돌 회피 — 실제로 구현하면서 마주치는 두 가지 흔한 버그 패턴을 코드로 확인했습니다.
+* 6장 어셈블러에 실제로 통과시켜 `.hex` 파일을 만들어냈고, 독립적으로 짠 참조 인터프리터로 최소한의 교차검증을 했습니다.
+
+다음 장에서는 ``local``/``argument``/``this``/``that``을 실제 함수 호출에서 쓰는 방법 — 분기와 ``call``/``return`` 규약 — 을 마저 구현합니다.

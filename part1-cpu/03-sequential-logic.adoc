@@ -1,0 +1,522 @@
+[[cpu-03-sequential-logic]]
+== 순차 논리: 플립플롭, 레지스터, 메모리
+
+
+=== 순수 함수 모델이 깨지는 지점
+
+1~2장의 게이트와 ALU는 조합 논리였고, 클록 없이 순수 함수(``Bool → Bool``, ``Vector Bool 32 → Vector Bool 32 → ...``, ``BitVec 32 → BitVec 32 → ...``)로 그대로 옮겨 적을 수 있었습니다. 이 장의 데이터 플립플롭(DFF)부터는 출력이 **지금 입력이 아니라 한 클록 전 입력**에 의해 결정됩니다. Lean4에서는 시간을 명시적인 인덱스로 다루는 방식으로 이 성질을 표현합니다.
+
+[source,lean]
+----
+-- Gates/Sequential.lean
+import Gates.Basic
+import Gates.Arith
+
+namespace Nand2AI
+
+/-- t=0에서의 값은 false(리셋 상태), t+1에서의 값은 t에서의 입력. -/
+def DFF.spec (input : Nat → Bool) : Nat → Bool
+  | 0 => false
+  | t + 1 => input t
+
+end Nand2AI
+----
+
+``DFF.spec``은 명세일 뿐, 회로 구현이 아닙니다. 실제 회로에서 "한 클록 지연"은 Lean4 함수로 표현할 수 없습니다 — 그건 물리적인 클록 신호가 관여하는 현상이기 때문입니다. 그래서 이 장부터는 **"레지스터가 만족해야 할 성질"을 Lean4로 명세하고 증명**하되, "그 성질을 실제로 만족하는 회로"는 CIRCT의 ``seq.compreg``(순차 레지스터 연산)로 직접 방출합니다 — 1~2장에서 게이트를 NAND로부터 손수 조립했던 것과 달리, 순차 회로의 원시 연산은 CIRCT가 이미 제공하는 것을 그대로 신뢰합니다. 이 신뢰가 이 장에서 새로 열리는 TCB 항목입니다.
+
+=== 32비트 레지스터 명세: `load` 신호가 있는 상태 전이
+
+레지스터는 `load` 신호가 켜졌을 때만 새 32비트 값을 받아들이고, 아니면 이전 값을 유지합니다. 이 성질을 "궤적(trace) 위의 정리"로 표현합니다.
+
+[source,lean]
+----
+namespace Nand2AI
+
+structure Trace where
+  regValue : Nat → Vector Bool 32
+  input    : Nat → Vector Bool 32
+  load     : Nat → Bool
+
+def Trace.wellFormed (tr : Trace) : Prop :=
+  ∀ t, tr.regValue (t + 1) = if tr.load t then tr.input t else tr.regValue t
+
+/-- 시간 독립적인 32비트 전이 함수. Trace가 이 함수를 매 클록 적용한 결과와 같아야 wellFormed. -/
+def registerStep (input prev : Vector Bool 32) (load : Bool) : Vector Bool 32 :=
+  Vector.zipWith (fun i p => muxGate p i load) input prev
+
+theorem registerStep_correct (input prev : Vector Bool 32) (load : Bool) :
+    registerStep input prev load = (if load then input else prev) := by
+  cases load <;> simp [registerStep, muxGate, muxGate_correct, muxSpec]
+
+end Nand2AI
+----
+
+``registerStep_correct``은 ``decide``가 아니라 1장에서 이미 확보한 ``muxGate_correct``를 재사용하는 ``simp``로 닫힙니다 — 앞 장의 증명이 이 장에서 그대로 부품처럼 재사용된다는 것을 보여주는 사례입니다.
+
+=== MLIR/CIRCT로 32비트 레지스터 방출하기
+
+CIRCT의 `seq` dialect가 클록 있는 상태를 표현합니다. ``seq.compreg``가 "클록마다 갱신되는 레지스터"를 나타내는 연산입니다.
+
+[source,lean]
+----
+namespace Nand2AI
+
+def emitRegister32 : String :=
+"hw.module @register32(in %clk: !seq.clock, in %input: i32, in %load: i1, out out: i32) {
+  %reg = seq.compreg %next, %clk : i32
+  %next = comb.mux %load, %input, %reg : i32
+  hw.output %reg : i32
+}"
+
+end Nand2AI
+----
+
+[source,bash]
+----
+lake env lean --run Main.lean > mlir/register32.mlir
+circt-opt mlir/register32.mlir --export-verilog -o mlir/register32.sv
+cat mlir/register32.sv
+----
+
+결과로 나오는 SystemVerilog는 `always_ff @(posedge clk)` 블록을 포함합니다.
+
+[source,systemverilog]
+----
+module register32(
+  input         clk,
+  input  [31:0] input_i,
+  input         load,
+  output [31:0] out
+);
+  logic [31:0] reg_val;
+  always_ff @(posedge clk)
+    reg_val <= load ? input_i : reg_val;
+  assign out = reg_val;
+endmodule
+----
+
+(포트 이름은 CIRCT 버전에 따라 ``input_i``처럼 예약어 충돌을 피해 살짝 바뀔 수 있습니다 — 실제 출력의 포트 이름을 그대로 테스트벤치에 반영하세요.)
+
+=== 클록을 실제로 토글하는 Verilator 하네스
+
+지금까지의 테스트벤치는 조합 논리라 `eval()` 한 번이면 충분했습니다. 레지스터는 클록 엣지가 필요합니다.
+
+[source,cpp]
+----
+// sim/tb_register32.cpp
+#include "Vregister32.h"
+#include "verilated.h"
+#include <cstdint>
+#include <cstdio>
+
+static void tick(Vregister32* dut) {
+    dut->clk = 0; dut->eval();
+    dut->clk = 1; dut->eval();   // posedge에서 always_ff 트리거
+}
+
+int main(int argc, char** argv) {
+    Verilated::commandArgs(argc, argv);
+    auto* dut = new Vregister32;
+    int failures = 0;
+
+    // t=0: load=1로 32비트 값 로드
+    dut->input_i = 0x12345678u; dut->load = 1;
+    tick(dut);
+    if (dut->out != 0x12345678u) {
+        std::printf("FAIL t1: expected 0x12345678 got 0x%08x\n", dut->out);
+        ++failures;
+    } else std::printf("ok t1: out=0x%08x\n", dut->out);
+
+    // t=1: load=0 → 이전 값 유지
+    dut->input_i = 0xDEADBEEFu; dut->load = 0;
+    tick(dut);
+    if (dut->out != 0x12345678u) {
+        std::printf("FAIL t2: expected 0x12345678 (held) got 0x%08x\n", dut->out);
+        ++failures;
+    } else std::printf("ok t2: out=0x%08x (held)\n", dut->out);
+
+    // t=2: load=1 → 새 값
+    dut->input_i = 0xDEADBEEFu; dut->load = 1;
+    tick(dut);
+    if (dut->out != 0xDEADBEEFu) {
+        std::printf("FAIL t3: expected 0xdeadbeef got 0x%08x\n", dut->out);
+        ++failures;
+    } else std::printf("ok t3: out=0x%08x\n", dut->out);
+
+    delete dut;
+    if (failures > 0) { std::printf("%d FAILURES\n", failures); return 1; }
+    std::printf("ALL 3 TICKS PASSED\n");
+    return 0;
+}
+----
+
+[source,bash]
+----
+cd sim
+verilator --cc --exe --build ../mlir/register32.sv tb_register32.cpp \
+  --top-module register32 -Mdir obj_dir_reg32
+./obj_dir_reg32/Vregister32
+----
+
+[TIP]
+====
+*확인*: `ok t1`, `ok t2 (held)`, ``ok t3``이 순서대로 나오고 마지막에 ``ALL 3 TICKS PASSED``가 뜨면, ``Trace.wellFormed``가 명세한 "load일 때만 갱신, 아니면 유지"가 실제 방출된 32비트 하드웨어에서도 성립함을 확인한 것입니다. ``t2``가 실패한다면 `always_ff` 블록이 `load` 없이 매 클록 갱신하도록 잘못 방출된 경우이니 ``emitRegister32``의 `comb.mux` 배선을 다시 확인하세요.
+====
+
+=== 32×32 레지스터 파일(``RegFile``)과 `x0` 불변식
+
+단일 ``A``/``D`` 레지스터 몇 개만 쓰던 교육용 모델과 달리, RV32I는 32비트 범용 레지스터 32개(``x0``~``x31``)를 묶은 **32×32 레지스터 파일(``RegFile``)**을 씁니다. 그중 ``x0``은 하드웨어적으로 **언제나 ``0``**에 묶여 있습니다 — ``x0``에 무엇을 써도 무시되고, ``x0``을 읽으면 항상 ``0``이 나옵니다. 이 규칙 덕분에 별도의 `NOP` 명령어(``ADDI x0, x0, 0``)나 상수 `0` 연산이 자연스럽게 만들어집니다.
+
+레지스터 인덱스는 ``Fin 32``로 정제해 "잘못된 레지스터 번호"를 타입 수준에서 배제하고, 값은 2장 후반에서 도입한 ``BitVec 32``로 통일합니다.
+
+[source,lean]
+----
+namespace Nand2AI
+
+abbrev RegIdx := Fin 32
+
+abbrev RegFile := RegIdx → BitVec 32
+
+def readReg (rf : RegFile) (i : RegIdx) : BitVec 32 :=
+  if i.val == 0 then 0 else rf i
+
+def writeReg (rf : RegFile) (i : RegIdx) (v : BitVec 32) : RegFile :=
+  if i.val == 0 then rf else fun j => if j = i then v else rf j
+
+theorem x0_always_zero (rf : RegFile) :
+    readReg rf ⟨0, by decide⟩ = 0 := by
+  simp [readReg]
+
+theorem writeReg_x0_noop (rf : RegFile) (v : BitVec 32) :
+    writeReg rf ⟨0, by decide⟩ v = rf := by
+  simp [writeReg]
+
+theorem readReg_x0_after_write (rf : RegFile) (i : RegIdx) (v : BitVec 32) :
+    readReg (writeReg rf i v) ⟨0, by decide⟩ = 0 := by
+  exact x0_always_zero (writeReg rf i v)
+
+theorem readReg_writeReg_same (rf : RegFile) (i : RegIdx) (v : BitVec 32)
+    (hi : i.val ≠ 0) :
+    readReg (writeReg rf i v) i = v := by
+  simp [readReg, writeReg, hi]
+
+theorem readReg_writeReg_other (rf : RegFile) (i j : RegIdx) (v : BitVec 32)
+    (hji : j ≠ i) :
+    readReg (writeReg rf i v) j = readReg rf j := by
+  by_cases hi : i.val = 0
+  · simp [writeReg, hi]
+  · simp [readReg, writeReg, hi, hji]
+
+end Nand2AI
+----
+
+이 정리 다섯 개가 RV32I 레지스터 파일의 계약 전부입니다.
+
+* ``x0_always_zero``: 어떤 상태 ``rf``에서도 ``x0``을 읽으면 ``0``입니다.
+* ``writeReg_x0_noop``: ``x0``에 쓰기 시도를 해도 레지스터 파일 전체가 바뀌지 않습니다.
+* ``readReg_writeReg_same``: ``x0``이 아닌 레지스터에 쓴 값은 바로 읽힙니다.
+* ``readReg_writeReg_other``: 쓰지 않은 다른 레지스터 값은 그대로 유지됩니다.
+
+하드웨어에서는 보통 읽기 포트 2개(``rs1``, ``rs2``)와 쓰기 포트 1개(``rd``, ``wd``, ``we``)를 가진 2R1W 구조로 구현합니다. 32개의 ``seq.compreg``와 디코더를 직접 나열하는 대신, SystemVerilog 배열로 간결하게 작성해 ``mlir/regfile32.sv``로 저장합니다.
+
+[source,systemverilog]
+----
+// mlir/regfile32.sv
+module regfile32(
+  input         clk,
+  input         we,
+  input  [4:0]  rs1,
+  input  [4:0]  rs2,
+  input  [4:0]  rd,
+  input  [31:0] wd,
+  output [31:0] rv1,
+  output [31:0] rv2
+);
+  logic [31:0] regs [32];
+  always_ff @(posedge clk) begin
+    if (we && rd != 5'd0)
+      regs[rd] <= wd;
+  end
+  assign rv1 = (rs1 == 5'd0) ? 32'd0 : regs[rs1];
+  assign rv2 = (rs2 == 5'd0) ? 32'd0 : regs[rs2];
+endmodule
+----
+
+Verilator 테스트벤치로 ``x0`` 고정 불변식과 2포트 읽기/쓰기를 직접 확인합니다.
+
+[source,cpp]
+----
+// sim/tb_regfile32.cpp
+#include "Vregfile32.h"
+#include "verilated.h"
+#include <cstdio>
+
+static void tick(Vregfile32* dut) { dut->clk = 0; dut->eval(); dut->clk = 1; dut->eval(); }
+
+int main(int argc, char** argv) {
+    Verilated::commandArgs(argc, argv);
+    auto* dut = new Vregfile32;
+    int failures = 0;
+
+    // x0에 쓰기 시도 -> 항상 0 유지
+    dut->we = 1; dut->rd = 0; dut->wd = 0xDEADBEEFu; tick(dut);
+    dut->we = 0; dut->rs1 = 0; dut->eval();
+    if (dut->rv1 != 0u) { std::printf("FAIL x0: expected 0 got 0x%08x\n", dut->rv1); ++failures; }
+    else std::printf("ok: x0=0 (hardwired)\n");
+
+    // x3에 0x12345678 쓰기 -> rs1/rs2 모두에서 읽힘
+    dut->we = 1; dut->rd = 3; dut->wd = 0x12345678u; tick(dut);
+    dut->we = 0; dut->rs1 = 3; dut->rs2 = 5; dut->eval();
+    if (dut->rv1 != 0x12345678u) { std::printf("FAIL x3: expected 0x12345678 got 0x%08x\n", dut->rv1); ++failures; }
+    else std::printf("ok: x3=0x%08x\n", dut->rv1);
+    if (dut->rv2 != 0u) { std::printf("FAIL x5: expected 0 got 0x%08x\n", dut->rv2); ++failures; }
+    else std::printf("ok: x5=0x%08x (untouched)\n", dut->rv2);
+
+    // we=0이면 x3 유지
+    dut->we = 0; dut->rd = 3; dut->wd = 0xCAFEBABEu; tick(dut);
+    dut->rs1 = 3; dut->eval();
+    if (dut->rv1 != 0x12345678u) { std::printf("FAIL x3 hold: got 0x%08x\n", dut->rv1); ++failures; }
+    else std::printf("ok: x3=0x%08x (held)\n", dut->rv1);
+
+    delete dut;
+    if (failures) { std::printf("%d FAILURES\n", failures); return 1; }
+    std::printf("ALL REGFILE CHECKS PASSED\n");
+    return 0;
+}
+----
+
+[source,bash]
+----
+cd sim
+verilator --cc --exe --build ../mlir/regfile32.sv tb_regfile32.cpp \
+  --top-module regfile32 -Mdir obj_dir_rf32
+./obj_dir_rf32/Vregfile32
+----
+
+[TIP]
+====
+*확인*: ``ok: x0=0 (hardwired)``, ``ok: x3=0x12345678``, ``ok: x5=0x00000000 (untouched)``, ``ok: x3=0x12345678 (held)`` 순서로 출력되면, Lean4에서 증명한 ``RegFile``의 다섯 정리가 실제 SystemVerilog 회로에서도 그대로 지켜짐을 확인한 것입니다.
+====
+
+=== 바이트 주소 32비트 워드 메모리와 정렬(``addr % 4 == 0``)
+
+워드 하나마다 주소가 1씩 증가하던 15비트 워드 RAM 모델과 달리, RV32I는 **바이트 주소 지정(byte-addressed)** 방식을 사용합니다. 각 주소가 1바이트(8비트)를 가리키므로, 32비트(4바이트) 워드는 주소가 ``4``의 배수인 자리(``0x0``, ``0x4``, ``0x8``, ``0xC``, ...)에 놓입니다.
+
+따라서 워드 단위 읽기/쓰기(``LW``/``SW``)에서는 **4바이트 정렬(``addr.toNat % 4 == 0``, 즉 하위 2비트 ``addr[1:0] == 2'b00``)**을 반드시 확인해야 합니다. 정렬이 맞을 때 실제 워드 배열의 인덱스는 ``addr.toNat / 4``(하드웨어에서는 ``addr[31:2]``)입니다.
+
+[source,lean]
+----
+namespace Nand2AI
+
+/-- 하위 2비트가 00인지(즉 addr.toNat % 4 = 0인지) 검사합니다. -/
+def isAligned4 (addr : BitVec 32) : Bool :=
+  (addr &&& 3#32) == 0#32
+
+abbrev WordMem (n : Nat) := Fin n → BitVec 32
+
+def wordIndex (addr : BitVec 32) : Nat :=
+  addr.toNat / 4
+
+def readWord {n : Nat} (mem : WordMem n) (addr : BitVec 32) : Option (BitVec 32) :=
+  if h : isAligned4 addr ∧ wordIndex addr < n then
+    some (mem ⟨wordIndex addr, h.2⟩)
+  else
+    none
+
+def writeWord {n : Nat} (mem : WordMem n) (addr value : BitVec 32) (we : Bool) : WordMem n :=
+  if h : we ∧ isAligned4 addr ∧ wordIndex addr < n then
+    fun i => if i.val = wordIndex addr then value else mem i
+  else
+    mem
+
+theorem writeWord_reads_back {n : Nat} (mem : WordMem n) (addr value : BitVec 32)
+    (halign : isAligned4 addr = true) (hbound : wordIndex addr < n) :
+    readWord (writeWord mem addr value true) addr = some value := by
+  simp [readWord, writeWord, halign, hbound]
+
+theorem writeWord_misaligned_noop {n : Nat} (mem : WordMem n) (addr value : BitVec 32)
+    (we : Bool) (halign : isAligned4 addr = false) :
+    writeWord mem addr value we = mem := by
+  simp [writeWord, halign]
+
+theorem readWord_misaligned_none {n : Nat} (mem : WordMem n) (addr : BitVec 32)
+    (halign : isAligned4 addr = false) :
+    readWord mem addr = none := by
+  simp [readWord, halign]
+
+theorem writeWord_other_unchanged {n : Nat} (mem : WordMem n) (addr other value : BitVec 32)
+    (we : Bool) (hne : wordIndex other ≠ wordIndex addr) :
+    readWord (writeWord mem addr value we) other = readWord mem other := by
+  by_cases hw : we ∧ isAligned4 addr ∧ wordIndex addr < n
+  · by_cases ho : isAligned4 other ∧ wordIndex other < n
+    · simp [readWord, writeWord, hw, ho, hne]
+    · simp [readWord, writeWord, hw, ho]
+  · simp [writeWord, hw]
+
+end Nand2AI
+----
+
+비정렬 주소(``addr % 4 ≠ 0``)나 범위 밖 주소로 접근하면, ``readWord``는 조용히 엉뚱한 워드를 돌려주는 대신 ``none``을 반환하고, ``writeWord``는 메모리를 건드리지 않습니다. 실제 RV32I 프로세서는 이런 경우 트랩(예외)을 일으키도록 확장할 수 있지만, 이 책의 핵심 모델에서는 먼저 "비정렬 접근은 메모리 상태를 망가뜨리지 않는다"는 안전 조건을 타입과 정리로 못 박아 둡니다.
+
+SystemVerilog로 옮기면 1024워드(4 KiB) 데이터 메모리는 다음처럼 표현됩니다. ``addr[1:0] == 2'b00`` 검사가 ``isAligned4``와 직접 대응합니다.
+
+[source,systemverilog]
+----
+// mlir/word_mem32.sv
+module word_mem32(
+  input         clk,
+  input         we,
+  input  [31:0] addr,
+  input  [31:0] wd,
+  output [31:0] rd,
+  output        misaligned
+);
+  logic [31:0] mem [1024];
+  wire aligned = (addr[1:0] == 2'b00);
+  wire [9:0] idx = addr[11:2];
+
+  always_ff @(posedge clk) begin
+    if (we && aligned)
+      mem[idx] <= wd;
+  end
+  assign rd = aligned ? mem[idx] : 32'd0;
+  assign misaligned = !aligned;
+endmodule
+----
+
+[source,cpp]
+----
+// sim/tb_word_mem32.cpp
+#include "Vword_mem32.h"
+#include "verilated.h"
+#include <cstdio>
+
+static void tick(Vword_mem32* dut) { dut->clk = 0; dut->eval(); dut->clk = 1; dut->eval(); }
+
+int main(int argc, char** argv) {
+    Verilated::commandArgs(argc, argv);
+    auto* dut = new Vword_mem32;
+    int failures = 0;
+
+    // 정렬 주소 0x0C (워드 인덱스 3)에 111 쓰기 후 읽기
+    dut->we = 1; dut->addr = 0x0Cu; dut->wd = 111u; tick(dut);
+    dut->we = 0; dut->addr = 0x0Cu; dut->eval();
+    if (dut->rd != 111u || dut->misaligned != 0) {
+        std::printf("FAIL 0x0C: rd=%u mis=%u\n", dut->rd, dut->misaligned);
+        ++failures;
+    } else std::printf("ok: [0x0C]=%u\n", dut->rd);
+
+    // 이웃 정렬 주소 0x14 (워드 인덱스 5)는 untouched
+    dut->addr = 0x14u; dut->eval();
+    if (dut->rd != 0u || dut->misaligned != 0) {
+        std::printf("FAIL 0x14: rd=%u mis=%u\n", dut->rd, dut->misaligned);
+        ++failures;
+    } else std::printf("ok: [0x14]=%u (untouched)\n", dut->rd);
+
+    // 비정렬 주소 0x0D 쓰기 시도 -> misaligned 플래그 & 기존 [0x0C] 보존
+    dut->we = 1; dut->addr = 0x0Du; dut->wd = 999u; tick(dut);
+    if (dut->misaligned != 1) {
+        std::printf("FAIL 0x0D: expected misaligned=1 got %u\n", dut->misaligned);
+        ++failures;
+    } else std::printf("ok: 0x0D flagged misaligned\n");
+
+    dut->we = 0; dut->addr = 0x0Cu; dut->eval();
+    if (dut->rd != 111u) {
+        std::printf("FAIL 0x0C after misaligned write: got %u\n", dut->rd);
+        ++failures;
+    } else std::printf("ok: [0x0C]=%u (preserved)\n", dut->rd);
+
+    delete dut;
+    if (failures) { std::printf("%d FAILURES\n", failures); return 1; }
+    std::printf("ALL WORD MEM CHECKS PASSED\n");
+    return 0;
+}
+----
+
+[source,bash]
+----
+cd sim
+verilator --cc --exe --build ../mlir/word_mem32.sv tb_word_mem32.cpp \
+  --top-module word_mem32 -Mdir obj_dir_wmem32
+./obj_dir_wmem32/Vword_mem32
+----
+
+[TIP]
+====
+*확인*: ``ok: [0x0C]=111``, ``ok: [0x14]=0 (untouched)``, ``ok: 0x0D flagged misaligned``, ``ok: [0x0C]=111 (preserved)``가 차례로 나오면 바이트 주소 워드 메모리의 읽기·쓰기·비정렬 차단 성질이 하드웨어에서도 검증된 것입니다.
+====
+
+=== 프로그램 카운터: 바이트 주소 `+ 4` 증가
+
+RV32I 명령어는 모두 4바이트(32비트) 고정 길이이므로, 순차 실행 시 프로그램 카운터(PC)는 ``+ 1``이 아니라 **``+ 4``**씩 증가합니다. 제어 신호 우선순위는 ``reset > load > inc``로 If-then-else 사슬에 인코딩합니다.
+
+[source,lean]
+----
+namespace Nand2AI
+
+def PC.next (val : BitVec 32) (inc load reset : Bool) (loadValue : BitVec 32) : BitVec 32 :=
+  if reset then 0#32
+  else if load then loadValue
+  else if inc then val + 4#32
+  else val
+
+theorem PC.next_reset_wins (val loadValue : BitVec 32) (inc load : Bool) :
+    PC.next val inc load true loadValue = 0#32 := by
+  simp [PC.next]
+
+theorem PC.next_load_wins_over_inc (val loadValue : BitVec 32) (inc : Bool) :
+    PC.next val inc true false loadValue = loadValue := by
+  simp [PC.next]
+
+theorem PC.next_inc_adds_four (val loadValue : BitVec 32) :
+    PC.next val true false false loadValue = val + 4#32 := by
+  simp [PC.next]
+
+theorem PC.next_aligned (val loadValue : BitVec 32) (inc load reset : Bool)
+    (hval : val.toNat % 4 = 0) (hload : loadValue.toNat % 4 = 0) :
+    (PC.next val inc load reset loadValue).toNat % 4 = 0 := by
+  unfold PC.next
+  split
+  · simp
+  · split
+    · exact hload
+    · split
+      · simp only [BitVec.toNat_add, BitVec.toNat_ofNat]
+        omega
+      · exact hval
+
+end Nand2AI
+----
+
+``PC.next_reset_wins``와 ``PC.next_load_wins_over_inc``는 4~5장에서 분기·점프(``BEQ``, `JAL`, ``JALR``) 로직을 연결할 때 "신호가 동시에 켜져도 결과가 모호하지 않다"는 근거가 됩니다. ``PC.next_aligned``는 리셋(``0``)에서 출발해 정렬된 분기 대상으로만 이동하는 한 PC가 항상 4바이트 정렬을 유지함을 보장합니다. 이 `+ 4` 덧셈은 게이트 수준에서 2장의 ``rippleAdd32``에 ``constVec32 4``를 건네는 회로와 ``rippleAdd32_matches_bitvec``으로 정확히 대응됩니다.
+
+MLIR/CIRCT로는 다음과 같이 방출할 수 있습니다.
+
+[source,lean]
+----
+namespace Nand2AI
+
+def emitPC32 : String :=
+"hw.module @pc32(in %clk: !seq.clock, in %reset: i1, in %load: i1, in %inc: i1,
+                in %load_val: i32, out pc: i32) {
+  %zero = hw.constant 0 : i32
+  %four = hw.constant 4 : i32
+  %pc = seq.compreg %next, %clk : i32
+  %inc_val = comb.add %pc, %four : i32
+  %m_inc = comb.mux %inc, %inc_val, %pc : i32
+  %m_load = comb.mux %load, %load_val, %m_inc : i32
+  %next = comb.mux %reset, %zero, %m_load : i32
+  hw.output %pc : i32
+}"
+
+end Nand2AI
+----
+
+=== 이 장에서 확정한 것
+
+* 순차 논리의 안전 조건을 궤적(trace) 위의 정리로 표현하고, 32비트 레지스터의 시간 독립적 전이 함수(``registerStep``) 정확성은 1장에서 확보한 ``muxGate_correct``를 재사용해 증명했습니다.
+* `i32` 폭 ``seq.compreg``를 방출하고, 클록을 토글하는 Verilator 하네스로 "load일 때만 갱신, 아니면 유지"를 확인했습니다.
+* ``RegIdx := Fin 32``와 ``RegFile := RegIdx → BitVec 32``로 RV32I의 32×32 레지스터 파일을 모델링하고, ``x0_always_zero``와 ``writeReg_x0_noop``을 포함한 핵심 불변식을 ``sorry`` 없이 증명한 뒤 2R1W SystemVerilog 모듈로 검증했습니다.
+* 바이트 주소 지정 32비트 워드 메모리(``addr % 4 == 0`` 정렬 검사)와 ``+ 4``로 증가하는 32비트 PC(``reset > load > inc``, ``PC.next_aligned``)를 완성하고, 모두 4~5장 CPU 통합의 부품으로 준비했습니다.
+
+다음 장에서는 하드웨어를 잠시 떠나, 이 회로들이 실제로 실행할 **32비트 RV32I 핵심 명령어 집합**의 형식과 인코딩·디코딩을 설계합니다.

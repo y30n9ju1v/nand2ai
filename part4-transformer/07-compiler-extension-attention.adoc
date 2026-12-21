@@ -1,0 +1,136 @@
+[[transformer-07-compiler-extension-attention]]
+== 컴파일러 확장: 트랜스포머 블록을 명령어로
+
+
+=== 두 컴파일 경로를 하나로 합치기
+
+이 4부는 지금까지 두 하드웨어를 오갔습니다 — Q/K/V 프로젝션과 스코어(1장)는 3부의 NPU(``matmul``), 가변 길이 제어와 마스킹(4장)은 2부의 GPU 코어(커널 함수, 마스크)입니다. 3부 5장과 2부 7장이 각각 독립적으로 만든 두 컴파일 경로 — `matmul` 표현식(3부 5장)과 `kernel` 함수(2부 7장) — 를 이 장에서 하나의 프로그램 안에서 함께 쓸 수 있게 합니다.
+
+[source,lean]
+----
+-- Compiler/Ast.lean에 추가 (3부 5장의 matmul, 2부 7장의 kernel/laneId와 같은 자리)
+namespace Nand2AI.Compiler
+
+inductive Expr where
+  | intLit (n : Nat)
+  | varRef (name : String)
+  | binOp (op : BinOp) (l r : Expr)
+  | call (name : String) (args : List Expr)
+  | matmul (a b : Expr)              -- 3부 5장
+  | laneId                            -- 2부 7장
+  | attention (Q K V : Expr) (mask : Expr)  -- 새로 추가: 스케일드 닷프로덕트 어텐션 한 덩어리
+  deriving Repr
+
+end Nand2AI.Compiler
+----
+
+`attention` 표현식 하나를 새로 추가했지만, 이건 6장까지 만든 걸 하나의 노드로 묶어 부르기 편하게 만든 것뿐입니다 — 컴파일러가 실제로 하는 일은 이 노드를 만나면 1~3장의 절차(Q·Kᵀ → 스케일링 → 마스킹(4장) → softmax(2장) → V 가중합)를 순서대로 낮추는 것입니다.
+
+=== 코드 생성: NPU 호출과 GPU 커널 호출을 섞기
+
+`attention(Q, K, V, mask)` 노드를 실제로 낮추는 순서는 아래 다섯 단계입니다. 각 단계가 **어느 하드웨어(NPU vs GPU)**를 호출하고 어떤 인터페이스로 값을 주고받는지 먼저 표로 고정합니다.
+
+[cols="1,1,2,2",options="header"]
+|===
+| 단계 | 실행 장치 | 핵심 연산 | 낮추는 명령어 / 인터페이스
+
+| 1. ``Q``, ``K``, ``V`` 투영
+| NPU (3부 2장)
+| `x · W_Q`, `x · W_K`, `x · W_V`
+| MMIO(``0x14004``~) 또는 ``custom-0`` `NPU.SETA` / `SETB` / `START`
+
+| 2. 원점수 ``S = Q · Kᵀ``
+| NPU (3부 2장)
+| 행렬 곱셈 + 스케일링
+| 3부 5장 `matmul` 시퀀스 재사용 → 결과를 공유 버퍼로 이동
+
+| 3. 마스킹
+| GPU (2부 7장)
+| 패딩·인과 마스크 (`j > t → -∞`)
+| `kernel` 호출 규약(`mask` 배열 기준 `stepMasked`)
+
+| 4. Softmax 근사
+| GPU + LUT (4부 2장)
+| `max` 차감 → `approxExp` LUT → 정규화
+| LUT ROM 읽기 + 레인별 나눗셈 근사 커널
+
+| 5. 가중합 ``P · V``
+| NPU (3부 2장)
+| 문맥 벡터 계산
+| 3부 5장 `matmul` 시퀀스 재사용 → `out` 버퍼 반환
+|===
+
+아래 코드는 위 5단계를 `VmCommand` 리스트로 조립하는 스케치입니다.
+
+[source,lean]
+----
+-- Compiler/CodeGen.lean에 추가
+namespace Nand2AI.Compiler
+
+structure AttentionLoweringCtx where
+  qBase    : Nat   -- Q 행렬 버퍼 주소 (4바이트 정렬)
+  kBase    : Nat   -- K (또는 KV 캐시) 버퍼 주소
+  vBase    : Nat   -- V (또는 KV 캐시) 버퍼 주소
+  scoreBuf : Nat   -- 중간 스코어 S = Q·Kᵀ 버퍼
+  probBuf  : Nat   -- 마스킹 + Softmax 확률 P 버퍼
+  outBuf   : Nat   -- 최종 문맥 벡터 P·V 버퍼
+
+def emitNpuMatmulCall (aAddr bAddr outAddr : Nat) : List VmCommand :=
+  [ .push .constant aAddr
+  , .push .constant bAddr
+  , .call "Npu.matmulTile" 2        -- 3부 3장 MMIO(또는 custom-0) 래퍼
+  , .push .constant outAddr
+  , .call "Npu.storeResult" 1 ]
+
+def emitGpuMaskAndSoftmax (scoreAddr maskAddr probAddr seqLen : Nat) : List VmCommand :=
+  [ .push .constant scoreAddr
+  , .push .constant maskAddr
+  , .push .constant seqLen
+  , .call "Gpu.launchMaskKernel" 3  -- 2부 7장 kernel 호출 규약
+  , .push .constant scoreAddr
+  , .push .constant probAddr
+  , .push .constant seqLen
+  , .call "Gpu.launchSoftmaxLut" 3 ]
+
+partial def compileAttention (ctx : AttentionLoweringCtx) (seqLen : Nat) : List VmCommand :=
+  let s1 := emitNpuMatmulCall ctx.qBase ctx.kBase ctx.scoreBuf
+  let s2 := emitGpuMaskAndSoftmax ctx.scoreBuf ctx.kBase ctx.probBuf seqLen
+  let s3 := emitNpuMatmulCall ctx.probBuf ctx.vBase ctx.outBuf
+  s1 ++ s2 ++ s3
+
+end Nand2AI.Compiler
+----
+
+[NOTE]
+====
+``compileAttention``이 NPU 명령어(``matmul``)와 GPU 커널 호출을 한 함수 안에서 섞어 부른다는 게 이 장에서 처음 등장하는 패턴입니다 — 3부와 2부는 각자 독립된 부라 서로의 컴파일러를 부를 일이 없었지만, 실전 트랜스포머 가속기는 정확히 이렇게 두 종류의 하드웨어를 한 프로그램 안에서 오갑니다. "언제 NPU를 부르고 언제 GPU를 부를지"를 결정하는 규칙(연산이 고정 크기 행렬 곱셈이면 NPU, 가변 길이·마스킹·근사 함수가 필요하면 GPU) 자체가 4장에서 이미 도출한 결론의 실무적 구현입니다.
+====
+
+[IMPORTANT]
+====
+*스케치 주의*: 위 ``emitGpuMaskAndSoftmax``에서 ``ctx.kBase`` 자리는 실제 구현 시 별도 ``maskBase`` 버퍼 주소로 전달해야 하며, 각 버퍼 주소가 4바이트 정렬(`addr % 4 == 0`)되고 서로 겹치지 않는지(3부 3장·1부 11장 기준) 확인하는 검증 패스를 붙이는 것이 이 장의 핵심 연습 문제입니다.
+====
+
+=== 전체 파이프라인 재통합
+
+[source,bash]
+----
+# 1부(CPU) + 2부(GPU) + 3부(NPU) + 4부(트랜스포머 컴파일러 확장) 전체를 반영한 빌드
+lake exe compilermain --with-npu --with-gpu --target tiny_transformer > examples/transformer.asm
+lake exe assemble examples/transformer.asm > examples/transformer.hex
+
+./sim/obj_dir_cpu_npu_gpu/Vcpu_npu_gpu examples/transformer.hex --weights=tiny_model.bin 20000
+----
+
+[TIP]
+====
+*확인*: 이 빌드가 성공적으로 어셈블·시뮬레이션까지 끝나면, 1~4부 전체의 도구(1부의 CPU, 2부의 GPU 코어, 3부의 NPU, 이 4부의 어텐션 컴파일러)가 하나의 실행 파일 안에서 함께 동작한다는 뜻입니다 — 다음 장에서 이 빌드에 실제 훈련된 가중치(``tiny_model.bin``)를 얹어 텍스트를 생성합니다.
+====
+
+=== 이 장에서 확정한 것
+
+* Mini 언어에 `attention` 표현식을 추가해, 1~6장에서 손으로 쌓아온 절차를 하나의 프로그램 구조로 표현할 수 있게 했습니다.
+* 이 시리즈에서 처음으로 NPU 호출 경로(3부)와 GPU 커널 호출 경로(2부)를 한 컴파일러 함수 안에서 함께 쓰는 패턴을 만들었습니다 — 세부 코드 생성은 각 경로의 기존 패턴을 조립하는 것이라 연습 문제로 남겼습니다.
+* 1~4부 전체를 반영한 최종 빌드·시뮬레이션 절차를 확정했습니다.
+
+다음 장에서는 이 파이프라인에 실제로 훈련된 미니 트랜스포머 가중치를 얹어, 문자를 하나씩 생성하는 이 4부의 캡스톤을 완성합니다.

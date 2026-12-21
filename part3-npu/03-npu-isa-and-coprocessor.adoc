@@ -1,0 +1,240 @@
+[[vision-03-npu-isa-and-coprocessor]]
+== NPU 명령어 집합과 코프로세서 인터페이스
+
+
+=== 코프로세서 연결 방식 선택
+
+CPU가 NPU를 쓰는 방법은 크게 두 갈래입니다 — (a) 명령어 집합 자체를 확장해 새 opcode를 추가하거나, (b) NPU를 메모리 맵 I/O(MMIO) 장치처럼 취급해 특정 주소에 쓰고 읽는 것으로 제어하는 것입니다. 우리가 1부 4장에서 채택한 RISC-V ``RV32I`` 표준은 코프로세서 명령어를 위해 **``custom-0``(``opcode = 0b0001011``)** 공간을 공식적으로 예약해두었으므로, (a) 경로를 택하더라도 기본 ``RV32I`` 인코딩을 깨뜨리지 않고 NPU 명령어를 깔끔하게 추가할 수 있습니다.
+
+그럼에도 이 장의 기준 구현은 **(b) 메모리 매핑 레지스터(MMIO)**를 택합니다. 이유는 단순합니다 — (a)를 택하면 1부 4~5장의 디코더·CPU 상태 전이·SMT 검증 대상을 다시 열어 ``custom-0`` 디코딩 경로를 추가해야 하지만, MMIO를 쓰면 1부 11장의 화면·키보드와 완전히 같은 방식으로 **1부 4~5장의 ``RV32I`` 코어와 증명을 한 줄도 수정하지 않은 채** NPU를 연결할 수 있기 때문입니다. 아래 메모리 맵을 확정한 뒤, 같은 NPU 명령이 ``custom-0`` 확장으로 어떻게 1:1 대응되는지도 바로 함께 정리합니다.
+
+=== NPU 메모리 맵과 ``custom-0`` 확장 매핑
+
+1부 11장의 바이트 주소 지정 32비트 ``RV32I`` 메모리 맵(워드 크기 = 4바이트)에 NPU 제어 영역을 추가합니다.
+
+[source,text]
+----
+0x00000000 ~ 0x000000FF : 예약/런타임 테이블 (temp 0..7 포함)
+0x00000100 ~ 0x000003FF : 정적 변수
+0x00000400 ~ 0x00001FFF : 스택
+0x00002000 ~ 0x0000FFFF : 힙
+0x00010000 ~ 0x00013FFF : 화면 버퍼 (512 × 256, 1비트/픽셀)
+0x00014000              : 키보드 레지스터
+0x00014004 ~ 0x00014024 : NPU A 입력 레지스터 (3x3 = 9워드 = 36B, 행 우선)
+0x00014028 ~ 0x00014048 : NPU B 입력 레지스터 (9워드 = 36B)
+0x0001404C              : NPU 제어 레지스터 (쓰기: 1을 쓰면 연산 시작)
+0x00014050              : NPU 상태 레지스터 (읽기: 0=idle, 1=busy, 2=done)
+0x00014054 ~ 0x00014074 : NPU C 출력 레지스터 (9워드 = 36B, 연산 완료 후 유효)
+----
+
+확장 설계로 ``RV32I`` ``custom-0``(``opcode = 0b0001011``) 명령어를 추가한다면, 위 MMIO 레지스터 접근을 그대로 아래처럼 R-type 명령어로 1:1 매핑할 수 있습니다(구현과 디코더 증명은 선택 확장 연습 문제입니다).
+
+[cols="1,1,1,2",options="header"]
+|===
+| ``custom-0`` 니모닉 | ``funct3`` | 피연산자 | 대응하는 MMIO 동작
+
+| ``NPU.SETA rs1, rs2``
+| ``0b000``
+| ``rs1``=인덱스(0..8), ``rs2``=값
+| ``aRegs[rs1] ← rs2`` (``0x14004 + 4*rs1`` 쓰기)
+
+| ``NPU.SETB rs1, rs2``
+| ``0b001``
+| ``rs1``=인덱스(0..8), ``rs2``=값
+| ``bRegs[rs1] ← rs2`` (``0x14028 + 4*rs1`` 쓰기)
+
+| ``NPU.START``
+| ``0b010``
+| 없음
+| 제어 레지스터 ``0x1404C``에 ``1`` 쓰기
+
+| ``NPU.STAT rd``
+| ``0b011``
+| ``rd``=결과 레지스터
+| 상태 레지스터 ``0x14050`` 읽기
+
+| ``NPU.GETC rd, rs1``
+| ``0b100``
+| ``rs1``=인덱스(0..8), ``rd``=결과
+| ``rd ← cRegs[rs1]`` (``0x14054 + 4*rs1`` 읽기)
+|===
+
+=== Lean4 명세: NPU 컨트롤러 상태 기계
+
+시스톨릭 어레이(2장)는 매 클록 데이터를 받아 흘리는 회로라, "행렬 전체를 레지스터에 다 채운 뒤 한 번에 트리거"하는 방식이 CPU 프로그램 입장에서 훨씬 다루기 쉽습니다. 이를 위해 컨트롤러 상태 기계를 하나 둡니다.
+
+[source,lean]
+----
+-- Npu/Controller.lean
+import Npu.Systolic
+
+namespace Nand2AI.Npu
+
+inductive NpuStatus where | idle | busy | done deriving DecidableEq, Repr
+
+structure ControllerState where
+  aRegs : Fin 9 → Vector Bool 32
+  bRegs : Fin 9 → Vector Bool 32
+  cRegs : Fin 9 → Vector Bool 32
+  status : NpuStatus
+  cyclesRemaining : Nat  -- busy 상태에서 남은 클록 수 (3x3이면 파이프라인 채우기 포함 약 9클록)
+
+def ControllerState.init : ControllerState :=
+  { aRegs := fun _ => constVec 0, bRegs := fun _ => constVec 0
+  , cRegs := fun _ => constVec 0, status := .idle, cyclesRemaining := 0 }
+
+def totalCyclesFor (n : Nat) : Nat := 2 * n - 1 + n  -- 파이프라인 채움 + 배출, 2장 3절의 스케줄 참고
+
+/-- CPU가 제어 레지스터(0x1404C번지)에 1을 쓰는 것을 start 신호로 모델링. -/
+def ControllerState.step (s : ControllerState) (start : Bool)
+    (writeA : Option (Fin 9 × Vector Bool 32)) (writeB : Option (Fin 9 × Vector Bool 32))
+    (systolicResult : ControllerState → Fin 9 → Vector Bool 32) : ControllerState :=
+  match s.status with
+  | .idle =>
+      let s1 := match writeA with
+        | some (i, v) => { s with aRegs := Function.update s.aRegs i v }
+        | none => s
+      let s2 := match writeB with
+        | some (i, v) => { s1 with bRegs := Function.update s1.bRegs i v }
+        | none => s1
+      if start then { s2 with status := .busy, cyclesRemaining := totalCyclesFor 3 }
+      else s2
+  | .busy =>
+      if s.cyclesRemaining ≤ 1 then
+        { s with status := .done, cyclesRemaining := 0
+        , cRegs := fun i => systolicResult s i }
+      else { s with cyclesRemaining := s.cyclesRemaining - 1 }
+  | .done =>
+      -- CPU가 상태 레지스터(0x14050)를 읽어 done을 확인하면 idle로 되돌아간다고 가정
+      -- (실제로는 별도의 "읽음" 신호가 필요 — 여기서는 다음 start까지 done 유지로 단순화)
+      s
+
+end Nand2AI.Npu
+----
+
+``systolicResult``를 함수 인자로 받은 것은, 이 장의 초점이 "제어 프로토콜(idle→busy→done)이 옳은가"이지 "시스톨릭 어레이 내부 계산이 옳은가"(2장에서 이미 다룸)가 아니기 때문입니다 — 관심사를 분리해두면, 이 장에서 증명할 정리는 2장 증명에 의존하지 않고 독립적으로 "상태 기계가 정확한 클록에 정확한 상태 전이를 한다"만 다루면 됩니다.
+
+[source,lean]
+----
+theorem controller_idle_accepts_writes (s : ControllerState) (h : s.status = .idle)
+    (i : Fin 9) (v : Vector Bool 32) :
+    (s.step false (some (i, v)) none (fun _ _ => constVec 0)).aRegs i = v := by
+  simp [ControllerState.step, h, Function.update]
+
+theorem controller_busy_ignores_writes (s : ControllerState) (h : s.status = .busy)
+    (i : Fin 9) (v : Vector Bool 32) :
+    (s.step false (some (i, v)) none (fun _ _ => constVec 0)).aRegs = s.aRegs := by
+  simp [ControllerState.step, h]
+----
+
+``controller_busy_ignores_writes``가 이 상태 기계에서 가장 중요한 안전 조건입니다 — **연산이 진행 중일 때 CPU가 입력 레지스터를 덮어써도 무시된다**는 것. 이게 없다면 CPU가 실수로(또는 타이밍을 잘못 맞춰) `busy` 상태에서 새 값을 써넣었을 때 시스톨릭 어레이가 이미 흘려보낸 데이터와 새로 쓴 데이터가 뒤섞이는 경합(race) 버그가 생깁니다.
+
+=== CPU 쪽 VM 라이브러리 함수
+
+1부 11장의 ``Screen.drawPixel``처럼, NPU 접근도 VM 함수로 감쌉니다.
+
+[source,lean]
+----
+-- Compiler/Runtime.lean에 추가
+namespace Nand2AI.Compiler
+
+open Nand2AI.Vm (VmCommand)
+
+/-- function Npu.setA(idx, value): NPU A 레지스터(idx)에 값을 씀 (워드당 4바이트) -/
+def npuSetAVm : List VmCommand :=
+  [ .function "Npu.setA" 0
+  , .push .constant 0x14004, .push .argument 0, .push .constant 4, .call "Math.multiply" 2, .add, .pop .pointer 1
+  , .push .argument 1, .pop .that_ 0
+  , .push .constant 0, .return_
+  ]
+
+/-- function Npu.setB(idx, value) — 같은 패턴, 베이스 주소만 0x14028 -/
+def npuSetBVm : List VmCommand :=
+  [ .function "Npu.setB" 0
+  , .push .constant 0x14028, .push .argument 0, .push .constant 4, .call "Math.multiply" 2, .add, .pop .pointer 1
+  , .push .argument 1, .pop .that_ 0
+  , .push .constant 0, .return_
+  ]
+
+/-- function Npu.start(): 제어 레지스터(0x1404C)에 1을 씀 -/
+def npuStartVm : List VmCommand :=
+  [ .function "Npu.start" 0
+  , .push .constant 0x1404C, .pop .pointer 1, .push .constant 1, .pop .that_ 0
+  , .push .constant 0, .return_
+  ]
+
+/-- function Npu.waitDone(): 상태 레지스터(0x14050)가 2(done)가 될 때까지 폴링 -/
+def npuWaitDoneVm : List VmCommand :=
+  [ .function "Npu.waitDone" 0
+  , .label "Npu.waitDone$LOOP"
+  , .push .constant 0x14050, .pop .pointer 1, .push .that_ 0
+  , .push .constant 2, .eq, .not, .ifGoto "Npu.waitDone$LOOP"
+  , .push .constant 0, .return_
+  ]
+
+/-- function Npu.getC(idx): 결과 레지스터(idx)를 읽음 (베이스 주소 0x14054) -/
+def npuGetCVm : List VmCommand :=
+  [ .function "Npu.getC" 0
+  , .push .constant 0x14054, .push .argument 0, .push .constant 4, .call "Math.multiply" 2, .add, .pop .pointer 1
+  , .push .that_ 0, .return_
+  ]
+
+end Nand2AI.Compiler
+----
+
+``Npu.waitDone``이 폴링(busy-wait) 방식이라는 게 이 시리즈의 단순화입니다 — 1부 3장/1부 5장에서 인터럽트를 만들지 않았으므로(이 컴퓨터에는 인터럽트가 없습니다), CPU가 NPU 완료를 알 방법은 상태 레지스터를 반복해서 읽는 것뿐입니다. 이건 성능상 손해지만(CPU가 NPU 연산 동안 그냥 루프를 돕니다), 이 시리즈의 범위에서는 정확성에 문제가 없습니다.
+
+=== 실제로 CPU 프로그램에서 행렬 곱셈 트리거하기
+
+1부 9~10장의 컴파일러가 만드는 Mini 언어로, NPU를 호출하는 프로그램을 짤 수 있습니다.
+
+[source,text]
+----
+function main() {
+  var i;
+  let i = 0;
+  while (i < 9) {
+    call Npu.setA(i, ...);  // A 행렬 9개 원소를 순서대로 로드 (Mini 언어에 배열 리터럴이 없으므로
+    call Npu.setB(i, ...);  // 실제로는 각 원소를 개별 호출로 채웁니다)
+    let i = i + 1;
+  }
+  call Npu.start();
+  call Npu.waitDone();
+  return Npu.getC(4);  // C[1][1] (인덱스 4 = 1*3+1) 반환
+}
+----
+
+[NOTE]
+====
+Mini 언어(1부 9장)는 배열 리터럴이나 for 루프의 인덱스 전개를 지원하지 않으므로, 위 스케치는 실제로는 9번의 ``Npu.setA``/``Npu.setB`` 호출을 개별적으로 풀어 써야 합니다 — 이건 1부 10장에서 만든 컴파일러의 표현력 한계이고, Mini에 배열 리터럴을 추가하는 것은 이 장의 연습 문제로 남깁니다.
+====
+
+=== Verilator로 CPU+NPU 통합 검증
+
+1부 12장의 `tb_full_system.cpp` 패턴을 확장해, CPU가 방출한 ``mem_addr``이 NPU 레지스터 영역(``0x14004``~``0x14074``)을 가리킬 때는 데이터 메모리 대신 ``ControllerState``를 갱신하도록 분기합니다.
+
+[source,cpp]
+----
+// sim/tb_cpu_npu.cpp (골격 — 전체 배선은 연습 문제)
+#include "Vcpu_full.h"
+#include "Vnpu_controller.h"
+#include "verilated.h"
+
+// mem_addr이 0x14004..0x14074 범위면 npu 모듈로, 아니면 dataMem으로 라우팅하는
+// tick() 함수를 작성합니다. 이 라우팅 로직 자체가 "메모리 매핑 I/O"의 핵심이고,
+// 1부 11장의 화면/키보드 라우팅과 정확히 같은 패턴입니다.
+----
+
+[TIP]
+====
+*확인 목표*: CPU 프로그램이 ``Npu.start``를 호출한 후 몇 클록 뒤 ``Npu.getC(4)``가 올바른 행렬 원소를 반환하는지 — 이게 이 장 전체를 관통하는 최종 목표입니다. 골격만 제시한 이유는 1부 12장에서 이미 CPU 시뮬레이션 하네스를 완성해봤으므로, 여기서는 라우팅 분기 하나만 추가하면 되는 반복 작업이기 때문입니다.
+====
+
+=== 이 장에서 확정한 것
+
+* ``RV32I``의 ``custom-0``(``0b0001011``) 확장 공간을 명시하면서, 기준 구현은 메모리 매핑 레지스터(MMIO)로 NPU를 연결해 1부 4~5장의 CPU/ISA 증명을 손대지 않는 설계를 택했습니다(``custom-0``과의 1:1 매핑 표도 함께 정리했습니다).
+* ``idle``/``busy``/``done`` 상태 기계를 만들고, "busy 상태에서 쓰기가 무시된다"는 핵심 안전 조건(``controller_busy_ignores_writes``)을 증명했습니다.
+* 1부 11장의 화면·키보드 VM 라이브러리 패턴을 그대로 재사용해 ``Npu.setA``/``setB``/``start``/``waitDone``/``getC``를 구현했습니다.
+* 폴링 기반 완료 확인이 이 컴퓨터에 인터럽트가 없다는 1부 3~5장의 설계 제약에서 자연스럽게 따라온다는 것을 짚었습니다.
+
+다음 장에서는 지금까지 32비트 정수로만 다룬 행렬 원소를, 신경망 추론에서 실제로 쓰이는 INT8 양자화로 좁히면서(누산은 CPU 워드 폭과 같은 32비트로 유지하고) 오버플로/포화(saturation)를 어떻게 안전하게 처리하는지 다룹니다.
