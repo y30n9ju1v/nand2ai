@@ -1,0 +1,205 @@
+[[sw-ch11b-sdk]]
+== 사용자 공간 앱 개발: 링커 · ``crt0.s`` · ``libn2ai.h`` SDK
+
+10장에서 로더(``validateImage``)를, 11장에서 콘솔과 셸을 만들었습니다. 이제 **“그래서 실제로 ``nand2ai`` OS 위에서 돌아가는 내 프로그램은 어떻게 짜고 빌드하는가?”**라는 질문에 답하는 실습 장입니다. 표준 C 컴파일러(``riscv64-unknown-elf-gcc -march=rv32i``)로 OS 위 ``U-mode`` 애플리케이션 3종을 직접 작성해 ``.hex`` 이미지로 만드는 전체 SDK를 구성합니다.
+
+=== 사용자 공간 SDK 파일 구성 (``sw/examples/``)
+
+[cols="1.4,2.6",options="header"]
+|===
+| 파일 | 역할
+
+| ``linker.ld``
+| ``U-mode`` 1 MB 영역(``0x00100000``–``0x001FFFFF``) 안에 ``.text``·``.rodata``·``.data``·``.bss``와 16바이트 정렬 ``_stack_top`` 배치
+
+| ``crt0.s``
+| ``sp`` 초기화, ``.bss`` 워드 단위 ``0`` 채우기, ``main()`` 호출 후 ``SYS_EXIT``(``12``) ``ecall`` 발행
+
+| ``libn2ai.h``
+| ``ecall`` 인라인 어셈블리 기반 시스템 콜 래퍼 모음(콘솔·힙·GPU·HDMI·NPU)
+
+| ``app_hello.c``
+| 예제 1: 콘솔 출력(``sys_write``) 및 키보드 에코 루프(``sys_getc``)
+
+| ``app_bounce.c``
+| 예제 2: ``frontBuf``를 절대 건드리지 않는 더블 버퍼(``sys_vsync_swap``) 애니메이션
+
+| ``app_npu_dot.c``
+| 예제 3: NPU 3×3 행렬 곱(``A × I == A``) + GPU 에지 검출 오프로드
+
+| ``Makefile``
+| freestanding ``RV32I`` 빌드 → ``objcopy -O binary`` → ``$readmemh`` 호환 ``.hex`` 변환
+|===
+
+=== 시스템 콜 ABI 표 (``a7`` = 번호, ``a0``–``a2`` = 인자)
+
+모든 사용자 공간 API는 ``a7``에 시스템 콜 번호를, ``a0``–``a2``에 인자를 실어 ``ecall``로 진입하며 반환값은 ``a0``로 돌려받습니다.
+
+[cols="1.1,1.6,2.1,2.0",options="header"]
+|===
+| 번호 | 이름 | 인자 (``a0``, ``a1``, ``a2``) | 반환 (``a0``)
+
+| ``1`` | ``SYS_WRITE`` | ``buf_ptr``, ``len``, ``0`` | 출력 바이트 수
+| ``2`` | ``SYS_GETC`` | ``0``, ``0``, ``0`` | ASCII 또는 ``-1``
+| ``7`` | ``SYS_CLEAR`` | ``0``, ``0``, ``0`` | ``0``
+| ``8`` | ``SYS_CANCEL`` | ``pid``, ``0``, ``0`` | ``0``
+| ``10`` | ``SYS_ALLOC`` | ``bytes``, ``0``, ``0`` | 할당 주소 또는 ``0``
+| ``11`` | ``SYS_FREE`` | ``ptr``, ``0``, ``0`` | ``0``
+| ``12`` | ``SYS_EXIT`` | ``exit_code``, ``0``, ``0`` | 복귀하지 않음
+| ``20`` | ``SYS_GPU_SUBMIT`` | ``cmd_ptr``, ``0``, ``0`` | ``fence_id`` 또는 ``-1``
+| ``21`` | ``SYS_GPU_WAIT`` | ``fence_id``, ``0``, ``0`` | ``0``
+| ``22`` | ``SYS_VSYNC_SWAP`` | ``0``, ``0``, ``0`` | 새 ``backBuf`` 주소
+| ``30`` | ``SYS_NPU_MATMUL`` | ``a_ptr``, ``b_ptr``, ``c_ptr`` | ``0`` 또는 실패 코드
+|===
+
+=== 링커 스크립트와 최소 시작 코드 (``linker.ld``, ``crt0.s``)
+
+10장의 ``validateImage``가 통과시키려면 모든 세그먼트가 **4바이트 정렬**되고 **``0x00100000``–``0x001FFFFF``** 안에 들어가며, 스택 포인터는 **16바이트 정렬**되어야 합니다. ``linker.ld``가 이 불변식을 빌드 시점에 강제합니다.
+
+[source,c]
+----
+/* examples/linker.ld — U-mode 1 MB 영역 배치 */
+ENTRY(_start)
+
+MEMORY {
+  USER_RAM (rwx) : ORIGIN = 0x00100000, LENGTH = 0x00100000  /* 1 MB */
+}
+
+SECTIONS {
+  .text : ALIGN(4)   { *(.text.start) *(.text .text.*) } > USER_RAM
+  .rodata : ALIGN(4) { *(.rodata .rodata.*) } > USER_RAM
+  .data : ALIGN(4)   { *(.data .data.*) } > USER_RAM
+  .bss (NOLOAD) : ALIGN(4) {
+    __bss_start = .;
+    *(.bss .bss.*) *(COMMON)
+    . = ALIGN(4);
+    __bss_end = .;
+  } > USER_RAM
+  . = ALIGN(16);
+  _stack_top = ORIGIN(USER_RAM) + LENGTH(USER_RAM);
+}
+----
+
+[source,asm]
+----
+# examples/crt0.s — 최소 RV32I 시작 루틴
+    .section .text.start
+    .globl _start
+_start:
+    la    sp, _stack_top
+    la    t0, __bss_start
+    la    t1, __bss_end
+.Lbss_loop:
+    beq   t0, t1, .Lbss_done
+    sw    x0, 0(t0)
+    addi  t0, t0, 4
+    jal   x0, .Lbss_loop
+.Lbss_done:
+    jal   ra, main
+    li    a7, 12          # SYS_EXIT (a0 = main 반환 코드)
+    ecall
+.Lhalt:
+    jal   x0, .Lhalt
+----
+
+=== 시스템 콜 래퍼 헤더 (``libn2ai.h``)
+
+핵심은 **단 하나의 인라인 ``ecall`` 헬퍼**입니다. ``"memory"`` 클로버를 명시해 컴파일러가 시스템 콜 전후의 버퍼 쓰기를 임의로 재배치하지 못하게 막습니다.
+
+[source,c]
+----
+static inline int32_t n2ai_ecall3(int32_t num, int32_t a0, int32_t a1, int32_t a2) {
+    register int32_t r_a0 __asm__("a0") = a0;
+    register int32_t r_a1 __asm__("a1") = a1;
+    register int32_t r_a2 __asm__("a2") = a2;
+    register int32_t r_a7 __asm__("a7") = num;
+    __asm__ volatile("ecall"
+                     : "+r"(r_a0)
+                     : "r"(r_a1), "r"(r_a2), "r"(r_a7)
+                     : "memory");
+    return r_a0;
+}
+----
+
+전체 헤더(``examples/libn2ai.h``)는 이 함수 위에 ``sys_write``, ``sys_getc``, ``sys_clear``, ``sys_alloc``, ``sys_free``, ``sys_exit``, ``sys_gpu_submit``, ``sys_gpu_wait``, ``sys_vsync_swap``, ``sys_npu_matmul3x3`` 래퍼를 얹습니다.
+
+=== 예제 1: 콘솔 인사 & 키보드 에코 (``app_hello.c``)
+
+[source,c]
+----
+#include "libn2ai.h"
+
+int main(void) {
+    sys_clear();
+    const char msg[] = "Hello, nand2ai OS!\nType any key (q to quit): ";
+    sys_write(msg, sizeof(msg) - 1);
+    for (;;) {
+        int32_t ch = sys_getc();
+        if (ch < 0) continue;
+        char c = (char)ch;
+        if (c == 'q') break;
+        sys_write(&c, 1);
+    }
+    return 0;
+}
+----
+
+=== 예제 2: HDMI 더블 버퍼 애니메이션 (``app_bounce.c``)
+
+앱은 ``0x00010000``/``0x00030000``을 직접 하드코딩하지 않습니다. 대신 **``sys_vsync_swap()``이 돌려주는 현재 ``backBuf`` 주소**에만 픽셀을 쓰고 다시 스왑을 요청하므로, 제2권 3부의 **``front ≠ back`` / 찢어짐 방지 계약**이 앱 코드 수준에서도 자연스럽게 지켜집니다.
+
+[source,c]
+----
+uint32_t back_addr = sys_vsync_swap();
+int x = 10, y = 20, dx = 2, dy = 1;
+for (int frame = 0; frame < 120; frame++) {
+    draw_box((uint32_t *)(uintptr_t)back_addr, x, y, 16, 0x000F766Eu);
+    back_addr = sys_vsync_swap();   /* vsync 블랭킹에서만 원자적 교체 */
+    x += dx; y += dy;
+    if (x <= 0 || x + 16 >= 160) dx = -dx;
+    if (y <= 0 || y + 16 >= 120) dy = -dy;
+}
+----
+
+=== 예제 3: NPU 행렬 곱 + GPU 에지 검출 오프로드 (``app_npu_dot.c``)
+
+``U-mode`` 앱은 MMIO(``0x00054000``~``0x000541FF``)나 ``custom-0``을 직접 건드릴 수 없습니다. 대신 커널이 MPU 경계를 검증한 뒤 NPU 스케줄러와 GPU 링 버퍼를 대신 호출합니다.
+
+[source,c]
+----
+int32_t a[9]  = { 1, 2, 3,  4, 5, 6,  7, 8, 9 };
+int32_t id[9] = { 1, 0, 0,  0, 1, 0,  0, 0, 1 };
+int32_t c[9]  = { 0 };
+if (sys_npu_matmul3x3(a, id, c) != 0) return 1;
+
+uint32_t back = sys_vsync_swap();
+n2ai_gpu_cmd_t cmd = { 0, 0x00180000u, back, 160, 120 };
+int32_t fence = sys_gpu_submit(&cmd);
+if (fence < 0) return 3;
+sys_gpu_wait(fence);
+(void)sys_vsync_swap();
+----
+
+=== 빌드 방법: C → ``RV32I`` ELF → ``.hex``
+
+[source,bash]
+----
+cd books/nand2ai/sw/examples
+make                  # app_hello.hex, app_bounce.hex, app_npu_dot.hex 생성
+# 주의: -march=rv32i -mabi=ilp32 -ffreestanding -nostdlib -fno-builtin 필수
+#       (곱셈 M 확장이나 호스트 libc 호출이 섞이지 않도록 제한)
+----
+
+[IMPORTANT]
+====
+*툴체인 참고*: 위 3개 앱은 ``riscv64-unknown-elf-gcc``(``RV32I`` 크로스 컴파일러)와 제1권 Verilator 시뮬레이터가 설치된 환경에서 ``.hex``로 빌드·실행할 수 있습니다. 현재 출판 워크스페이스에는 크로스 컴파일러가 없어 ``examples/`` 소스는 계약 대조와 정적 검토를 거친 상태입니다.
+====
+
+[NOTE]
+====
+*앱 개발자가 지켜야 할 3가지 규칙*
+
+1. ``sys_vsync_swap()``이 준 주소에만 그림을 그리고, 이전 ``backBuf`` 포인터를 캐싱하지 않습니다.
+2. GPU/NPU에 넘기는 버퍼는 반드시 4바이트 정렬되고 자신의 ``U-mode`` ``Region`` 안에 있어야 합니다.
+3. 장기 실행 앱은 ``SYS_CANCEL``(``Ctrl+C``)에 대비해 ``sys_npu_matmul3x3()`` 반환값(``0`` 이외)을 반드시 검사합니다.
+====
