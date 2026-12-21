@@ -1,0 +1,59 @@
+[[rob-ch11b-fault-hil]]
+== 고장 주입 매트릭스와 HIL 경계
+
+11장의 SIL은 알고리즘과 상태 기계를 빠르게 반복하기 좋지만, 실제 인터럽트 지연·MMIO 순서·PWM 핀·센서 전기 고장은 모델 밖에 있습니다. 이 장은 SIL, RTL co-simulation, HIL이 각각 무엇을 검증하는지 구분합니다.
+
+=== 세 검증 층
+
+[cols="1,2,2",options="header"]
+|===
+| 층 | 실제인 것 | 여전히 모델인 것
+| Python SIL | 제어·물리 시나리오 | CPU, 버스, 인터럽트, 핀
+| Verilator co-sim | RTL 상태 전이·MMIO·인터럽트 | 모터 전류, 센서 전기 특성
+| HIL | 실제 보드·펌웨어·I/O 타이밍 | 로봇 질량·노면 또는 일부 센서 자극
+|===
+
+어느 한 층의 통과를 다른 층의 보장으로 표현하면 안 됩니다.
+
+=== 고장 주입 매트릭스
+
+[cols="1.5,1.5,1.5,2",options="header"]
+|===
+| 고장 | 주입 위치 | 기대 반응 시간 | 합격 조건
+| 엔코더 고정 | sensor model/MMIO | 3개 제어 주기 이내 | DEGRADED, 속도 제한
+| 자이로 spike | sample stream | 1주기 | outlier 거부, PWM 급변 없음
+| 카메라 지연 | DMA completion | freshness 한계 | 오래된 프레임 폐기
+| NPU hang | done IRQ 억제 | WDT 한계 | ESTOP, PWM=0, ``inDoubt=true``
+| stale NPU IRQ | 이전 generation 주입 | 즉시 | 새 작업 완료로 오인하지 않음
+| 타이머 jitter | tick 간격 변화 | 매 주기 | ``dt`` 범위 검사
+| 한쪽 PWM stuck-on | 핀 피드백 | 하드웨어 한계 | 소프트웨어 외 독립 차단 필요
+|===
+
+마지막 고장은 중요한 경계입니다. CPU가 PWM 레지스터에 0을 써도 출력 트랜지스터나 핀이 고착되면 정지하지 않습니다. 실제 안전 시스템은 enable 핀, 전원 차단, 물리 E-stop처럼 소프트웨어와 독립된 경로가 필요합니다.
+
+=== 요구사항 추적
+
+[source,text]
+----
+위험 H-03: NPU hang 중 장애물 접근
+  -> 요구 SR-07: WDT 만료 시 1 tick 안에 PWM gate 0
+  -> Lean: wdt_expiry_forces_zero_pwm
+  -> Python: test_ai_fault_triggers_degraded_then_estop
+  -> RTL: done IRQ 억제 co-sim
+  -> HIL: NPU clock gate + PWM 핀 측정
+----
+
+정리 이름만 있는 요구사항 표는 부족합니다. 각 요구에는 실제 테스트 ID, 최대 반응시간, 관측 지점을 함께 기록해야 합니다.
+
+=== HIL 안전 절차
+
+* 첫 시험은 바퀴를 공중에 띄우거나 동력계를 사용합니다.
+* 전류 제한 전원과 물리 E-stop을 작업자 손이 닿는 곳에 둡니다.
+* 명령 PWM, 레지스터 PWM, 실제 핀 PWM을 동시에 기록합니다.
+* 실패 시 자동 재시작하지 않고 원인과 trace를 보존합니다.
+
+=== 이 장에서 확정한 것
+
+* SIL·RTL co-sim·HIL의 주장 범위를 분리했습니다.
+* 센서·인터럽트·가속기·액추에이터 고장을 반응시간과 합격 조건으로 표준화했습니다.
+* 소프트웨어 ESTOP만으로 막을 수 없는 stuck-on 고장에 독립 하드웨어 차단이 필요함을 명시했습니다.

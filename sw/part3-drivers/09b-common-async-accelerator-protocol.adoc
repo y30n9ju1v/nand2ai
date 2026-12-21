@@ -1,0 +1,75 @@
+[[sw-ch09b-async-protocol]]
+== GPU·HDMI·NPU를 묶는 공통 비동기 프로토콜
+
+7~9장의 장치는 실행 시간과 취소 능력이 다르지만, 커널이 관리해야 하는 뼈대는 같습니다. 요청은 제출되고, 큐에서 기다리고, 장치 소유권을 얻어 실행되며, 완료 또는 취소 배출 뒤에만 자원이 회수됩니다.
+
+=== 공통 작업 상태 기계
+
+[source,lean]
+----
+namespace Nand2AI.Os
+
+inductive AsyncPhase where
+  | queued | running | cancelRequested | completed | failed | reaped
+  deriving DecidableEq, Repr
+
+structure AsyncJob where
+  id : Nat
+  owner : TaskId
+  phase : AsyncPhase
+  inputPinned : Bool
+  outputPinned : Bool
+
+def AsyncJob.canReap (j : AsyncJob) : Bool :=
+  j.phase = .completed || j.phase = .failed
+
+def requestCancel (j : AsyncJob) : AsyncJob :=
+  match j.phase with
+  | .queued => { j with phase := .failed }
+  | .running => { j with phase := .cancelRequested }
+  | _ => j
+
+def onHardwareDone (j : AsyncJob) : AsyncJob :=
+  match j.phase with
+  | .running | .cancelRequested => { j with phase := .completed }
+  | _ => j
+
+theorem running_cancel_not_reapable (j : AsyncJob) (h : j.phase = .running) :
+    (requestCancel j).canReap = false := by
+  simp [requestCancel, AsyncJob.canReap, h]
+
+end Nand2AI.Os
+----
+
+=== 장치별로 달라지는 정책
+
+[cols="1,2,2,2",options="header"]
+|===
+| 장치 | 실행 중 취소 | 완료 신호 | 출력 공개 시점
+| GPU | 커널 경계에서 중단 가능 여부가 구현 의존 | fence/IRQ | fence 완료 뒤
+| HDMI | scanout 자체는 중단하지 않고 다음 swap을 취소 | vsync | vsync 원자적 교체 뒤
+| NPU | 현재 행렬 곱은 롤백 불가 | done/IRQ 또는 reset ack | 소유 작업이 취소되지 않았을 때만
+|===
+
+공통 상태 기계가 장치 차이를 없애는 것은 아닙니다. 차이는 ``requestCancel``과 ``onHardwareDone`` 사이의 장치별 전이로 격리됩니다.
+
+=== 식별자와 ABA 문제
+
+작업 ID를 짧은 정수로 재사용하면 오래된 완료 인터럽트가 새 작업을 완료시킬 수 있습니다. 큐 항목과 하드웨어 태그는 ``(slot, generation)`` 쌍을 사용해야 합니다.
+
+[source,text]
+----
+handle = { slot: 5, generation: 17 }
+complete(slot=5, generation=16) -> stale, 무시
+complete(slot=5, generation=17) -> 현재 작업 완료
+----
+
+=== 역압력과 유계 큐
+
+무한 리스트 모델과 달리 실제 큐는 유한합니다. 가득 찬 큐에서 제출은 블록하거나 ``EAGAIN``을 반환해야 하며, 기존 항목을 덮어쓰면 안 됩니다. 이 정책은 메모리 사용량과 최악 응답시간을 함께 제한합니다.
+
+=== 이 장에서 확정한 것
+
+* 세 가속기의 제출·실행·취소·완료·회수를 공통 상태 기계로 묶었습니다.
+* 취소 요청과 자원 회수가 같은 사건이 아님을 정리로 고정했습니다.
+* generation handle과 유계 큐로 stale completion과 무한 메모리 증가를 차단했습니다.

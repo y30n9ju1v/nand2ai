@@ -5,10 +5,10 @@
 ## 구성
 
 - **서문** (`00-preface.adoc`): 2륜 자율 로버 사양, 3부작 아키텍처, 범위 경계
-- **1부: 로봇 주변장치와 안전 계약** (`part1-peripherals/`, 3장)
-- **2부: 실시간 제어와 Fail-safe 커널** (`part2-control/`, 3장)
-- **3부: 인지 · 오도메트리 · 플래닝** (`part3-perception/`, 3장)
-- **4부: SIL/HIL 시뮬레이션과 캡스톤** (`part4-capstone/`, 3장)
+- **1부: 로봇 주변장치와 안전 계약** (`part1-peripherals/`, 4장 — 센서 노이즈·캘리브레이션·타임스탬프 포함)
+- **2부: 실시간 제어와 Fail-safe 커널** (`part2-control/`, 5장 — 응답시간 분석·PID 튜닝/지터 포함)
+- **3부: 인지 · 오도메트리 · 플래닝** (`part3-perception/`, 4장 — 오도메트리 오차·IMU 융합 포함)
+- **4부: SIL/HIL 시뮬레이션과 캡스톤** (`part4-capstone/`, 4장 — 고장 주입 매트릭스·HIL 경계 포함)
 - **실행 예제** (`examples/`):
   - `robot_sim.py` — 순수 Python 2륜 차동구동 로버 · Anti-windup PID · WDT/E-stop · 장애물 회피 폐루프 시뮬레이터
   - `test_robot_sim.py` — `unittest` 기반 안전·제어 불변식 자동 테스트

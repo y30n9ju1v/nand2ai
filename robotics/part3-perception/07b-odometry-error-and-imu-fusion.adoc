@@ -1,0 +1,63 @@
+[[rob-ch07b-fusion]]
+== 오도메트리 오차와 IMU 융합
+
+7장의 차동구동 식은 바퀴가 미끄러지지 않고 wheel radius와 wheelbase가 정확하다는 모델 안에서 옳습니다. 실제 로버에서는 좌우 바퀴 직경 오차가 직선 주행을 회전으로 만들고, 미끄러짐은 엔코더만으로 관찰할 수 없습니다.
+
+=== 오차 원인
+
+[cols="1,2,2",options="header"]
+|===
+| 원인 | 관측되는 현상 | 보정
+| 좌우 반지름 불일치 | 직선 명령에서 일정한 yaw drift | 바퀴별 mm/tick 캘리브레이션
+| wheelbase 오차 | 회전각이 비례적으로 과대/과소 | 제자리 회전 실험
+| 엔코더 양자화 | 저속에서 계단형 속도 | 긴 창 또는 상태 추정기
+| 미끄러짐 | 엔코더 이동과 IMU가 불일치 | innovation 감시와 가중치 조정
+| 고정소수점 절삭 | 장거리 누적 편향 | 잔여 분수 누적, 주기적 기준 보정
+|===
+
+``wheelBaseMm``은 반드시 양수여야 합니다. Lean의 자연수 나눗셈이 0에서도 값을 갖는다는 사실은 물리 모델의 유효성을 보장하지 않습니다.
+
+=== complementary yaw filter
+
+짧은 시간에는 자이로 적분이 부드럽고, 긴 시간에는 엔코더 기반 회전이 bias를 제한합니다.
+
+[source,text]
+----
+yaw_gyro = yaw_prev + (gyro_z - bias) * dt
+yaw = alpha * yaw_gyro + (1-alpha) * yaw_encoder
+----
+
+이 식은 Kalman filter의 대체물이 아니라, 두 센서의 시간 특성이 다름을 드러내는 최소 융합기입니다. ``alpha``는 샘플 주기와 목표 cutoff에 맞춰 정해야 합니다.
+
+=== innovation 감시
+
+[source,lean]
+----
+namespace Nand2AI.Robotics
+
+def absInt (x : Int) : Nat := x.natAbs
+def slipSuspected (yawGyro yawEncoder : Int) (threshold : Nat) : Bool :=
+  absInt (yawGyro - yawEncoder) > threshold
+
+theorem no_slip_flag_within_threshold (g e : Int) (t : Nat)
+    (h : (g - e).natAbs ≤ t) : slipSuspected g e t = false := by
+  simp [slipSuspected, absInt, Nat.not_lt.mpr h]
+
+end Nand2AI.Robotics
+----
+
+innovation이 임계값을 넘으면 즉시 pose를 한 센서로 덮어쓰기보다 속도를 낮추고, 일정 횟수 지속될 때 ``DEGRADED``로 전이합니다.
+
+=== 검증해야 할 시나리오
+
+* 좌우 동일 tick의 10 m 직선 주행
+* 제자리 ``+360°``와 ``-360°`` 회전
+* 16비트 엔코더 wraparound 통과
+* 한쪽 바퀴 200 ms 미끄러짐
+* 자이로 상수 bias와 샘플 1개 spike
+
+=== 이 장에서 확정한 것
+
+* 이상적 운동학과 실제 오차원을 분리했습니다.
+* 엔코더·자이로 complementary yaw와 innovation 기반 미끄러짐 감시를 정의했습니다.
+* 오도메트리 정확성을 단일 정상 경로가 아니라 wrap·bias·slip 시나리오로 검증하도록 확장했습니다.

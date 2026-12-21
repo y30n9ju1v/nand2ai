@@ -46,6 +46,8 @@ include::part1-trap/02-privilege-modes-and-csr.adoc[]
 
 include::part1-trap/03-trap-entry-exit-and-timer.adoc[]
 
+include::part1-trap/03b-boot-sequence-and-first-user-task.adoc[]
+
 // ============================================================================
 // 2부: 증명된 미니 커널
 // ============================================================================
@@ -55,9 +57,13 @@ include::part1-trap/03-trap-entry-exit-and-timer.adoc[]
 
 include::part2-kernel/04-task-scheduler-and-fairness.adoc[]
 
+include::part2-kernel/04b-task-lifecycle-and-queue-invariants.adoc[]
+
 include::part2-kernel/05-coalescing-heap-allocator.adoc[]
 
 include::part2-kernel/06-memory-protection-and-ipc.adoc[]
+
+include::part2-kernel/06b-user-pointer-and-dma-validation.adoc[]
 
 // ============================================================================
 // 3부: 이종 가속기 드라이버와 런타임
@@ -72,6 +78,8 @@ include::part3-drivers/08-hdmi-double-buffer-driver.adoc[]
 
 include::part3-drivers/09-npu-scheduler-and-cancellation.adoc[]
 
+include::part3-drivers/09b-common-async-accelerator-protocol.adoc[]
+
 // ============================================================================
 // 4부: 시스템 소프트웨어와 통합 데모
 // ============================================================================
@@ -80,6 +88,8 @@ include::part3-drivers/09-npu-scheduler-and-cancellation.adoc[]
 = 4부: 시스템 소프트웨어와 통합 데모
 
 include::part4-sys/10-calling-convention-and-loader.adoc[]
+
+include::part4-sys/10b-binary-validation-and-toolchain.adoc[]
 
 include::part4-sys/11-hdmi-console-and-shell.adoc[]
 

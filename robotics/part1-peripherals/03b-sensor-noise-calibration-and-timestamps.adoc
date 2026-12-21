@@ -1,0 +1,58 @@
+[[rob-ch03b-sensors]]
+== 센서 노이즈·캘리브레이션·타임스탬프
+
+센서 레지스터가 정상 응답한다고 해서 측정값이 참값과 같은 것은 아닙니다. 엔코더에는 누락 펄스와 wraparound가 있고, 자이로에는 영점 바이어스와 온도 drift가 있으며, 카메라 프레임은 제어 틱보다 늦게 도착합니다.
+
+=== 측정 모델
+
+[source,lean]
+----
+namespace Nand2AI.Robotics
+
+structure TimedSample where
+  value : Int
+  capturedAt : Nat
+  deliveredAt : Nat
+  deriving Repr
+
+def TimedSample.age (now : Nat) (s : TimedSample) : Nat := now - s.capturedAt
+def TimedSample.fresh (now maxAge : Nat) (s : TimedSample) : Prop := s.age now ≤ maxAge
+
+structure GyroCalibration where
+  biasDeg10 : Int
+  scaleNum : Int
+  scaleDen : Nat
+  hden : scaleDen > 0
+
+def calibrateGyro (c : GyroCalibration) (raw : Int) : Int :=
+  (raw - c.biasDeg10) * c.scaleNum / c.scaleDen
+
+end Nand2AI.Robotics
+----
+
+``deliveredAt``이 아니라 ``capturedAt``을 사용해야 합니다. DMA와 큐 대기 시간이 긴 프레임을 현재 시각의 측정처럼 사용하면 제어기는 이미 지나간 장애물 위치에 반응합니다.
+
+=== 엔코더 wraparound
+
+16비트 카운터에서 ``65530 → 5``는 역방향 65525틱이 아니라 정방향 11틱일 수 있습니다. 두 샘플 사이의 실제 이동이 반 범위보다 작다는 전제 아래 modular difference를 사용합니다.
+
+[source,text]
+----
+delta = ((new - old + 32768) mod 65536) - 32768
+전제: 한 샘플 주기 동안 |실제 delta| < 32768
+----
+
+=== 부팅 캘리브레이션
+
+로봇이 정지한 첫 ``N``개 자이로 샘플의 평균을 bias로 사용하되, 분산이 임계값보다 크면 “정지 상태” 전제가 깨졌으므로 ``ARMED``로 넘어가면 안 됩니다. 캘리브레이션 값에는 센서 ID와 온도 범위를 함께 저장해야 다른 장치나 환경에 잘못 재사용하지 않습니다.
+
+[WARNING]
+====
+freshness, 범위, 변화율 검사는 서로 대체할 수 없습니다. 값이 물리 범위 안이어도 오래된 샘플일 수 있고, 최신 샘플이어도 한 틱 만에 불가능한 거리로 뛸 수 있습니다.
+====
+
+=== 이 장에서 확정한 것
+
+* 측정 시각과 전달 시각을 분리했습니다.
+* 자이로 bias/scale 캘리브레이션과 엔코더 modular difference의 전제를 명시했습니다.
+* 센서 정상 여부를 통신 성공이 아니라 freshness·범위·변화율의 결합으로 확장했습니다.

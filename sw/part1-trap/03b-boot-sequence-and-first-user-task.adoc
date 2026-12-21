@@ -1,0 +1,77 @@
+[[sw-ch03b-boot]]
+== 리셋부터 첫 사용자 태스크까지: 부팅 경로를 한 줄로 잇다
+
+앞의 세 장은 메모리 맵, CSR, 트랩을 각각 정의했습니다. 하지만 OS가 실제로 시작하려면 이 부품을 **순서대로** 활성화해야 합니다. 인터럽트를 먼저 켜고 스택을 나중에 만들거나, 사용자 ``mepc``를 검증하기 전에 ``mret``하면 개별 부품이 옳아도 시스템은 실패합니다.
+
+=== 부팅 단계와 의존성
+
+[cols="1,2,3",options="header"]
+|===
+| 단계 | 설정 | 다음 단계 전에 성립해야 하는 조건
+| 0 | reset vector, 인터럽트 비활성 | PC가 ROM 범위, ``sp``는 아직 사용하지 않음
+| 1 | 커널 스택과 ``gp`` 설정 | ``sp % 16 = 0``, 스택이 커널 RAM 안에 있음
+| 2 | ``.data`` 복사, ``.bss`` 초기화 | 전역 커널 상태가 초기값과 일치
+| 3 | ``mtvec``·``mscratch`` 설정 | 트랩 진입 시 커널 스택으로 전환 가능
+| 4 | 메모리 보호·장치 초기화 | 사용자 영역과 MMIO 권한이 분리
+| 5 | 타이머 비교값 설정 후 인터럽트 활성 | 첫 인터럽트가 미래 시각에 예약됨
+| 6 | 첫 트랩 프레임 구성 | 사용자 PC·SP가 검증된 영역에 있음
+| 7 | ``mret`` | U-mode 첫 명령 실행
+|===
+
+[source,lean]
+----
+namespace Nand2AI.Os
+
+inductive BootPhase where
+  | reset | stackReady | memoryReady | trapReady
+  | devicesReady | timerReady | userFrameReady | userRunning
+  deriving DecidableEq, Repr
+
+structure BootState where
+  phase : BootPhase
+  irqEnabled : Bool
+  kernelSpAligned : Bool
+  mtvecInstalled : Bool
+  userPcValid : Bool
+
+def BootState.safe (s : BootState) : Prop :=
+  (s.irqEnabled = true → s.phase = .timerReady ∨ s.phase = .userFrameReady ∨ s.phase = .userRunning) ∧
+  (s.phase = .userRunning → s.kernelSpAligned = true ∧
+    s.mtvecInstalled = true ∧ s.userPcValid = true)
+
+def enableTimerIrq (s : BootState) : Option BootState :=
+  if s.phase = .timerReady then some { s with irqEnabled := true } else none
+
+theorem early_irq_rejected (s : BootState) (h : s.phase ≠ .timerReady) :
+    enableTimerIrq s = none := by
+  simp [enableTimerIrq, h]
+
+end Nand2AI.Os
+----
+
+=== 첫 사용자 프레임
+
+첫 태스크는 일반적인 문맥 전환의 특수한 경우입니다. 저장할 이전 사용자 문맥이 없을 뿐, 복귀 형식은 3장의 트랩 프레임과 같아야 합니다.
+
+[source,text]
+----
+kernel_main
+  -> validateImage(entry, segments, userStack)
+  -> installPmp(userRegion)
+  -> frame.mepc = entry
+  -> frame.x2   = userStackTop
+  -> frame.mstatus.MPP = U
+  -> restore frame
+  -> mret
+----
+
+[IMPORTANT]
+====
+``mstatus.MIE``를 켜는 것과 ``mtimecmp``를 미래 값으로 설정하는 순서를 바꾸면 즉시 타이머 트랩이 발생할 수 있습니다. 부팅 증명은 각 레지스터의 값뿐 아니라 **쓰기 순서**를 포함해야 합니다.
+====
+
+=== 이 장에서 확정한 것
+
+* 리셋부터 첫 ``mret``까지를 여덟 단계로 연결했습니다.
+* 인터럽트 활성화, 트랩 벡터, 커널 스택, 사용자 진입점 사이의 선행조건을 명시했습니다.
+* 첫 사용자 실행을 별도 마법이 아니라 “초기 트랩 프레임 복원”으로 통일했습니다.

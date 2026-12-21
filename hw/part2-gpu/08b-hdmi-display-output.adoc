@@ -57,6 +57,8 @@ structure VideoTiming where
   vFP     : Nat  -- Vertical Front Porch
   vSync   : Nat
   vBP     : Nat  -- Vertical Back Porch
+  hSyncPositive : Bool
+  vSyncPositive : Bool
   deriving DecidableEq, Repr
 
 def VideoTiming.hTotal (t : VideoTiming) : Nat :=
@@ -68,17 +70,20 @@ def VideoTiming.vTotal (t : VideoTiming) : Nat :=
 /-- 640x480 @ 60Hz (픽셀 클록 25.175 MHz). -/
 def timingVGA640x480 : VideoTiming :=
   { hActive := 640, hFP := 16, hSync := 96, hBP := 48
-  , vActive := 480, vFP := 10, vSync := 2,  vBP := 33 }
+  , vActive := 480, vFP := 10, vSync := 2,  vBP := 33
+  , hSyncPositive := false, vSyncPositive := false }
 
 /-- 1280x720 @ 60Hz (720p, 픽셀 클록 74.25 MHz). -/
 def timingHD720p : VideoTiming :=
   { hActive := 1280, hFP := 110, hSync := 40, hBP := 220
-  , vActive := 720,  vFP := 5,   vSync := 5,  vBP := 20 }
+  , vActive := 720,  vFP := 5,   vSync := 5,  vBP := 20
+  , hSyncPositive := true, vSyncPositive := true }
 
 /-- 1920x1080 @ 60Hz (1080p, 픽셀 클록 148.5 MHz). -/
 def timingFHD1080p : VideoTiming :=
   { hActive := 1920, hFP := 88, hSync := 44, hBP := 148
-  , vActive := 1080, vFP := 4,  vSync := 5,  vBP := 36 }
+  , vActive := 1080, vFP := 4,  vSync := 5,  vBP := 36
+  , hSyncPositive := true, vSyncPositive := true }
 
 structure SyncSignals where
   de    : Bool  -- Data Enable (active 픽셀 구간 여부)
@@ -91,6 +96,12 @@ def VideoTiming.signals (t : VideoTiming) (x y : Nat) : SyncSignals :=
   let hs := x >= t.hActive + t.hFP && x < t.hActive + t.hFP + t.hSync
   let vs := y >= t.vActive + t.vFP && y < t.vActive + t.vFP + t.vSync
   { de := de, hsync := hs, vsync := vs }
+
+/-- signals의 hsync/vsync는 펄스 구간 여부이고, 아래가 모드별 극성을 적용한 실제 선로 레벨이다. -/
+def VideoTiming.wireSync (t : VideoTiming) (x y : Nat) : Bool × Bool :=
+  let s := t.signals x y
+  (if t.hSyncPositive then s.hsync else !s.hsync,
+   if t.vSyncPositive then s.vsync else !s.vsync)
 
 /-- 핵심 불변식 1: active 구간에서는 HSYNC/VSYNC가 절대 켜지지 않습니다. -/
 theorem de_excludes_sync (t : VideoTiming) (x y : Nat)
@@ -117,14 +128,14 @@ end Nand2AI.Gpu
 
 [NOTE]
 ====
-*작은 GPU 메모리에서 720p 띄우기(정수배 업스케일)*: GPU 프레임버퍼를 ``160×120``(약 ``57.6 KB``)으로만 두고 ``scaleShift := 3``(``x >>> 3, y >>> 3``, 즉 8×8 반복)으로 읽으면, 별도 외장 DDR 없이도 720p 타이밍(``1280×720``) 신호를 그대로 채울 수 있습니다. 8장 에지 검출 출력(``64×64``나 ``160×120``)을 큰 모니터에 즉시 띄울 때 흔히 쓰는 실무 패턴입니다.
+*작은 GPU 메모리에서 720p 띄우기(정수배 업스케일)*: ``scaleShift := 3``은 ``1280×720``을 정확히 **``160×90``** 소스로 매핑합니다. ``160×120`` 버퍼에 같은 시프트를 쓰면 위쪽 90개 행만 표시되고 나머지 30개 행은 잘립니다. 4:3 ``160×120`` 전체를 보이려면 6배로 ``960×720``을 만들고 좌우 160픽셀을 필러박스하는 일반 정수 스케일러가 필요합니다.
 ====
 
 === TMDS 8b/10b 인코더와 디코더
 
 DVI/HDMI는 8비트 색상(R, G, B)을 10비트 **TMDS(Transition-Minimized Differential Signaling)** 심볼로 바꿔 보냅니다. 목적은 두 가지입니다 — (1) 연속된 비트의 전이 횟수를 줄여 전자기 간섭을 낮추고, (2) 0과 1의 개수 균형(DC balance)을 유지하는 것입니다.
 
-``de = false``인 blanking 구간에서는 픽셀 대신 아래 4개의 고정 **제어 심볼**만 전송하며, 특히 **채널 0(Blue)**에 ``hsync``와 ``vsync`` 두 비트를 실어 보냅니다.
+``de = false``인 blanking 구간에서는 픽셀 대신 아래 4개의 고정 **제어 심볼**만 전송하며, 특히 **채널 0(Blue)**에 극성을 적용한 실제 ``hsync``와 ``vsync`` 두 비트를 실어 보냅니다. ``640×480``은 수평·수직 모두 음의 극성이고, 이 장의 720p/1080p 타이밍은 양의 극성이므로 펄스 구간 Bool을 모든 모드에 그대로 전송하면 안 됩니다.
 
 [cols="1,1,2",options="header"]
 |===

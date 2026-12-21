@@ -13,6 +13,6 @@ Lean 4 형식 검증과 MLIR/CIRCT 코드 생성을 통해 NAND 게이트에서 
 
 ## 빌드 및 검증 상태 안내
 
-- PDF 빌드는 워크스페이스 루트에서 `make render-one BOOK=nand2ai`로 실행합니다.
+- PDF 빌드는 워크스페이스 루트에서 `make render-one BOOK=nand2ai_hw`로 실행합니다.
 - 본 원고는 `Lean 4`, `MLIR/CIRCT`, `Verilator`를 사용하는 실습·증명 설계를 다룹니다. 일부 조합·산술 보조 정리는 연습 문제(`sorry`)로 의도적으로 남겨두었습니다.
 - 원본 초고: `nand2npu-series` (4부 통합 단행본으로 재구성 및 다이어그램 추가)

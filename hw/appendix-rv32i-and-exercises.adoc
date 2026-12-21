@@ -142,5 +142,5 @@ spike --isa=rv32i --log-commits add.elf
 | 4부 ``01-attention-as-matmul`` | ``project_identity`` | ``List.sum_eq_single`` 필터링 | 하
 | 4부 ``02-softmax-approximation`` | ``approxExp_monotonic`` | 단조 LUT ``find?`` 구간 비교 | 중
 | 4부 ``04-dynamic-sequence-length`` | ``padded_position_&#8203;gets_min_weight`` | 패딩 마스킹 후 최소 가중치 | 하
-| 4부 ``05-kv-cache`` | ``kv_cache_correct`` | 이전 ``K``/``V`` 불변성 + 끝 원소 추가 | 하
+| 4부 ``05-kv-cache`` | ``append_preserves_old_K`` | 이전 ``K``/``V`` 불변성 + 끝 원소 추가 | 하
 |===

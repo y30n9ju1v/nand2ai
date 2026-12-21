@@ -1,0 +1,79 @@
+[[sw-ch04b-lifecycle]]
+== 태스크 생명주기와 모든 큐에 걸친 유일성
+
+4장의 공정성 정리는 고정된 준비 큐를 순회할 때 강력하지만, 실제 태스크는 잠들고 깨어나며 종료됩니다. 이 장은 ``ready``·``running``·``blocked``·``exited`` 전이를 추가하고, PID 하나가 두 장소에 동시에 나타나지 않는다는 전역 불변식을 세웁니다.
+
+=== 상태 전이
+
+[source,text]
+----
+spawn -> READY -> RUNNING -> READY       quantum 만료
+                    |  \-> BLOCKED       I/O 또는 fence 대기
+                    |       \-> READY    wake(event)
+                    \-----> EXITED        exit/fault
+----
+
+[source,lean]
+----
+namespace Nand2AI.Os
+
+inductive TaskStatus where | ready | running | blocked | exited
+  deriving DecidableEq, Repr
+
+structure KernelQueues where
+  current : Option TaskId
+  ready : List TaskId
+  blocked : List (TaskId × Nat)  -- pid, 기다리는 event id
+  exited : List TaskId
+
+def KernelQueues.allPids (q : KernelQueues) : List TaskId :=
+  q.current.toList ++ q.ready ++ q.blocked.map Prod.fst ++ q.exited
+
+def KernelQueues.WellFormed (q : KernelQueues) : Prop :=
+  q.allPids.Nodup
+
+def blockCurrent (q : KernelQueues) (event : Nat) : KernelQueues :=
+  match q.current with
+  | none => q
+  | some pid => { q with current := none, blocked := q.blocked ++ [(pid, event)] }
+
+def wakeEvent (q : KernelQueues) (event : Nat) : KernelQueues :=
+  let waking := q.blocked.filter (fun p => p.2 = event)
+  let sleeping := q.blocked.filter (fun p => p.2 ≠ event)
+  { q with ready := q.ready ++ waking.map Prod.fst, blocked := sleeping }
+
+end Nand2AI.Os
+----
+
+``unblock(pid)``처럼 PID만 받는 API는 존재하지 않는 PID를 삽입하거나 같은 PID를 두 번 깨울 수 있습니다. ``wakeEvent``는 기존 ``blocked`` 목록에서 원소를 **이동**시키므로 새로운 PID를 만들어내지 않습니다.
+
+=== 공정성 정리의 정확한 전제
+
+라운드 로빈의 bounded fairness는 다음 조건에서만 성립합니다.
+
+* 태스크가 계속 ``ready`` 상태다.
+* 타이머 인터럽트가 유한한 간격으로 실제 발생한다.
+* 커널 임계구역이 무한히 인터럽트를 막지 않는다.
+* 더 높은 우선순위 태스크가 CPU를 영구 점유하지 않는다.
+
+blocked 태스크는 CPU를 받지 않는 것이 올바르므로, 전체 태스크에 대한 무조건적 공정성은 목표가 아닙니다.
+
+=== 종료와 자원 회수
+
+``exit``는 큐 이동 하나로 끝나지 않습니다. GPU/NPU fence, IPC 메시지, 힙 블록을 태스크 소유권 표에서 분리해야 합니다. 실행 중 NPU 작업은 즉시 회수하지 않고 9장의 ``inDoubt`` 목록으로 이동합니다.
+
+[cols="1,2",options="header"]
+|===
+| 자원 | 종료 시 정책
+| CPU 문맥·커널 스택 | 즉시 회수 가능
+| 준비/대기 큐 항목 | 정확히 한 번 제거
+| GPU queued 명령 | 제출 전이면 취소
+| NPU running 명령 | 완료 인터럽트까지 ``inDoubt``
+| 사용자 메모리 | DMA 참조가 모두 끝난 뒤 회수
+|===
+
+=== 이 장에서 확정한 것
+
+* 공정성의 범위를 “계속 준비된 태스크”로 제한했습니다.
+* 현재 태스크를 포함한 모든 큐의 PID 유일성을 전역 불변식으로 정의했습니다.
+* wake-up을 삽입이 아닌 이동으로 모델링하고, 종료 시 비동기 자원의 회수 순서를 분리했습니다.

@@ -1,5 +1,5 @@
 [[transformer-03-multihead-and-layernorm]]
-== 멀티헤드와 레이어 정규화: 어텐션 블록 하나를 완성하다
+== 멀티헤드와 레이어 정규화: 어텐션 서브레이어의 명세 뼈대
 
 
 === 헤드 여러 개: 새 개념이 아니라 병렬성 재사용
@@ -13,7 +13,7 @@ import Transformer.Softmax
 
 namespace Nand2AI.Transformer
 
-/-- 헤드 하나의 전체 계산(1~2장을 조립) — 새 정의가 아니라 이전 장 함수들의 합성. -/
+/-- 헤드 하나의 전체 계산을 들어낼 자리. 현재 본문은 서명과 오리지만 제공하는 스텁이다. -/
 def singleHeadOutput (lut : ExpLUT) (seqLen dModel dHead scaleNum scaleDen : Nat)
     (X : Fin seqLen → Fin dModel → Int) (Wq Wk Wv : Fin dModel → Fin dHead → Int)
     (i : Fin seqLen) (h : Fin dHead) : Int :=
@@ -31,6 +31,11 @@ def multiHeadOutputs (lut : ExpLUT) (numHeads seqLen dModel dHead scaleNum scale
 
 end Nand2AI.Transformer
 ----
+
+[WARNING]
+====
+``singleHeadOutput``이 ``0``을 반환하므로 위 코드는 완성 구현이 아닙니다. Q/K/V 프로젝션, 마스크, 2장의 미완성 정규화, ``V`` 가중합을 연결해야 실행 가능한 헤드가 됩니다.
+====
 
 [NOTE]
 ====
@@ -67,17 +72,19 @@ def layerNorm (rlut : RsqrtLUT) (n : Nat) (xs : Fin n → Int) (i : Fin n) : Int
 end Nand2AI.Transformer
 ----
 
+``mean``과 ``variance``는 ``n > 0``을 요구하는 명세로 싸야 합니다. Lean의 정수 나눗셈은 0 나누기에도 값을 부여하지만, 그것은 빈 특징 벡터의 LayerNorm을 물리적으로 유효하게 만들지 않습니다. 또한 실제 LayerNorm에는 ``variance + ε``의 ``ε > 0``, 학습된 어파인 파라미터 ``γ``·``β``, LUT 스케일 복원이 필요하며 위 스케치는 이를 생략했습니다.
+
 ``approxRsqrt``를 ``approxExp``와 "완전히 같은 구조"라고 적은 게 이 절의 요점입니다 — 2장에서 "구간별 상수 근사 + 단조성 증명"이라는 패턴 하나를 만들어뒀다면, 이 장에서는 그 패턴을 다른 함수(``exp`` 대신 ``1/√x``)에 갈아 끼우기만 했습니다. ``approxRsqrt``에 대해서도 2장과 똑같은 형태의 단조성 정리(``approxRsqrt_monotonic``, 단 ``1/√x``는 감소 함수이므로 부등호 방향이 반대입니다)를 세울 수 있고, 증명 전략은 2장의 ``approxExp_monotonic``을 그대로 복사해 부등호만 뒤집으면 됩니다 — 이 장의 연습 문제로 남깁니다.
 
-=== 잔차 연결: 덧셈 하나
+=== 잔차 연결과 정규화 순서
 
-트랜스포머 블록은 어텐션·정규화 출력을 원래 입력에 다시 더하는 잔차 연결(residual connection)로 끝납니다 — `output = X + LayerNorm(MultiHeadAttention(X))`. 이건 1부 2장의 `rippleAdd32` 그 자체입니다.
+잔차 연결의 덧셈 자체는 1부 2장의 ``rippleAdd32``로 구현할 수 있지만, 정규화 순서는 모델과 일치시켜야 합니다. post-norm은 ``LayerNorm(X + MHA(X))``, pre-norm은 ``X + MHA(LayerNorm(X))``입니다. ``X + LayerNorm(MHA(X))``는 이 두 표준 구성 중 어느 것도 아닙니다. 또한 완전한 Transformer 블록은 FFN/MLP 서브레이어와 두 번째 잔차·정규화를 포함합니다.
 
 [source,lean]
 ----
 namespace Nand2AI.Transformer
 
-/-- 트랜스포머 블록 하나: 멀티헤드 어텐션 + 정규화 + 잔차 연결. -/
+/-- 어텐션 서브레이어의 예정 서명. 현재 본문은 입력을 그대로 반환하는 스텁이다. -/
 def transformerBlock (lut : ExpLUT) (rlut : RsqrtLUT) (numHeads seqLen dModel dHead scaleNum scaleDen : Nat)
     (X : Fin seqLen → Fin dModel → Int) (Wq Wk Wv : Fin numHeads → Fin dModel → Fin dHead → Int)
     (i : Fin seqLen) (h : Fin dHead) : Int :=
@@ -102,6 +109,7 @@ end Nand2AI.Transformer
 
 * 멀티헤드는 헤드 인덱스를 2부 1장의 레인 인덱스처럼 다루는 병렬성 재사용이고, 새 산술이 없습니다.
 * 레이어 정규화의 제곱근 문제를 2장의 LUT 근사 패턴(``approxExp`` → ``approxRsqrt``)을 그대로 갈아 끼워 풀었습니다 — 단조성 증명 전략까지 재사용됩니다.
-* 잔차 연결은 1부 2장의 덧셈기 그대로이고, 이로써 Q/K/V(1장) → softmax(2장) → 멀티헤드+정규화+잔차(이 장)가 이어져 완전한 트랜스포머 블록 하나가 완성됐습니다.
+* ``singleHeadOutput``과 ``transformerBlock``은 각각 ``0``과 ``X``를 반환하는 스텁이므로, 이 장의 성과는 완성 구현이 아니라 어텐션 서브레이어의 명세 뼈대입니다.
+* post-norm·pre-norm의 정확한 순서와, 완전한 블록에 필요한 FFN/MLP·두 번째 잔차/정규화·LayerNorm ``ε,γ,β``를 남은 구현 범위로 명시했습니다.
 
 다음 장에서는 지금까지 암묵적으로 고정이라 가정했던 시퀀스 길이(``seqLen``)가 실제로는 입력마다 달라진다는 문제를 다루고, 왜 3부의 고정 배선 NPU 혼자로는 이걸 감당할 수 없는지 확인합니다.

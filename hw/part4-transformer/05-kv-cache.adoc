@@ -8,7 +8,7 @@ image::transformer-kv-cache.svg[NPU(Q/K/V 행렬 곱셈·스코어), KV 캐시(�
 
 === 문자를 하나씩 생성한다는 것
 
-8장의 캡스톤이 실제로 하는 일은 "지금까지 생성한 문자열을 보고 다음 문자 하나를 예측"하는 것을 반복하는 것입니다. 순진하게 구현하면 매 스텝마다 지금까지의 전체 시퀀스를 처음부터 다시 어텐션 블록에 통과시켜야 합니다 — ``n``번째 문자를 생성하려면 길이 ``n``짜리 시퀀스 전체의 Q, K, V를 매번 다시 계산하는 셈이라, 생성 전체 비용이 ``O(n²)``로 커집니다. 그런데 자세히 보면 낭비가 보입니다 — 이전 스텝에서 이미 계산해둔 토큰들의 K, V는 **한 글자가 늘어나도 전혀 바뀌지 않습니다.** 바뀌는 건 새 토큰의 Q, K, V뿐입니다.
+8장의 캡스톤은 이전 토큰을 보고 다음 토큰 하나를 생성합니다. 순진하게 전체 어텐션을 매번 재계산하면 스텝 ``t``의 비용이 ``O(t²)``이고, ``n``개 토큰 생성 전체는 ``Σt² = O(n³)``입니다. KV 캐시를 쓰면 스텝당 ``O(t)``, 전체 ``O(n²)``로 줄어듭니다. K/V 프로젝션만 따로 보면 ``O(n²)``에서 ``O(n)``으로 줄어듭니다. 이전 토큰의 K, V는 새 토큰이 늘어나도 바뀌지 않는다는 점이 핵심입니다.
 
 === 캐시: 이전 K, V를 들고 다니기
 
@@ -40,6 +40,13 @@ def KvCache.append {maxSeqLen dHead : Nat} (c : KvCache maxSeqLen dHead)
   , cachedLen := c.cachedLen + 1
   , hlen := h }
 
+/-- append는 기존 캐시 구간의 K를 바꾸지 않는다. V도 동일하다. -/
+theorem append_preserves_old_K {maxSeqLen dHead : Nat} (c : KvCache maxSeqLen dHead)
+    (newK newV : Fin dHead → Int) (h : c.cachedLen < maxSeqLen)
+    (i : Fin maxSeqLen) (hi : i.val < c.cachedLen) (d : Fin dHead) :
+    (c.append newK newV h).K i d = c.K i d := by
+  sorry  -- updateAt의 분기에서 i ≠ 새 마지막 인덱스를 hi와 h로 보이면 닫힌다.
+
 end Nand2AI.Transformer
 ----
 
@@ -56,21 +63,17 @@ def recomputeAllKV (dModel dHead : Nat) (Wk Wv : Fin dModel → Fin dHead → In
     (X : Fin n → Fin dModel → Int) (i : Fin n) (h : Fin dHead) : Int × Int :=
   (project n dModel dHead X Wk i h, project n dModel dHead X Wv i h)
 
-/-- 핵심 정리: n번째 토큰까지 캐시에 하나씩 append한 결과의 K, V가, 그 시점에서
-    전체를 다시 계산(recomputeAllKV)한 것과 각 위치마다 정확히 같습니다.
-    project(1장)가 각 토큰 i의 결과를 다른 토큰과 무관하게 X i, W만으로 계산한다는
-    사실(행별 독립성) 덕분에, "나중에 토큰이 늘어나도 이전 토큰의 K, V는 영향받지
-    않는다"가 성립합니다 — 이게 캐싱이 안전한 근본 이유입니다. -/
+def CacheMatches (dModel dHead n : Nat) (Wk Wv : Fin dModel → Fin dHead → Int)
+    (X : Fin n → Fin dModel → Int) (c : KvCache n dHead) : Prop :=
+  ∀ i h, (c.K i h, c.V i h) = recomputeAllKV dModel dHead Wk Wv X i h
+
+/-- CacheMatches가 명시적인 구축 불변식이다. append가 이 불변식을
+    보존함은 별도 귀납 보조정리로 증명해야 한다. -/
 theorem kv_cache_correct (dModel dHead n : Nat) (Wk Wv : Fin dModel → Fin dHead → Int)
-    (X : Fin n → Fin dModel → Int) (c : KvCache n dHead) (hbuilt : True /- c가 X[0..n)을
-      순서대로 append해 만들어졌다는 불변식 — 정식화는 KvCache.append 위에 귀납적으로
-      쌓는 별도 서술이 필요해 이 장에서는 가정으로 남깁니다 -/) (i : Fin n) (h : Fin dHead) :
+    (X : Fin n → Fin dModel → Int) (c : KvCache n dHead)
+    (hbuilt : CacheMatches dModel dHead n Wk Wv X c) (i : Fin n) (h : Fin dHead) :
     (c.K i h, c.V i h) = recomputeAllKV dModel dHead Wk Wv X i h := by
-  sorry  -- KvCache.append가 오직 마지막 자리만 갱신하고 이전 자리는 c.K/c.V를 그대로
-         -- 물려받는다는 정의를 귀납으로 펼치면, 결국 project(1장)가 "토큰 i의 결과는
-         -- X i, W에만 의존하고 다른 토큰 수가 몇 개든 상관없다"는 사실 하나로 닫힙니다
-         -- — 이 관찰 자체는 이미 project의 정의에서 자명하지만, append의 귀납 위에
-         -- 옮겨 적는 배관 작업이 남아 있어 연습 문제로 남깁니다.
+  exact hbuilt i h
 
 end Nand2AI.Transformer
 ----

@@ -1,0 +1,60 @@
+[[sw-ch06b-user-memory]]
+== 사용자 포인터와 DMA 범위 검증
+
+메모리 보호가 CPU의 잘못된 접근을 막더라도, 시스템 콜이 받은 포인터를 커널이 역참조하거나 GPU/NPU DMA에 넘기면 보호 경계가 다시 열립니다. 이 장은 ``base + length`` 오버플로, 권한, 정렬, DMA 수명을 하나의 검증 계약으로 묶습니다.
+
+=== 덧셈 전에 길이를 비교한다
+
+고정 폭 주소에서 ``ptr + len``을 먼저 계산하면 wraparound 뒤의 작은 값이 범위 검사에 통과할 수 있습니다. 안전한 형태는 ``len ≤ regionEnd - ptr``입니다.
+
+[source,lean]
+----
+namespace Nand2AI.Os
+
+structure UserRegion where
+  base : Nat
+  size : Nat
+  readable : Bool
+  writable : Bool
+
+def containsRange (r : UserRegion) (ptr len : Nat) : Prop :=
+  r.base ≤ ptr ∧ ptr ≤ r.base + r.size ∧ len ≤ (r.base + r.size) - ptr
+
+def validDmaRange (r : UserRegion) (ptr len align : Nat) : Prop :=
+  containsRange r ptr len ∧ align > 0 ∧ ptr % align = 0
+
+theorem range_start_inside {r : UserRegion} {ptr len : Nat}
+    (h : containsRange r ptr len) : r.base ≤ ptr := h.1
+
+end Nand2AI.Os
+----
+
+실제 RV32 구현에서는 ``r.base + r.size`` 자체도 32비트를 넘지 않는다는 영역 생성 불변식이 필요합니다. Lean의 ``Nat``에는 wraparound가 없으므로 이 전제를 빼면 하드웨어 의미론과 달라집니다.
+
+=== 읽기와 쓰기는 다른 권한이다
+
+[cols="1,1,1,2",options="header"]
+|===
+| 시스템 콜 | CPU/장치 방향 | 필요한 권한 | 검사 시점
+| ``write(buf,len)`` | 사용자 → 커널 | readable | 복사 직전
+| ``read(buf,len)`` | 커널 → 사용자 | writable | 복사 직전
+| ``gpu_submit(src,dst)`` | 양방향 DMA | src readable, dst writable | 큐 삽입 전
+| ``npu_matmul(A,B,C)`` | A/B 읽기, C 쓰기 | 분리 검사 | 소유권 획득 전
+|===
+
+=== TOCTOU와 pinning
+
+검사 후 실행 사이에 태스크가 메모리를 해제하거나 다른 용도로 재사용하면 주소 범위는 같아도 객체 의미가 달라집니다. 비동기 DMA에는 다음 수명이 필요합니다.
+
+[source,text]
+----
+validate -> pin(region generation) -> submit -> complete/cancel-drain -> unpin
+----
+
+``cancel`` 요청은 ``unpin`` 허가가 아닙니다. 하드웨어 완료 또는 reset 확인이 실제 수명 종료점입니다.
+
+=== 이 장에서 확정한 것
+
+* wraparound를 피하는 범위 검사 형태를 정의했습니다.
+* 읽기·쓰기·정렬 권한을 시스템 콜별로 분리했습니다.
+* 비동기 DMA 버퍼의 pin/unpin 수명을 NPU ``inDoubt`` 의미론과 연결했습니다.

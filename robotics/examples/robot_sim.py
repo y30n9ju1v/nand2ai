@@ -151,8 +151,11 @@ class RoverSim:
     def trigger_estop(self) -> None:
         self.state = SafetyState.ESTOP
         self.pwm.apply(0.0, 0.0, estop=True)
-        # Simulate draining any in-flight NPU job cleanly.
-        self.npu_in_doubt = False
+
+    def complete_npu_drain(self) -> None:
+        """Acknowledge that an in-flight NPU job actually reached completion/reset."""
+        if self.state in (SafetyState.DEGRADED, SafetyState.ESTOP):
+            self.npu_in_doubt = False
 
     def reset_from_estop(self) -> None:
         if self.state == SafetyState.ESTOP and self.sensor_ok:

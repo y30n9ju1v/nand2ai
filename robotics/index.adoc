@@ -46,6 +46,8 @@ include::part1-peripherals/02-pwm-generator-and-estop.adoc[]
 
 include::part1-peripherals/03-watchdog-and-sensor-io.adoc[]
 
+include::part1-peripherals/03b-sensor-noise-calibration-and-timestamps.adoc[]
+
 // ============================================================================
 // 2부: 실시간 제어와 Fail-safe 커널
 // ============================================================================
@@ -55,7 +57,11 @@ include::part1-peripherals/03-watchdog-and-sensor-io.adoc[]
 
 include::part2-control/04-realtime-priority-scheduler.adoc[]
 
+include::part2-control/04b-fixed-priority-response-time.adoc[]
+
 include::part2-control/05-antiwindup-pid-controller.adoc[]
+
+include::part2-control/05b-pid-tuning-jitter-and-actuator-model.adoc[]
 
 include::part2-control/06-failsafe-state-machine.adoc[]
 
@@ -67,6 +73,8 @@ include::part2-control/06-failsafe-state-machine.adoc[]
 = 3부: 인지 · 오도메트리 · 플래닝
 
 include::part3-perception/07-differential-drive-odometry.adoc[]
+
+include::part3-perception/07b-odometry-error-and-imu-fusion.adoc[]
 
 include::part3-perception/08-gpu-vision-lane-obstacle.adoc[]
 
@@ -82,5 +90,7 @@ include::part3-perception/09-npu-policy-control-margin.adoc[]
 include::part4-capstone/10-hdmi-robot-hud.adoc[]
 
 include::part4-capstone/11-verilator-viser-sil.adoc[]
+
+include::part4-capstone/11b-fault-injection-and-hil.adoc[]
 
 include::part4-capstone/12-capstone-autonomous-rover.adoc[]

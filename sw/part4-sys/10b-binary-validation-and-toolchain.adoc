@@ -1,0 +1,58 @@
+[[sw-ch10b-toolchain]]
+== 바이너리 검증과 도구체인 교차검증
+
+C 소스가 올바르다는 사실과 CPU가 그 바이너리를 실행할 수 있다는 사실은 다릅니다. 컴파일러는 ``-march``가 허용한 모든 명령을 선택하고, 링커는 재배치·스택·세그먼트 배치를 결정합니다. 이 장은 소스와 ``.hex`` 사이의 검증 경계를 명시합니다.
+
+=== 네 단계 게이트
+
+[cols="1,2,3",options="header"]
+|===
+| 게이트 | 도구 | 실패시키는 조건
+| ISA | ``objdump -d`` | CPU allowlist 밖의 opcode
+| ELF | ``readelf -h -l -S`` | 잘못된 ABI, 겹치는/범위 밖 세그먼트
+| 재배치 | ``readelf -r`` | 최종 이미지에 미해결 relocation 존재
+| 실행 | Spike/QEMU 또는 자체 RTL | 참조 실행과 레지스터·메모리 트레이스 불일치
+|===
+
+=== 교육용 17종 서브셋 검사
+
+[source,bash]
+----
+riscv64-unknown-elf-objdump -d app.elf > app.dis
+# 실제 자동화에서는 mnemonic을 파싱해 프로젝트 allowlist와 집합 차이를 계산한다.
+# AUIPC, LBU, SH, BLTU 등이 나오면 현재 17종 코어에서는 실행할 수 없다.
+----
+
+문자열 grep만으로는 충분하지 않습니다. 별칭(``ret``, ``mv``, ``li``)을 실제 opcode로 정규화하고, ``custom-0``과 특권 명령을 별도 정책으로 분류해야 합니다.
+
+=== ELF 로더와 flat binary의 차이
+
+``objcopy -O binary``는 주소 사이의 빈 공간을 패딩으로 만들고 ``NOBITS``인 ``.bss``를 파일에 싣지 않습니다. 따라서 ``.hex`` 변환기는 다음 계약을 알아야 합니다.
+
+* load address가 RAM 원점과 어떻게 대응하는가
+* ``.bss``는 누가 언제 0으로 만드는가
+* word 단위 ``$readmemh`` 텍스트와 CPU의 byte endianness가 어떻게 연결되는가
+* entry point가 실제로 ``_start``인지
+
+=== 차등 실행
+
+[source,text]
+----
+동일 ELF
+  -> ISA 참조 실행기: (pc, regs, memory writes) trace A
+  -> Verilator CPU:    (pc, regs, memory writes) trace B
+  -> 첫 불일치 위치와 opcode 보고
+----
+
+최종 화면만 비교하면 앞선 오류가 우연히 가려질 수 있습니다. 커밋 단위 비교는 첫 잘못된 명령에서 실패하므로 디버깅 범위를 크게 줄입니다.
+
+[IMPORTANT]
+====
+현재 SDK 예제는 시스템 콜 ABI와 빌드 흐름을 설명하는 참조입니다. 전체 RV32I를 생성하는 GCC 출력이 17종 교육용 코어에서 그대로 실행된다는 보장은 이 네 게이트를 통과하기 전에는 성립하지 않습니다.
+====
+
+=== 이 장에서 확정한 것
+
+* ISA·ELF·재배치·실행의 네 검증 게이트를 정의했습니다.
+* ``.hex``가 단순히 “컴파일된 C”가 아니라 링커·패딩·엔디언 계약의 결과임을 분리했습니다.
+* 참조 실행기와 RTL의 명령 단위 차등검증 절차를 제시했습니다.

@@ -1,5 +1,5 @@
 [[sw-ch05-heap]]
-== 분할·병합 힙 할당자와 무충돌·무누수 증명
+== 분할·병합 힙 할당자와 비겹침·총용량 보존 증명
 
 제1권(``hw/``)의 ``Memory.alloc``은 첫 번째로 맞는 자유 블록을 **분할도 병합도 없이 통째로 반환**했습니다. 덕분에 "겹치지 않는다"는 성질은 우연히 유지됐지만, 56KB(``0x2000``~``0xFFFF``) 힙이 한 번의 작은 요청으로 통째로 잠기는 내부 단편화가 생겼습니다. 이 장에서는 **블록 분할(``allocSplit``)**과 **인접 병합(``freeAndCoalesce``)**을 갖춘 커널 힙 할당자를 구현하고, **비겹침(무충돌)**과 **총 바이트 수 보존(무누수)**을 Lean 4로 증명합니다.
 
@@ -49,7 +49,8 @@ def totalBytes : List Block → Nat
 
 def initialHeap : List Block := [{ start := 0x2000, size := 0xE000, free := true }]
 
-/-- 정렬 + 비겹침(non-overlapping) + 양수 크기 불변식 -/
+/-- 시작 주소 오름차순에 따른 비겹침(non-overlapping) + 양수 크기 불변식.
+    4바이트 정렬은 이 정의에 포함되지 않는다. -/
 inductive WellFormed : List Block → Prop where
   | nil : WellFormed []
   | single (b : Block) (hpos : b.size > 0) : WellFormed [b]
@@ -78,6 +79,11 @@ end Nand2AI.Os
 ----
 
 === 분할 할당(``allocSplit``)과 비겹침 보존 증명
+
+[IMPORTANT]
+====
+``allocSplit``은 ``req``를 내부에서 ``align4``로 올리지 않습니다. 호출자가 ``req > 0 ∧ req % 4 = 0``을 만족시킨 후 호출해야 하며, 정렬 보존을 주장하려면 ``WellFormed``에 정렬 조건을 추가한 별도 정리가 필요합니다.
+====
 
 ``allocSplit``은 ``b.free && b.size ≥ req``인 첫 블록을 찾아 크기가 같으면 ``free := false``로 전환하고, 더 크면 ``[used, rem]`` 두 블록으로 나눕니다. 성공한 ``allocSplit``은 결과 리스트 머리 블록의 ``start`` 주소를 바꾸지 않으므로(``allocSplit_headStart``), 재귀 호출 뒤에도 앞선 블록과의 비겹침이 그대로 유지됩니다.
 
@@ -176,7 +182,7 @@ theorem allocSplit_preserves_total_bytes {req : Nat} :
 end Nand2AI.Os
 ----
 
-=== 인접 병합(``freeAndCoalesce``)과 무누수 증명
+=== 인접 병합(``freeAndCoalesce``)과 총용량 보존 증명
 
 해제된 블록이 인접 자유 블록과 맞닿아 있으면(``adjacent a b``) 즉시 하나로 합치고, 합병 결과에서 다시 자기 자신을 호출해 3개 이상의 연쇄 자유 구간까지 통합합니다.
 
@@ -202,7 +208,7 @@ def markFree (addr : Nat) : List Block → List Block
 def freeAndCoalesce (addr : Nat) (bs : List Block) : List Block :=
   coalesce (markFree addr bs)
 
-/-- 병합은 힙의 총 바이트 수를 정확히 보존한다(무누수) -/
+/-- 병합은 블록 메타데이터의 총 바이트 수를 정확히 보존한다. -/
 theorem coalesce_preserves_total_bytes (bs : List Block) :
     totalBytes (coalesce bs) = totalBytes bs :=
   match bs with
@@ -228,6 +234,11 @@ end Nand2AI.Os
 
 === 실행 트레이스: 56KB 힙 분할과 연쇄 복구
 
+[WARNING]
+====
+``markFree``는 주소와 일치하는 블록을 무조건 자유 상태로 바꿉니다. 실용 할당자는 해당 주소가 현재 할당된 블록의 시작점인지 검증하고, 이미 자유인 블록은 double-free 오류로 거부해야 합니다.
+====
+
 [source,text]
 ----
 초기 상태       : [ (0x2000, 57344, free) ]
@@ -240,5 +251,5 @@ free 0x2064     : [ (0x2000, 57344, free) ]   ← 3개 자유 블록 연쇄 병�
 === 이 장에서 확정한 것
 
 * 제1권의 단순 ``first-fit`` 할당자를 ``allocSplit``과 ``freeAndCoalesce``를 갖춘 분할·병합 자유 목록 할당자로 발전시켰습니다.
-* ``alloc_preserves_disjoint``로 할당 후에도 정렬·비겹침·양수 크기 불변식이 유지됨을 증명했습니다.
-* ``coalesce_preserves_total_bytes``와 ``freeAndCoalesce_preserves_total_bytes``로 **단 1바이트의 누수도 없음**을 증명했습니다(``axiom`` 0, ``sorry`` 0).
+* ``alloc_preserves_disjoint``로 할당 후에도 블록 비겹침·양수 크기 불변식이 유지됨을 증명했습니다. 4바이트 정렬은 호출자 전제와 추가 불변식이 필요합니다.
+* ``coalesce_preserves_total_bytes``와 ``freeAndCoalesce_preserves_total_bytes``로 블록 메타데이터의 **총 힙 용량 보존**을 증명했습니다(``axiom`` 0, ``sorry`` 0). 소유권·도달 가능성 기반의 무누수나 double-free 방지 증명은 범위 밖입니다.

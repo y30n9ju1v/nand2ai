@@ -5,6 +5,8 @@ MEMORY {
   USER_RAM (rwx) : ORIGIN = 0x00100000, LENGTH = 0x00100000  /* 1 MB */
 }
 
+STACK_SIZE = 0x4000; /* 16 KiB */
+
 SECTIONS {
   .text : ALIGN(4) {
     *(.text.start)
@@ -27,7 +29,9 @@ SECTIONS {
     __bss_end = .;
   } > USER_RAM
 
-  /* Reserve 16-byte aligned user stack at top of the 1 MB Region. */
+  /* Reserve a 16-byte aligned stack at the top of the 1 MB region. */
   . = ALIGN(16);
   _stack_top = ORIGIN(USER_RAM) + LENGTH(USER_RAM);
+  _stack_bottom = _stack_top - STACK_SIZE;
+  ASSERT(__bss_end <= _stack_bottom, "user image overlaps reserved stack")
 }

@@ -43,6 +43,8 @@ class TestRoverContracts(unittest.TestCase):
             rover.step((2.0, 0.0), [])
         self.assertEqual(rover.state, rs.SafetyState.ESTOP)
         self.assertEqual((rover.pwm.left, rover.pwm.right), (0, 0))
+        self.assertTrue(rover.npu_in_doubt)
+        rover.complete_npu_drain()
         self.assertFalse(rover.npu_in_doubt)
 
     def test_sensor_loss_stops_immediately(self) -> None:

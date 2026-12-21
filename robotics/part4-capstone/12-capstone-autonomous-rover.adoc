@@ -21,13 +21,14 @@
 
 [Phase 3: AI 크래시 + 센서 단절 고장 주입]
    (a) inject_ai_fault(): RUNNING -> DEGRADED (감속 0.15, npu_in_doubt=True)
-       wdt_limit + 2 ticks 경과 -> WDT 만료 -> ESTOP (PWM=0, npu_in_doubt=False)
+       wdt_limit + 2 ticks 경과 -> WDT 만료 -> ESTOP (PWM=0, npu_in_doubt=True)
+       NPU 완료/리셋 확인 후에만 npu_in_doubt=False
    (b) sensor_ok = False: 단 1틱 만에 즉시 ESTOP (PWM=0) + HUD 적색 ESTOP 배너
 ----
 
 === 전권 통합 안전 불변식 증명
 
-캡스톤의 핵심 정리는 단순합니다. **어떤 고장 경로를 밟아도 버퍼 이중화 분리(``frontBuf ≠ backBuf``)가 깨지지 않으며, ``ESTOP``에 진입한 순간 ``PWM = (0, 0)``과 ``npuInDoubt = false``가 동시에 성립하고, 어떤 후속 제어 명령도 이를 뒤집지 못한다**는 것입니다.
+캡스톤의 핵심 정리는 단순합니다. **어떤 고장 경로를 밟아도 버퍼 이중화 분리(``frontBuf ≠ backBuf``)가 깨지지 않으며, ``ESTOP``에 진입한 순간 ``PWM = (0, 0)``이 성립하고 후속 제어 명령도 이를 뒤집지 못한다**는 것입니다. NPU ``inDoubt``는 별도 완료/리셋 확인이 오기 전까지 유지합니다.
 
 [source,lean]
 ----
@@ -51,13 +52,13 @@ structure CapstoneRover where
   backBuf    : Fin 2
   deriving DecidableEq, Repr
 
-/-- 통합 안전 불변식: 버퍼 분리 + ESTOP 시 PWM=0 및 NPU 미확정 작업 0건. -/
+/-- 통합 안전 불변식: 버퍼 분리 + ESTOP 시 PWM=0. -/
 def CapstoneRover.safe (r : CapstoneRover) : Prop :=
   r.frontBuf ≠ r.backBuf ∧
-  (r.mode = .estop → r.pwmL = 0 ∧ r.pwmR = 0 ∧ r.npuInDoubt = false)
+  (r.mode = .estop → r.pwmL = 0 ∧ r.pwmR = 0)
 
 def triggerEstop (r : CapstoneRover) : CapstoneRover :=
-  { r with mode := .estop, pwmL := 0, pwmR := 0, npuInDoubt := false }
+  { r with mode := .estop, pwmL := 0, pwmR := 0 }
 
 def injectAiFault (r : CapstoneRover) : CapstoneRover :=
   if r.mode = .running then
@@ -82,27 +83,27 @@ def stepRover (r : CapstoneRover) (cmdL cmdR : Nat) : CapstoneRover :=
 theorem triggerEstop_preserves_safe (r : CapstoneRover)
     (hbuf : r.frontBuf ≠ r.backBuf) :
     (triggerEstop r).safe := by
-  exact ⟨hbuf, fun _ => ⟨rfl, rfl, rfl⟩⟩
+  exact ⟨hbuf, fun _ => ⟨rfl, rfl⟩⟩
 
-/-- 센서 단절은 단 한 틱 만에 ESTOP, PWM=0, npuInDoubt=false로 강제 정지한다. -/
+/-- 센서 단절은 단 한 틱 만에 ESTOP, PWM=0으로 강제 정지한다. -/
 theorem sensor_loss_immediate_estop (r : CapstoneRover) (cmdL cmdR : Nat)
     (hs : r.sensorOk = false) :
     let r' := stepRover r cmdL cmdR
-    r'.mode = .estop ∧ r'.pwmL = 0 ∧ r'.pwmR = 0 ∧ r'.npuInDoubt = false := by
+    r'.mode = .estop ∧ r'.pwmL = 0 ∧ r'.pwmR = 0 ∧ r'.npuInDoubt = r.npuInDoubt := by
   simp [stepRover, triggerEstop, hs]
 
 /-- ESTOP은 흡수 상태이다: 이후 어떤 제어 명령도 PWM을 다시 켤 수 없다. -/
 theorem estop_absorbs_commands (r : CapstoneRover) (cmdL cmdR : Nat)
     (he : r.mode = .estop) :
     let r' := stepRover r cmdL cmdR
-    r'.mode = .estop ∧ r'.pwmL = 0 ∧ r'.pwmR = 0 ∧ r'.npuInDoubt = false := by
+    r'.mode = .estop ∧ r'.pwmL = 0 ∧ r'.pwmR = 0 ∧ r'.npuInDoubt = r.npuInDoubt := by
   cases hs : r.sensorOk <;> simp [stepRover, triggerEstop, he, hs]
 
 /-- AI 고장 후 WDT가 한계에 도달하면 DEGRADED에서 ESTOP으로 안전 수렴한다. -/
 theorem wdt_expiry_forces_estop (r : CapstoneRover) (cmdL cmdR : Nat)
     (hai : r.aiAlive = false) (hlim : r.wdtCount + 1 ≥ r.wdtLimit) :
     let r' := stepRover r cmdL cmdR
-    r'.mode = .estop ∧ r'.pwmL = 0 ∧ r'.pwmR = 0 ∧ r'.npuInDoubt = false := by
+    r'.mode = .estop ∧ r'.pwmL = 0 ∧ r'.pwmR = 0 ∧ r'.npuInDoubt = r.npuInDoubt := by
   unfold stepRover
   cases hs : r.sensorOk
   · simp [triggerEstop]
@@ -162,7 +163,7 @@ OK
 
 $ python3 examples/robot_sim.py
 Normal run: pose=(2.43, -0.02, 0.31), dist_to_goal=0.08, state=RUNNING
-Fault run:  state=ESTOP, pwm=(0, 0), npu_in_doubt=False
+Fault run:  state=ESTOP, pwm=(0, 0), npu_in_doubt=True
 ----
 
 === 3부작(``hw/`` + ``sw/`` + ``robotics/``) 전권 통합 검증 매트릭스

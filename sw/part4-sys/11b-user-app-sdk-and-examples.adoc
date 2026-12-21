@@ -3,6 +3,11 @@
 
 10장에서 로더(``validateImage``)를, 11장에서 콘솔과 셸을 만들었습니다. 이제 **“그래서 실제로 ``nand2ai`` OS 위에서 돌아가는 내 프로그램은 어떻게 짜고 빌드하는가?”**라는 질문에 답하는 실습 장입니다. 표준 C 컴파일러(``riscv64-unknown-elf-gcc -march=rv32i``)로 OS 위 ``U-mode`` 애플리케이션 3종을 직접 작성해 ``.hex`` 이미지로 만드는 전체 SDK를 구성합니다.
 
+[WARNING]
+====
+제1권 CPU가 구현한 것은 표준 RV32I 전체가 아닌 **17종 교육용 서브셋**입니다. 반면 ``-march=rv32i`` GCC는 전체 RV32I를 타깃하며 ``la`` 가상 명령어도 ``AUIPC`` 등으로 확장될 수 있습니다. 따라서 이 SDK의 C 소스와 ABI는 인터페이스 참고이며, 생성된 ELF/HEX를 현재 17종 CPU에 바로 실행할 수 있다고 보장하지 않습니다. 실행 전에 ``objdump -d``로 명령어 allowlist를 검사하거나 CPU를 전체 RV32I + 필요한 ``Zicsr``/특권 명령으로 완성해야 합니다. ``CSRRW``는 현행 명세에서 ``Zicsr``, ``MRET``은 특권 ISA의 범위입니다.
+====
+
 === 사용자 공간 SDK 파일 구성 (``sw/examples/``)
 
 [cols="1.4,2.6",options="header"]
@@ -77,8 +82,12 @@ SECTIONS {
   } > USER_RAM
   . = ALIGN(16);
   _stack_top = ORIGIN(USER_RAM) + LENGTH(USER_RAM);
+  _stack_bottom = _stack_top - 0x4000;  /* 16 KiB reserve */
+  ASSERT(__bss_end <= _stack_bottom, "user image overlaps reserved stack")
 }
 ----
+
+``_stack_top``만 정의하면 큰 ``.bss``가 스택 영역과 겹쳐도 링커가 성공합니다. 예제는 16 KiB를 명시적으로 예약하고 ``ASSERT``로 영역 충돌을 빌드 오류로 바꿉니다.
 
 [source,asm]
 ----

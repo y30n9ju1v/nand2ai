@@ -32,7 +32,7 @@ Ran 6 tests in 0.001s
 
 OK
 Normal run: pose=(2.43, -0.02, 0.31), dist_to_goal=0.08, state=RUNNING
-Fault run:  state=ESTOP, pwm=(0, 0), npu_in_doubt=False
+Fault run:  state=ESTOP, pwm=(0, 0), npu_in_doubt=True
 ----
 
 === Verilator ↔ Python 파이프 프로토콜
