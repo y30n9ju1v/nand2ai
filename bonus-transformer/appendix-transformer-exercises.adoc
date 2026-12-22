@@ -1,0 +1,17 @@
+[appendix]
+[[appendix-transformer-exercises]]
+== 별책(트랜스포머 4부) ``sorry`` 연습 문제 인덱스
+
+이 별책 ``bonus-transformer/`` 본문에 의도적으로 남겨 둔 ``sorry`` 연습 문제 **4건**(``axiom`` 0건)의 목록입니다.
+
+``project_identity`` (``01-attention-as-matmul``, 하)::
+``List.sum_eq_single`` 필터링
+
+``approxExp_monotonic`` (``02-softmax-approximation``, 중)::
+단조 LUT ``find?`` 구간 비교
+
+``padded_position_gets_min_weight`` (``04-dynamic-sequence-length``, 하)::
+LUT 단조성·``veryNegative ≤ 실제 점수`` 전제 아래 패딩 위치 가중치 상한
+
+``append_preserves_old_K`` (``05-kv-cache``, 하)::
+이전 ``K``/``V`` 불변성 + 끝 원소 추가

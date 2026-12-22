@@ -19,7 +19,7 @@ image::overview-stack.svg[NAND 게이트에서 CPU·GPU·NPU·트랜스포머로
 
 | **제2권**
 | ``hw-accel/``
-| **2~4부**: SIMT GPU(+DVI/HDMI) → 시스톨릭 어레이 NPU · 비전 추론 → 미니 트랜스포머 추론 (32장 + 부록)
+| **2~3부**: SIMT GPU(+DVI/HDMI) → 시스톨릭 어레이 NPU · 비전/정책 추론 (22장 + 부록, 트랜스포머 4부는 별책 ``bonus-transformer/``로 분리)
 
 | **제3권**
 | ``sw/``

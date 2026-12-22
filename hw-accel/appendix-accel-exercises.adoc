@@ -1,8 +1,8 @@
 [appendix]
 [[appendix-accel-exercises]]
-== 가속기 편(2~4부) ``sorry`` 연습 문제 인덱스
+== 가속기 편(2~3부) ``sorry`` 연습 문제 인덱스
 
-제2권 ``hw-accel/`` 본문에 의도적으로 남겨 둔 ``sorry`` 연습 문제 **16건**(``axiom`` 0건)의 전체 목록입니다. 제1권(1부 ``04-machine-language``)의 ``decode_encode`` 1건은 제1권 부록을 참조하십시오.
+제2권 ``hw-accel/`` 본문에 의도적으로 남겨 둔 ``sorry`` 연습 문제 **12건**(``axiom`` 0건)의 목록입니다. 제1권(1부 ``04-machine-language``)의 ``decode_encode`` 1건은 제1권 부록을, 트랜스포머 4부 **4건**은 별책 ``bonus-transformer/`` 부록을 참조하십시오.
 
 === 2부: GPU (6건)
 
@@ -43,17 +43,3 @@ INT8×INT8 + 32비트 가산기 연결
 
 ``sum_error_bound`` (``08-quantization-error-propagation``, 하)::
 리스트 합 삼각부등식 귀납
-
-=== 4부: Transformer (4건)
-
-``project_identity`` (``01-attention-as-matmul``, 하)::
-``List.sum_eq_single`` 필터링
-
-``approxExp_monotonic`` (``02-softmax-approximation``, 중)::
-단조 LUT ``find?`` 구간 비교
-
-``padded_position_gets_min_weight`` (``04-dynamic-sequence-length``, 하)::
-패딩 마스킹 후 최소 가중치
-
-``append_preserves_old_K`` (``05-kv-cache``, 하)::
-이전 ``K``/``V`` 불변성 + 끝 원소 추가

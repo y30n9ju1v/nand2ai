@@ -1,5 +1,5 @@
-= NAND에서 AI까지 2: GPU · NPU · Transformer 가속기 편
-SIMT 병렬 코어, DVI/HDMI, 시스톨릭 어레이 NPU, 미니 트랜스포머 추론
+= NAND에서 AI까지 2: GPU · NPU 가속기 편
+SIMT 병렬 코어, DVI/HDMI, 시스톨릭 어레이 NPU와 비전 추론
 :doctype: book
 :encoding: utf-8
 :lang: ko
@@ -90,33 +90,6 @@ include::part3-npu/08-quantization-error-propagation.adoc[]
 include::part3-npu/09-mario-playthrough.adoc[]
 
 include::part3-npu/10-what-npu-verification-bought-us.adoc[]
-
-// ============================================================================
-// 4부: 트랜스포머 추론
-// ============================================================================
-
-[[part-transformer]]
-= 4부: 트랜스포머 추론
-
-include::part4-transformer/00-preface.adoc[]
-
-include::part4-transformer/01-attention-as-matmul.adoc[]
-
-include::part4-transformer/02-softmax-approximation.adoc[]
-
-include::part4-transformer/03-multihead-and-layernorm.adoc[]
-
-include::part4-transformer/04-dynamic-sequence-length.adoc[]
-
-include::part4-transformer/05-kv-cache.adoc[]
-
-include::part4-transformer/06-error-propagation-deep.adoc[]
-
-include::part4-transformer/07-compiler-extension-attention.adoc[]
-
-include::part4-transformer/08-capstone-tiny-transformer.adoc[]
-
-include::part4-transformer/09-retrospective.adoc[]
 
 // ============================================================================
 // 부록 (Appendix)

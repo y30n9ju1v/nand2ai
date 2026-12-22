@@ -1,7 +1,7 @@
 [[slam-ch07-gpu-mapping]]
 == SIMT GPU 병렬 레이캐스팅과 결정론적 리덕션
 
-``64×64`` 격자에서 36개 빔의 Bresenham 레이캐스팅을 ``RV32I`` CPU로 순차 실행하면, 빔당 최대 ``~60``셀 × ``36``빔 = 최대 **``2,160``셀**을 방문해야 합니다. 이미 제2권(``hw-accel/``)에서 SIMT GPU 워프 스케줄러를 만들었으니, **빔 1개를 GPU 레인 1개에 매핑**하면 이론상 수십 배 빨라집니다. 그런데 병렬화하는 순간 함정이 나타납니다. **여러 빔이 로봇 바로 앞 셀 ``(2, 2)``를 동시에 지나가며 경합(data race)**을 일으키는 것입니다. 게다가 포화 클램핑은 비결합적(``clamp(clamp(0+12)−4) ≠ clamp(0−4+12)``가 포화 경계에서 발생)이라 워프 실행 순서에 따라 지도 값이 달라질 수 있습니다. 이 장에서는 **레이별 스테이징 + 교환 법칙이 성립하는 정수 합산 리덕션**과 **제3권 ``AsyncProtocol`` 펜스 규약**을 결합해 완전 결정론적 GPU 매핑을 증명합니다.
+동반 구현의 ``80×80`` 격자(``100 mm/cell``)에서 36개 빔을 ``RV32I`` CPU로 순차 레이캐스팅한다고 합시다. 센서 최대 범위가 ``3,500 mm``이므로 한 빔은 시작 셀을 포함해 최대 약 ``36``셀, 전체는 최대 약 **``1,296``셀**을 방문합니다. 이미 제2권(``hw-accel/``)에서 SIMT GPU 워프 스케줄러를 만들었으니, **빔 1개를 GPU 레인 1개에 매핑**할 수 있습니다. 그런데 병렬화하는 순간 여러 빔이 로봇 근처의 같은 셀을 동시에 갱신해 경합(data race)을 일으킵니다. 게다가 포화 클램핑은 비결합적입니다. 예를 들어 ``clamp(clamp(96+12)−4)=96``이지만 ``clamp(96−4+12)=100``입니다. 이 장에서는 **레이별 스테이징 + 정수 합산 리덕션**과 **제3권 ``AsyncProtocol`` 펜스 규약**으로 순서 무관 결과를 얻기 위한 조건을 명세합니다.
 
 === 36개 빔의 SIMT 워프 매핑
 
@@ -16,7 +16,7 @@
 | 18레인 서브샘플(3장) | **1 워프** (32레인 기준) | 18 활성 / 14 비활성 | 초고속 프리뷰 모드용
 |===
 
-36개 빔은 서로 **데이터 의존성이 완전히 없는(embarrassingly parallel)** 작업이므로, 각 레인은 독립적으로 자신의 끝점 좌표와 Bresenham 경로를 계산해 **쓰기 전용 스테이징 배열**에만 델타를 기록합니다.
+36개 빔의 **경로 계산 자체**는 서로 독립적이지만, 같은 셀에 대한 출력 갱신은 독립적이지 않습니다. 따라서 각 레인은 자신의 끝점과 Bresenham 경로를 계산한 뒤 **레인별 스테이징 버퍼**에 기록하거나, 충돌 없는 리덕션 트리 또는 올바른 원자적 덧셈을 사용해야 합니다. 여러 레인이 공유하는 평범한 ``stage[cell] += delta``는 데이터 레이스와 lost update를 일으킵니다.
 
 === 왜 직접 원자적 ``clamp`` 대신 “합산 후 1회 클램핑”인가?
 
@@ -29,7 +29,7 @@
 
 [IMPORTANT]
 ====
-*포화 경계 비결합성 제거*: ``clamp(old + sum(deltas))`` 구조는 덧셈의 교환·결합 법칙 덕분에 워프가 어떤 순서로 스케줄링되든, 심지어 단일 CPU 루프로 돌리든 **비트 단위로 동일한 점유 격자**를 보장합니다. 따라서 호스트 C99 테스트와 GPU 시뮬레이션이 항상 정확히 일치합니다.
+*포화 경계 비결합성 제거*: ``clamp(old + sum(deltas))`` 구조는 **모든 델타가 손실 없이 정확히 한 번 수집되고 누산형이 오버플로하지 않는다는 전제 아래** 순열에 무관합니다. 아래 Lean 정리는 완성된 델타 목록의 순열 불변성을 증명할 뿐, 공유 메모리의 원자성·배리어 가시성·정수 오버플로를 증명하지 않습니다. 호스트와 GPU의 비트 동일성에는 이 구현 전제와 동일한 정수 폭·클램핑 규칙이 추가로 필요합니다.
 ====
 
 === 제3권 ``AsyncProtocol``과 펜스 선행 계약
@@ -133,20 +133,20 @@ theorem running_cannot_swap (j : MapJob) (h : j.phase = .running) :
 end Nand2AI.Slam
 ----
 
-=== 스테이징 버퍼 메모리 예산과 C99 커밋 루프
+=== 스테이징 버퍼 메모리 예산과 C99 커밋 설계
 
-``64×64`` 격자 기준으로 셀당 ``int16_t`` 델타 1개(``2 B``)만 두어도 스테이징 버퍼는 **``8,192 B``(8 KB)**에 불과합니다. 최악의 경우 36개 빔 모두가 같은 셀에 ``HIT(+12)``를 찍어도 합계는 ``36 × 12 = 432``이므로 ``int16_t`` 상한(``32,767``)의 **1.3%**에 머무릅니다.
+``80×80`` 격자 기준으로 셀당 ``int16_t`` 델타 1개(``2 B``)를 두면 공유 스테이징 버퍼는 **``12,800 B``(12.5 KiB)**입니다. 최악의 경우 36개 빔 모두가 같은 셀에 ``HIT(+12)``를 찍어도 합계는 ``36 × 12 = 432``이므로 ``int16_t`` 범위에는 충분히 들어갑니다. 다만 공유 버퍼 방식에는 원자적 가산이 필요합니다. 원자 연산이 없다면 ``36 × 80 × 80 × 2 B = 460,800 B``인 완전한 레인별 격자는 너무 크므로, 각 레인이 최대 36개 ``(cell, delta)`` 항목만 내보내고 CPU나 리덕션 유닛이 병합하는 희소 버퍼가 더 현실적입니다.
 
 [source,c]
 ----
-/* examples/slam_core.h 발췌: GPU 레이캐스팅 스테이징 및 결정론적 커밋 */
-#define SLAM_MAX_CELLS_64 4096U
+/* 설계 스케치: 공유 스테이지 방식은 stage_add가 원자적일 때만 병렬 안전하다. */
+#define SLAM_MAX_CELLS (SLAM_GRID_W * SLAM_GRID_H)
 
 static inline void slam_gpu_stage_reset(int16_t *stage, uint32_t num_cells) {
     for (uint32_t i = 0; i < num_cells; ++i) stage[i] = 0;
 }
 
-/* 각 GPU 레인(빔 k)이 호출: 실제 구현에서는 원자적 int16 가산 또는 레인별 버킷 */
+/* 직렬 참조 함수. GPU 병렬 구현은 이 read-modify-write를 원자화해야 한다. */
 static inline void slam_gpu_stage_add(int16_t *stage, uint16_t w, uint16_t h,
                                       int32_t x, int32_t y, int16_t delta) {
     if (x < 0 || y < 0 || x >= (int32_t)w || y >= (int32_t)h) return;
@@ -154,13 +154,17 @@ static inline void slam_gpu_stage_add(int16_t *stage, uint16_t w, uint16_t h,
 }
 
 /* 모든 워프 완료 펜스(GPU_DONE) 이후 단 한 번 호출되는 결정론적 커밋 */
-static inline void slam_gpu_commit_deltas(SlamOccGrid *g, const int16_t *stage,
+static inline void slam_gpu_commit_deltas(slam_grid_t *g, const int16_t *stage,
                                           uint32_t gpu_fenced) {
     if (!gpu_fenced) return;  /* 펜스 미완료 시 쓰기 거부 */
-    uint32_t n = (uint32_t)g->width * (uint32_t)g->height;
+    uint32_t n = SLAM_MAX_CELLS;
     for (uint32_t i = 0; i < n; ++i) {
         if (stage[i] != 0) {
-            g->cells[i] = slam_apply_lo_delta(g->cells[i], (int32_t)stage[i]);
+            uint32_t y = i / SLAM_GRID_W, x = i % SLAM_GRID_W;
+            int32_t v = (int32_t)g->cells[y][x] + (int32_t)stage[i];
+            if (v < SLAM_L_MIN) v = SLAM_L_MIN;
+            if (v > SLAM_L_MAX) v = SLAM_L_MAX;
+            g->cells[y][x] = (int8_t)v;
         }
     }
 }
@@ -173,20 +177,20 @@ static inline void slam_gpu_commit_deltas(SlamOccGrid *g, const int16_t *stage,
 
 === ``RV32I`` 단독 vs SIMT GPU 병렬 레이캐스팅 예산 비교
 
-36개 빔(``64×64`` 격자, 평균 광선 길이 ``28``셀, 최악 ``60``셀) 기준으로 두 실행 경로의 예상 비용을 비교하면 스테이징 합산의 실익이 분명하게 드러납니다.
+36개 빔(``80×80`` 격자, 평균 광선 길이 ``28``셀, 센서 계약상 최악 약 ``36``셀) 기준으로 두 실행 경로의 예상 비용을 비교합니다. 아래 수치는 메모리 지연과 원자 연산 비용을 제외한 작업량 비교이며 실제 속도 향상 측정값은 아닙니다.
 
 [cols="1.5,1.3,1.3,1.9",options="header"]
 |===
 | 항목 | ``RV32I`` 순차 루프 | SIMT GPU (32레인 × 2워프) | 비고
 
-| 방문 셀 수 (평균/최악) | ``1,008 / 2,160`` | ``28 / 60`` (워프당 병렬) | 36배 동시 처리
-| 스테이징 메모리 | ``0 B`` (직접 갱신) | ``8,192 B`` (``int16_t[4096]``) | ``64×64`` 기준
-| 리덕션 커밋 단계 | 불필요 | 최대 ``4,096``회 검사 | ``stage[i] ≠ 0``만 적용
-| 결과 결정론 | 단일 순서 고정 | **임의 워프 순서 동일** | ``batch_update_order_free``
+| 방문 셀 수 (평균/최악) | ``1,008 / 1,296`` | ``28 / 36`` (레인 경로 계산) | 두 워프에 분배
+| 공유 스테이징 메모리 | ``0 B`` (직접 갱신) | ``12,800 B`` (``int16_t[6400]``) | 병렬 쓰기는 원자성 필요
+| 리덕션 커밋 단계 | 불필요 | 최대 ``6,400``회 검사 | ``stage[i] ≠ 0``만 적용
+| 결과 결정론 | 단일 순서 고정 | 조건부 순서 불변 | 델타 무손실·무오버플로 전제
 |===
 
 === 이 장의 핵심 요약
 
 * 즉시 클램핑은 포화 경계에서 순서 의존적임을 반례(``eager_clamp_order_dependent``)로 확인하고, **스테이징 합산 + 1회 클램핑**으로 결정론을 회복했습니다.
-* Lean 4로 ``sumDeltas_comm_order_free``, ``batch_update_order_free``, ``fence_before_swap``을 증명했습니다.
+* Lean 4로 완성된 델타 목록의 ``sumDeltas_comm_order_free``, ``batch_update_order_free``와 상태 기계의 ``fence_before_swap``을 증명했으며, 원자성·메모리 가시성·오버플로는 구현 검증 의무로 분리했습니다.
 * 다음 <<slam-ch08-map-serial,8장>>에서는 갱신된 지도를 **더블 버퍼로 안전하게 교체**하고 **``CRC-16-CCITT`` 바이너리 스냅샷**으로 직렬화해 2부를 마무리합니다.

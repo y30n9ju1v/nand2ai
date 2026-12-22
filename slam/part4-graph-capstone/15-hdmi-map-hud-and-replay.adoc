@@ -147,7 +147,8 @@ end Nand2AI.Slam
 
 [source,c]
 ----
-/* examples/slam_core.h — backBuf 전용 160x90 지도 픽셀 출력 */
+/* 설계 스케치 — backBuf 전용 160x90 지도 픽셀 출력.
+   현재 examples/slam_core.h에는 HDMI 렌더러가 포함되어 있지 않다. */
 #define VP_W         160
 #define VP_H         90
 #define MAP_ORIGIN_X 8
@@ -191,7 +192,7 @@ static void slam_draw_occupancy_map(uint32_t *back_buf, const int8_t grid[80][80
 
 [source,c]
 ----
-/* examples/slam_core.h — 11c 블랙박스 24B CRC-16 검증 리플레이어 */
+/* 설계 스케치 — 11c 블랙박스 24B CRC-16 검증 리플레이어 */
 static uint16_t slam_crc16_ccitt(const uint8_t *buf, uint32_t len) {
   uint16_t crc = 0xFFFFu;
   for (uint32_t i = 0; i < len; i++) {
@@ -220,6 +221,6 @@ static int slam_replay_record(
 리플레이 과정에서 ``CRC-16``이 일치하지 않는 레코드는 **단 한 건도 포즈 그래프나 점유 격자에 반영하지 않고 건너뜁니다.** 전원 순단으로 반쯤 써진 바이트가 들어와도 사후 분석 지도가 오염되지 않습니다.
 
 * **드롭 탐지**: 연속 레코드 사이 ``seq_cur != seq_prev + 1``이면 덮어쓰기로 빈 구간이 생겼음을 리플레이 로그에 표시하고, 해당 구간에서는 루프 클로저 대신 새 키프레임 재동기화를 수행합니다.
-* **비트 동일 재현**: 같은 블랙박스 파일과 같은 정수 ``slam_core.h`` 바이너리를 넣으면 호스트 PC와 ``RV32I``에서 **정확히 동일한 ``80×80`` 격자 해시(``CRC-16``)**가 나옵니다.
+* **결정론적 재현의 조건**: 같은 레코드 순서, 동일한 고정폭 정수 연산·반올림·엔디언 디코딩, 정의되지 않은 동작이 없는 구현을 사용하면 호스트와 ``RV32I``에서 같은 ``80×80`` 격자를 기대할 수 있습니다. ``CRC-16`` 값의 일치는 강한 회귀 신호지만 16비트 충돌 가능성이 있으므로 격자 동일성의 수학적 증명은 아닙니다. 차등 테스트에서는 셀 전체 비교 또는 더 긴 해시를 함께 사용해야 합니다.
 
 이제 마지막 16장에서는 **``slam_core.h`` · ``slam_sim.py`` · ``viser_slam_demo.py``** 폐루프 실내 매핑 캡스톤을 하나로 묶고, **1권부터 5권까지(``hw-cpu/`` + ``hw-accel/`` + ``sw/`` + ``robotics/`` + ``slam/``) 전권 통합 검증 매트릭스**로 대장정을 마감합니다.

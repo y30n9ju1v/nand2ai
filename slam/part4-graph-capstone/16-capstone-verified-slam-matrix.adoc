@@ -131,7 +131,7 @@ NAND 게이트에서 자율 주행 로버와 2D 고정소수점 SLAM까지 다�
 | **1권 1부** CPU | ``RV32I``, ALU, VM, 컴파일러 | ``x0=0``, 비트 폭, 인코딩 왕복 | 디코딩 연습 문제, CIRCT/Verilator TCB
 | **2권 2부** GPU | SIMT 워프, 에지, TMDS · HDMI | 마스크 무간섭, ``de``-동기 배타 | 워프 연습 문제, FPGA PHY 범위 밖
 | **2권 3부** NPU | MAC, ``3×3`` 어레이, INT8 | 비트 폭·포화, 행동 순서 보존 | 시스톨릭 연습 문제, 모델 훈련 제외
-| **2권 4부** LLM | ``matmul``, Softmax, KV 캐시 | 오차 결합, 문자 안전성, 명세 | KV 연습 문제, 위치 인코딩·배치 제외
+| **별책 4부** LLM | ``matmul``, Softmax, KV 캐시 | 예산식 항등성, 조건부 마진 | ``bonus-transformer/`` 분리 (본편 SLAM 미사용)
 | **3권 1~2부** 커널 | CSR·트랩, 스케줄러, 힙, ``Region`` | 문맥 보존, 기아 없음, 무충돌 | 중첩 트랩, 동적 MMU · SMP 미지원
 | **3권 3~4부** 시스템 | GPU 큐, 더블 버퍼, NPU 취소 | ``front ≠ back``, 스왑·취소 격리 | DMA · 버스 경합 시뮬레이션 보완
 | **4권 1부** 주변장치 | PWM · E-stop, WDT, IMU, 엔코더 | MMIO 비겹침, ``estop ⇒ pwm=0`` | 순수 디지털 RTL 모델 기준

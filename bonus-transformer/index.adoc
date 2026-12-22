@@ -1,0 +1,67 @@
+= NAND에서 AI까지 별책: 미니 트랜스포머 추론 편
+NPU · GPU · KV 캐시로 어텐션 추론을 설계하는 선택 부록
+:doctype: book
+:encoding: utf-8
+:lang: ko
+:stem: latexmath
+:imagesdir: images
+:icons: font
+:toc: left
+:toclevels: 3
+:toc-title: 목차
+:sectnums:
+:sectnumlevels: 3
+:sectanchors:
+:sectlinks:
+:chapter-signifier!:
+:appendix-caption: 부록
+:figure-caption: 그림
+:table-caption: 표
+:listing-caption: 코드
+:example-caption: 예제
+:note-caption: 참고
+:tip-caption: 팁
+:important-caption: 중요
+:warning-caption: 주의
+:caution-caption: 경고
+:xrefstyle: short
+:source-highlighter: rouge
+
+// ============================================================================
+// 앞부분 (Front Matter)
+// ============================================================================
+
+include::00-preface.adoc[]
+
+// ============================================================================
+// 4부: 트랜스포머 추론 (별책 분리)
+// ============================================================================
+
+[[part-transformer]]
+= 4부: 트랜스포머 추론
+
+include::part4-transformer/00-preface.adoc[]
+
+include::part4-transformer/01-attention-as-matmul.adoc[]
+
+include::part4-transformer/02-softmax-approximation.adoc[]
+
+include::part4-transformer/03-multihead-and-layernorm.adoc[]
+
+include::part4-transformer/04-dynamic-sequence-length.adoc[]
+
+include::part4-transformer/05-kv-cache.adoc[]
+
+include::part4-transformer/06-error-propagation-deep.adoc[]
+
+include::part4-transformer/07-compiler-extension-attention.adoc[]
+
+include::part4-transformer/08-capstone-tiny-transformer.adoc[]
+
+include::part4-transformer/09-retrospective.adoc[]
+
+// ============================================================================
+// 부록 (Appendix)
+// ============================================================================
+
+include::appendix-transformer-exercises.adoc[]

@@ -156,7 +156,8 @@ end Nand2AI.Slam
 
 [source,c]
 ----
-/* examples/slam_core.h — 유계 2D 정수 ICP 발산 거부 루프 */
+/* 설계 스케치 — 유계 2D 정수 ICP 발산 거부 루프.
+   현재 examples/slam_core.h의 실행 코어에는 ICP가 포함되어 있지 않다. */
 #define MAX_ICP_ITERS    8
 #define MAX_ICP_DIST_MM  300
 #define MIN_ICP_INLIERS  12

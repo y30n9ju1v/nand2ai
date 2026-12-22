@@ -142,7 +142,7 @@ NAND 게이트 하나에서 이종 가속기 OS까지 두 권 전체가 무엇�
 | **1권 1부** (CPU) | 교육용 ``RV32I`` 17명령 부분집합 + ``custom-0``, ALU, VM·컴파일러 | ``x0=0``, 비트 폭·정렬, 인코딩 왕복 명세 | 표준 RV32I 전체가 아님, 일부 디코딩·표준 라이브러리 연습 문제, CIRCT/Verilator TCB
 | **2권 2부** (GPU/HDMI) | SIMT 레인·워프·공유 메모리, 에지 검출, TMDS | 마스크 무간섭, ``de``-동기 배타, TMDS 왕복 | 워프/타일 연습 문제, ``OSERDES``·``OBUFDS``·PLL PHY 범위 밖
 | **2권 3부** (NPU) | MAC, ``3×3`` 시스톨릭 어레이, 양자화, 마리오 | 비트 폭·포화 규칙, 행동 순서 보존 | 시스톨릭 귀납·``im2col`` 연습 문제, 모델 훈련은 책 밖
-| **2권 4부** (Transformer) | ``matmul`` 어텐션, Softmax/LayerNorm, KV 캐시 | ``project = matmulSpec``, 오차 결합, 문자 안전성 | 단조성·KV 보존 연습 문제, 위치 인코딩·배치 미포함
+| **별책 4부** (Transformer) | ``matmul`` 어텐션, Softmax/LayerNorm, KV 캐시 | ``project = matmulSpec``, 예산식 항등성, 조건부 마진 | ``bonus-transformer/`` 분리, 단조성·KV 보존 연습 문제
 | **3권 1부** (Trap/CSR) | ``M/U`` 모드, 최소 CSR, 타이머, ``ecall`` | 트랩 진입·복귀 시 ``x0=0`` 및 컨텍스트 보존 | 다중 중첩 트랩·실물 IRQ 지연 단순화 모델
 | **3권 2부** (Mini Kernel) | 라운드 로빈 스케줄러, 병합 힙, ``Region``·IPC | 큐 중복·기아 없음, 힙 무충돌·병합 보존 | 동적 MMU 페이지 테이블·SMP 미지원
 | **3권 3부** (Drivers) | GPU 제출 큐, HDMI 더블 버퍼, NPU 취소 | ``front ≠ back``, ``de`` 중 스왑 금지, 취소 누수 없음 | DMA 일관성·버스 경합 타이밍은 시뮬레이션 보완

@@ -145,7 +145,8 @@ end Nand2AI.Slam
 
 [source,c]
 ----
-/* examples/slam_core.h 발췌: 정수 모션 불확실성 전파 */
+/* 설계 스케치: 정수 모션 불확실성 전파.
+   현재 examples/slam_core.h에는 이 상태 구조와 함수가 포함되어 있지 않다. */
 #define SLAM_SIGMA_XY_CAP_MM     1000U
 #define SLAM_SIGMA_THETA_CAP_D10 450U
 
