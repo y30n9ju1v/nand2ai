@@ -46,7 +46,7 @@ include::part1-peripherals/02-pwm-generator-and-estop.adoc[]
 
 include::part1-peripherals/03-watchdog-and-sensor-io.adoc[]
 
-include::part1-peripherals/03b-sensor-noise-calibration-and-timestamps.adoc[]
+include::part1-peripherals/03b-sensor-noise-calibration-and-timestamps.adoc[leveloffset=+1]
 
 // ============================================================================
 // 2부: 실시간 제어와 Fail-safe 커널
@@ -57,11 +57,11 @@ include::part1-peripherals/03b-sensor-noise-calibration-and-timestamps.adoc[]
 
 include::part2-control/04-realtime-priority-scheduler.adoc[]
 
-include::part2-control/04b-fixed-priority-response-time.adoc[]
+include::part2-control/04b-fixed-priority-response-time.adoc[leveloffset=+1]
 
 include::part2-control/05-antiwindup-pid-controller.adoc[]
 
-include::part2-control/05b-pid-tuning-jitter-and-actuator-model.adoc[]
+include::part2-control/05b-pid-tuning-jitter-and-actuator-model.adoc[leveloffset=+1]
 
 include::part2-control/06-failsafe-state-machine.adoc[]
 
@@ -74,13 +74,13 @@ include::part2-control/06-failsafe-state-machine.adoc[]
 
 include::part3-perception/07-differential-drive-odometry.adoc[]
 
-include::part3-perception/07b-odometry-error-and-imu-fusion.adoc[]
+include::part3-perception/07b-odometry-error-and-imu-fusion.adoc[leveloffset=+1]
 
 include::part3-perception/08-gpu-vision-lane-obstacle.adoc[]
 
 include::part3-perception/09-npu-policy-control-margin.adoc[]
 
-include::part3-perception/09b-path-following-and-obstacle-avoidance.adoc[]
+include::part3-perception/09b-path-following-and-obstacle-avoidance.adoc[leveloffset=+1]
 
 // ============================================================================
 // 4부: SIL/HIL 시뮬레이션과 캡스톤
@@ -93,8 +93,8 @@ include::part4-capstone/10-hdmi-robot-hud.adoc[]
 
 include::part4-capstone/11-verilator-viser-sil.adoc[]
 
-include::part4-capstone/11b-fault-injection-and-hil.adoc[]
+include::part4-capstone/11b-fault-injection-and-hil.adoc[leveloffset=+1]
 
-include::part4-capstone/11c-blackbox-telemetry-and-crc.adoc[]
+include::part4-capstone/11c-blackbox-telemetry-and-crc.adoc[leveloffset=+1]
 
 include::part4-capstone/12-capstone-autonomous-rover.adoc[]

@@ -52,7 +52,7 @@ include::part1-cpu/04-machine-language.adoc[]
 
 include::part1-cpu/05-computer-architecture.adoc[]
 
-include::part1-cpu/05b-multicycle-rv32im-zicsr.adoc[]
+include::part1-cpu/05b-multicycle-rv32im-zicsr.adoc[leveloffset=+1]
 
 include::part1-cpu/06-assembler.adoc[]
 
@@ -66,11 +66,11 @@ include::part1-cpu/10-compiler-code-generation.adoc[]
 
 include::part1-cpu/11-operating-system.adoc[]
 
-include::part1-cpu/11b-hardware-pmp-mpu.adoc[]
+include::part1-cpu/11b-hardware-pmp-mpu.adoc[leveloffset=+1]
 
 include::part1-cpu/12-bringing-it-together.adoc[]
 
-include::part1-cpu/12b-verilator-hands-on.adoc[]
+include::part1-cpu/12b-verilator-hands-on.adoc[leveloffset=+1]
 
 include::part1-cpu/13-what-verification-bought-us.adoc[]
 

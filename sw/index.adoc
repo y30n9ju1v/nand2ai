@@ -46,7 +46,7 @@ include::part1-trap/02-privilege-modes-and-csr.adoc[]
 
 include::part1-trap/03-trap-entry-exit-and-timer.adoc[]
 
-include::part1-trap/03b-boot-sequence-and-first-user-task.adoc[]
+include::part1-trap/03b-boot-sequence-and-first-user-task.adoc[leveloffset=+1]
 
 // ============================================================================
 // 2부: 증명된 미니 커널
@@ -57,15 +57,15 @@ include::part1-trap/03b-boot-sequence-and-first-user-task.adoc[]
 
 include::part2-kernel/04-task-scheduler-and-fairness.adoc[]
 
-include::part2-kernel/04b-task-lifecycle-and-queue-invariants.adoc[]
+include::part2-kernel/04b-task-lifecycle-and-queue-invariants.adoc[leveloffset=+1]
 
 include::part2-kernel/05-coalescing-heap-allocator.adoc[]
 
 include::part2-kernel/06-memory-protection-and-ipc.adoc[]
 
-include::part2-kernel/06b-user-pointer-and-dma-validation.adoc[]
+include::part2-kernel/06b-user-pointer-and-dma-validation.adoc[leveloffset=+1]
 
-include::part2-kernel/06c-stack-guard-and-irq-latency.adoc[]
+include::part2-kernel/06c-stack-guard-and-irq-latency.adoc[leveloffset=+1]
 
 // ============================================================================
 // 3부: 이종 가속기 드라이버와 런타임
@@ -80,9 +80,9 @@ include::part3-drivers/08-hdmi-double-buffer-driver.adoc[]
 
 include::part3-drivers/09-npu-scheduler-and-cancellation.adoc[]
 
-include::part3-drivers/09b-common-async-accelerator-protocol.adoc[]
+include::part3-drivers/09b-common-async-accelerator-protocol.adoc[leveloffset=+1]
 
-include::part3-drivers/09c-accel-firmware-and-bringup.adoc[]
+include::part3-drivers/09c-accel-firmware-and-bringup.adoc[leveloffset=+1]
 
 // ============================================================================
 // 4부: 시스템 소프트웨어와 통합 데모
@@ -93,14 +93,14 @@ include::part3-drivers/09c-accel-firmware-and-bringup.adoc[]
 
 include::part4-sys/10-calling-convention-and-loader.adoc[]
 
-include::part4-sys/10b-binary-validation-and-toolchain.adoc[]
+include::part4-sys/10b-binary-validation-and-toolchain.adoc[leveloffset=+1]
 
-include::part4-sys/10c-ramdisk-and-initfs.adoc[]
+include::part4-sys/10c-ramdisk-and-initfs.adoc[leveloffset=+1]
 
 include::part4-sys/11-hdmi-console-and-shell.adoc[]
 
-include::part4-sys/11b-user-app-sdk-and-examples.adoc[]
+include::part4-sys/11b-user-app-sdk-and-examples.adoc[leveloffset=+1]
 
-include::part4-sys/11c-hdmi-tetris-game.adoc[]
+include::part4-sys/11c-hdmi-tetris-game.adoc[leveloffset=+1]
 
 include::part4-sys/12-capstone-heterogeneous-os.adoc[]
