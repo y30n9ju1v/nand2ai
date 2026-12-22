@@ -1,86 +1,81 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 350" font-family="KoPubWorldDotum, sans-serif">
   <defs>
-    <marker id="arr-dark" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
-    </marker>
-    <marker id="arr-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#be123c"/>
+    <marker id="arr-dark" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#334155"/>
     </marker>
   </defs>
 
-  <rect width="820" height="350" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
-  <text x="410" y="28" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0f172a">50 Hz 실시간 태스크 선점 타임라인과 응답시간(RTA) · WDT 마감선</text>
-  <text x="410" y="46" text-anchor="middle" font-size="9.6" fill="#475569">이상적 4단계 고정 우선순위(control &gt; sensor &gt; hud &gt; ai) · B = 0, jitter = 0 기준 최악 위상(t = 0 동시 릴리즈)</text>
+  <!-- Canvas -->
+  <rect width="820" height="350" rx="0" fill="#ffffff" stroke="#cbd5e1" stroke-width="0.75"/>
+
+  <!-- Header -->
+  <text x="24" y="25" font-size="13" font-weight="700" fill="#0f172a">50 Hz 실시간 태스크 선점 타임라인과 응답시간(RTA) · WDT 마감선</text>
+  <text x="796" y="24" text-anchor="end" font-size="8" font-family="D2Coding, monospace" letter-spacing="0.8" fill="#64748b">RTA TIMELINE</text>
+  <line x1="20" y1="36" x2="800" y2="36" stroke="#0f172a" stroke-width="1.2"/>
+
+  <!-- Subtitle -->
+  <text x="24" y="51" font-size="8.9" fill="#475569">이상적 4단계 고정 우선순위(control &gt; sensor &gt; hud &gt; ai) · B = 0, jitter = 0 기준 최악 위상(t = 0 동시 릴리즈)</text>
 
   <!-- Time grid: x = 135 + t * 6.2 (0..100 ms -> 135..755) -->
-  <!-- Grid background lines -->
-  <g stroke="#e2e8f0" stroke-width="1">
-    <line x1="135" y1="68" x2="135" y2="278"/>
-    <line x1="197" y1="68" x2="197" y2="278"/>
-    <line x1="259" y1="68" x2="259" y2="278"/>
-    <line x1="321" y1="68" x2="321" y2="278"/>
-    <line x1="383" y1="68" x2="383" y2="278"/>
-    <line x1="445" y1="68" x2="445" y2="278"/>
-    <line x1="507" y1="68" x2="507" y2="278"/>
-    <line x1="569" y1="68" x2="569" y2="278"/>
-    <line x1="631" y1="68" x2="631" y2="278"/>
-    <line x1="693" y1="68" x2="693" y2="278"/>
-    <line x1="755" y1="68" x2="755" y2="278"/>
+  <g stroke="#e2e8f0" stroke-width="0.75">
+    <line x1="135" y1="70" x2="135" y2="278"/>
+    <line x1="197" y1="70" x2="197" y2="278"/>
+    <line x1="259" y1="70" x2="259" y2="278"/>
+    <line x1="321" y1="70" x2="321" y2="278"/>
+    <line x1="383" y1="70" x2="383" y2="278"/>
+    <line x1="445" y1="70" x2="445" y2="278"/>
+    <line x1="507" y1="70" x2="507" y2="278"/>
+    <line x1="569" y1="70" x2="569" y2="278"/>
+    <line x1="631" y1="70" x2="631" y2="278"/>
+    <line x1="693" y1="70" x2="693" y2="278"/>
+    <line x1="755" y1="70" x2="755" y2="278"/>
   </g>
 
   <!-- 20ms period vertical dashed highlights -->
-  <g stroke="#94a3b8" stroke-width="1" stroke-dasharray="3 3">
-    <line x1="259" y1="68" x2="259" y2="278"/>
-    <line x1="383" y1="68" x2="383" y2="278"/>
-    <line x1="507" y1="68" x2="507" y2="278"/>
-    <line x1="631" y1="68" x2="631" y2="278"/>
-    <line x1="755" y1="68" x2="755" y2="278"/>
+  <g stroke="#94a3b8" stroke-width="0.9" stroke-dasharray="3 3">
+    <line x1="259" y1="70" x2="259" y2="278"/>
+    <line x1="383" y1="70" x2="383" y2="278"/>
+    <line x1="507" y1="70" x2="507" y2="278"/>
+    <line x1="631" y1="70" x2="631" y2="278"/>
+    <line x1="755" y1="70" x2="755" y2="278"/>
   </g>
 
-  <!-- Row baselines & labels -->
-  <!-- control (T=20, C=4, R=4) -->
-  <rect x="26" y="76" width="98" height="36" rx="5" fill="#e0f2fe" stroke="#0369a1" stroke-width="1.2"/>
-  <text x="75" y="92" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0c4a6e">control</text>
-  <text x="75" y="106" text-anchor="middle" font-size="8.4" font-family="D2Coding, monospace" fill="#075985">T=20 C=4 R=4</text>
-  <line x1="135" y1="112" x2="762" y2="112" stroke="#cbd5e1" stroke-width="1"/>
+  <!-- Row Headers & Baselines -->
+  <!-- control -->
+  <rect x="24" y="76" width="102" height="36" rx="0" fill="#f8fafc" stroke="#cbd5e1" stroke-width="0.9"/>
+  <rect x="24" y="76" width="3.5" height="36" fill="#1e3a5f"/>
+  <text x="76" y="92" text-anchor="middle" font-size="10.0" font-weight="700" fill="#0f172a">control</text>
+  <text x="76" y="106" text-anchor="middle" font-size="8.0" font-family="D2Coding, monospace" fill="#475569">T=20 C=4 R=4</text>
+  <line x1="135" y1="112" x2="762" y2="112" stroke="#cbd5e1" stroke-width="0.9"/>
 
-  <!-- sensor (T=20, C=3, R=7) -->
-  <rect x="26" y="128" width="98" height="36" rx="5" fill="#ccfbf1" stroke="#0f766e" stroke-width="1.2"/>
-  <text x="75" y="144" text-anchor="middle" font-size="10.5" font-weight="700" fill="#115e59">sensor</text>
-  <text x="75" y="158" text-anchor="middle" font-size="8.4" font-family="D2Coding, monospace" fill="#0f766e">T=20 C=3 R=7</text>
-  <line x1="135" y1="164" x2="762" y2="164" stroke="#cbd5e1" stroke-width="1"/>
+  <!-- sensor -->
+  <rect x="24" y="128" width="102" height="36" rx="0" fill="#f8fafc" stroke="#cbd5e1" stroke-width="0.9"/>
+  <rect x="24" y="128" width="3.5" height="36" fill="#0f766e"/>
+  <text x="76" y="144" text-anchor="middle" font-size="10.0" font-weight="700" fill="#0f172a">sensor</text>
+  <text x="76" y="158" text-anchor="middle" font-size="8.0" font-family="D2Coding, monospace" fill="#475569">T=20 C=3 R=7</text>
+  <line x1="135" y1="164" x2="762" y2="164" stroke="#cbd5e1" stroke-width="0.9"/>
 
-  <!-- hud (T=33, C=6, R=13) -->
-  <rect x="26" y="180" width="98" height="36" rx="5" fill="#fef3c7" stroke="#b45309" stroke-width="1.2"/>
-  <text x="75" y="196" text-anchor="middle" font-size="10.5" font-weight="700" fill="#78350f">hud</text>
-  <text x="75" y="210" text-anchor="middle" font-size="8.4" font-family="D2Coding, monospace" fill="#92400e">T=33 C=6 R=13</text>
-  <line x1="135" y1="216" x2="762" y2="216" stroke="#cbd5e1" stroke-width="1"/>
+  <!-- hud -->
+  <rect x="24" y="180" width="102" height="36" rx="0" fill="#f8fafc" stroke="#cbd5e1" stroke-width="0.9"/>
+  <rect x="24" y="180" width="3.5" height="36" fill="#475569"/>
+  <text x="76" y="196" text-anchor="middle" font-size="10.0" font-weight="700" fill="#0f172a">hud</text>
+  <text x="76" y="210" text-anchor="middle" font-size="8.0" font-family="D2Coding, monospace" fill="#475569">T=33 C=6 R=13</text>
+  <line x1="135" y1="216" x2="762" y2="216" stroke="#cbd5e1" stroke-width="0.9"/>
 
-  <!-- ai (T=100, C=40, R=93) -->
-  <rect x="26" y="232" width="98" height="36" rx="5" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.2"/>
-  <text x="75" y="248" text-anchor="middle" font-size="10.5" font-weight="700" fill="#4c1d95">ai (NPU)</text>
-  <text x="75" y="262" text-anchor="middle" font-size="8.4" font-family="D2Coding, monospace" fill="#6d28d9">T=100 C=40 R=93</text>
-  <line x1="135" y1="268" x2="762" y2="268" stroke="#cbd5e1" stroke-width="1"/>
+  <!-- ai (NPU) -->
+  <rect x="24" y="232" width="102" height="36" rx="0" fill="#f8fafc" stroke="#cbd5e1" stroke-width="0.9"/>
+  <rect x="24" y="232" width="3.5" height="36" fill="#94a3b8"/>
+  <text x="76" y="248" text-anchor="middle" font-size="10.0" font-weight="700" fill="#0f172a">ai (NPU)</text>
+  <text x="76" y="262" text-anchor="middle" font-size="8.0" font-family="D2Coding, monospace" fill="#475569">T=100 C=40 R=93</text>
+  <line x1="135" y1="268" x2="762" y2="268" stroke="#cbd5e1" stroke-width="0.9"/>
 
-  <!-- Execution schedule computed exactly for T={20,20,33,100}, C={4,3,6,40}:
-       control: [0,4], [20,24], [40,44], [60,64], [80,84]
-       sensor:  [4,7], [24,27], [44,47], [64,67], [84,87]
-       hud(r=0):[7,13] (6ms)
-       hud(r=33):[33,39] (6ms)
-       hud(r=66):[67,73] (6ms) -> note sensor finishes at 67
-       hud(r=99):[99,100] (continues past 100)
-       ai(r=0, C=40):
-         [13,20]=7, [27,33]=6 (sum 13), [39,40]=1 (sum 14),
-         [47,60]=13 (sum 27), [73,80]=7 (sum 34), [87,93]=6 (sum 40) -> finishes at t=93!
-  -->
-
-  <!-- control bars -->
-  <g fill="#0284c7" stroke="#0c4a6e" stroke-width="0.9">
-    <rect x="135.0" y="81" width="24.8" height="24" rx="3"/>
-    <rect x="259.0" y="81" width="24.8" height="24" rx="3"/>
-    <rect x="383.0" y="81" width="24.8" height="24" rx="3"/>
-    <rect x="507.0" y="81" width="24.8" height="24" rx="3"/>
-    <rect x="631.0" y="81" width="24.8" height="24" rx="3"/>
+  <!-- control bars (#1e3a5f navy) -->
+  <g fill="#1e3a5f" stroke="#0f172a" stroke-width="0.6">
+    <rect x="135.0" y="82" width="24.8" height="22" rx="0"/>
+    <rect x="259.0" y="82" width="24.8" height="22" rx="0"/>
+    <rect x="383.0" y="82" width="24.8" height="22" rx="0"/>
+    <rect x="507.0" y="82" width="24.8" height="22" rx="0"/>
+    <rect x="631.0" y="82" width="24.8" height="22" rx="0"/>
   </g>
   <g font-size="8" font-weight="700" fill="#ffffff" text-anchor="middle" font-family="D2Coding, monospace">
     <text x="147.4" y="96">4</text>
@@ -90,13 +85,13 @@
     <text x="643.4" y="96">4</text>
   </g>
 
-  <!-- sensor bars -->
-  <g fill="#0d9488" stroke="#115e59" stroke-width="0.9">
-    <rect x="159.8" y="133" width="18.6" height="24" rx="3"/>
-    <rect x="283.8" y="133" width="18.6" height="24" rx="3"/>
-    <rect x="407.8" y="133" width="18.6" height="24" rx="3"/>
-    <rect x="531.8" y="133" width="18.6" height="24" rx="3"/>
-    <rect x="655.8" y="133" width="18.6" height="24" rx="3"/>
+  <!-- sensor bars (#0f766e teal) -->
+  <g fill="#0f766e" stroke="#0f172a" stroke-width="0.6">
+    <rect x="159.8" y="134" width="18.6" height="22" rx="0"/>
+    <rect x="283.8" y="134" width="18.6" height="22" rx="0"/>
+    <rect x="407.8" y="134" width="18.6" height="22" rx="0"/>
+    <rect x="531.8" y="134" width="18.6" height="22" rx="0"/>
+    <rect x="655.8" y="134" width="18.6" height="22" rx="0"/>
   </g>
   <g font-size="8" font-weight="700" fill="#ffffff" text-anchor="middle" font-family="D2Coding, monospace">
     <text x="169.1" y="148">3</text>
@@ -106,50 +101,53 @@
     <text x="665.1" y="148">3</text>
   </g>
 
-  <!-- hud bars (r=0,33,66; partial at 99) -->
-  <g fill="#d97706" stroke="#78350f" stroke-width="0.9">
-    <rect x="178.4" y="185" width="37.2" height="24" rx="3"/>
-    <rect x="339.6" y="185" width="37.2" height="24" rx="3"/>
-    <rect x="550.4" y="185" width="37.2" height="24" rx="3"/>
-    <rect x="748.8" y="185" width="6.2" height="24" rx="2"/>
+  <!-- hud bars (#475569 slate) -->
+  <g fill="#475569" stroke="#1e293b" stroke-width="0.6">
+    <rect x="178.4" y="186" width="37.2" height="22" rx="0"/>
+    <rect x="339.6" y="186" width="37.2" height="22" rx="0"/>
+    <rect x="550.4" y="186" width="37.2" height="22" rx="0"/>
+    <rect x="748.8" y="186" width="6.2" height="22" rx="0"/>
   </g>
   <!-- hud waiting highlight at r=66..67 -->
-  <rect x="544.2" y="191" width="6.2" height="12" fill="#fde68a" stroke="#b45309" stroke-width="0.7" stroke-dasharray="2 1"/>
+  <rect x="544.2" y="191" width="6.2" height="12" rx="0" fill="#f1f5f9" stroke="#475569" stroke-width="0.7" stroke-dasharray="2 1"/>
   <g font-size="8" font-weight="700" fill="#ffffff" text-anchor="middle" font-family="D2Coding, monospace">
     <text x="197.0" y="200">6</text>
     <text x="358.2" y="200">6</text>
     <text x="569.0" y="200">6</text>
   </g>
 
-  <!-- ai bars (total 40ms across 6 slices, finishing at t=93) -->
-  <!-- waiting/preempted backdrop from 0..93 -->
-  <rect x="135.0" y="241" width="576.6" height="6" fill="#ddd6fe" rx="2"/>
-  <g fill="#7c3aed" stroke="#4c1d95" stroke-width="0.9">
-    <rect x="215.6" y="237" width="43.4" height="24" rx="3"/>
-    <rect x="302.4" y="237" width="37.2" height="24" rx="3"/>
-    <rect x="376.8" y="237" width="6.2" height="24" rx="2"/>
-    <rect x="426.4" y="237" width="80.6" height="24" rx="3"/>
-    <rect x="587.6" y="237" width="43.4" height="24" rx="3"/>
-    <rect x="674.4" y="237" width="37.2" height="24" rx="3"/>
+  <!-- ai preempted/waiting backdrop (0..93) -->
+  <rect x="135.0" y="246" width="576.6" height="6" rx="0" fill="#e2e8f0"/>
+  <!-- ai bars (#94a3b8 cool gray, high-contrast dark labels) -->
+  <g fill="#94a3b8" stroke="#475569" stroke-width="0.7">
+    <rect x="215.6" y="238" width="43.4" height="22" rx="0"/>
+    <rect x="302.4" y="238" width="37.2" height="22" rx="0"/>
+    <rect x="376.8" y="238" width="6.2" height="22" rx="0"/>
+    <rect x="426.4" y="238" width="80.6" height="22" rx="0"/>
+    <rect x="587.6" y="238" width="43.4" height="22" rx="0"/>
+    <rect x="674.4" y="238" width="37.2" height="22" rx="0"/>
   </g>
-  <g font-size="8" font-weight="700" fill="#ffffff" text-anchor="middle" font-family="D2Coding, monospace">
+  <g font-size="8" font-weight="700" fill="#0f172a" text-anchor="middle" font-family="D2Coding, monospace">
     <text x="237.3" y="252">7</text>
     <text x="321.0" y="252">6</text>
     <text x="466.7" y="252">13</text>
     <text x="609.3" y="252">7</text>
     <text x="693.0" y="252">6</text>
   </g>
-  <text x="379.9" y="232" text-anchor="middle" font-size="7.4" fill="#4c1d95" font-family="D2Coding, monospace">1</text>
+  <rect x="375.5" y="224" width="9" height="10.5" fill="#ffffff"/>
+  <text x="380.0" y="232" text-anchor="middle" font-size="7.4" font-weight="700" fill="#334155" font-family="D2Coding, monospace">1</text>
 
-  <!-- Completion & deadline marker for ai (R_ai = 93 <= D_ai = 100) -->
-  <line x1="711.6" y1="226" x2="711.6" y2="278" stroke="#047857" stroke-width="1.6"/>
-  <text x="711.6" y="222" text-anchor="middle" font-size="8.4" font-weight="700" fill="#047857">R_ai=93</text>
-  <line x1="755" y1="68" x2="755" y2="280" stroke="#be123c" stroke-width="1.8"/>
-  <text x="755" y="63" text-anchor="middle" font-size="8.6" font-weight="700" fill="#be123c">D_ai=100</text>
+  <!-- Completion & deadline marker for ai -->
+  <line x1="711.6" y1="226" x2="711.6" y2="278" stroke="#0f766e" stroke-width="1.4"/>
+  <rect x="687.0" y="213" width="49" height="12" fill="#ffffff"/>
+  <text x="711.6" y="222" text-anchor="middle" font-size="8.2" font-weight="700" font-family="D2Coding, monospace" fill="#0f766e">R_ai=93</text>
+
+  <line x1="755" y1="70" x2="755" y2="278" stroke="#991b1b" stroke-width="1.6"/>
+  <text x="755" y="64" text-anchor="middle" font-size="8.2" font-weight="700" font-family="D2Coding, monospace" fill="#991b1b">D_ai=100</text>
 
   <!-- Time axis labels (0..100 ms) -->
-  <line x1="135" y1="278" x2="770" y2="278" stroke="#334155" stroke-width="1.2" marker-end="url(#arr-dark)"/>
-  <g font-size="8.8" fill="#334155" text-anchor="middle" font-family="D2Coding, monospace">
+  <line x1="135" y1="278" x2="774" y2="278" stroke="#334155" stroke-width="1.1" marker-end="url(#arr-dark)"/>
+  <g font-size="8.4" fill="#334155" text-anchor="middle" font-family="D2Coding, monospace">
     <text x="135" y="292">0</text>
     <text x="197" y="292">10</text>
     <text x="259" y="292">20</text>
@@ -163,8 +161,8 @@
     <text x="755" y="292">100 ms</text>
   </g>
 
-  <!-- Footer legend / WDT deadline note -->
-  <rect x="44" y="304" width="732" height="34" rx="6" fill="#fff1f2" stroke="#fda4af" stroke-width="1"/>
-  <text x="60" y="325" font-size="9.4" font-weight="700" fill="#881337">선점 및 안전 여유:</text>
-  <text x="166" y="325" font-size="9.1" fill="#9f1239">CPU 이용률 U = 4/20 + 3/20 + 6/33 + 40/100 = 93.2% · ai 여유시간 7 ms · control WDT 만료 한계 = 10틱(200 ms) → ESTOP</text>
+  <!-- Footer bar -->
+  <rect x="24" y="304" width="772" height="32" rx="0" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="0.9"/>
+  <rect x="24" y="304" width="3.5" height="32" fill="#991b1b"/>
+  <text x="40" y="324" font-size="9.0" fill="#0f172a"><tspan font-weight="700" fill="#991b1b">선점 및 안전 여유:</tspan>  CPU 이용률 <tspan font-family="D2Coding, monospace">U = 4/20 + 3/20 + 6/33 + 40/100 = 93.2%</tspan> · ai 여유시간 7 ms · control WDT 만료 한계 = 10틱(200 ms) → <tspan font-family="D2Coding, monospace" font-weight="700" fill="#991b1b">ESTOP</tspan></text>
 </svg>

@@ -1,83 +1,106 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 300" font-family="KoPubWorldDotum, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 305" font-family="KoPubWorldDotum, sans-serif">
   <defs>
-    <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
+    <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#334155"/>
+    </marker>
+    <marker id="a2-navy" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#1e3a5f"/>
+    </marker>
+    <marker id="a2-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#0f766e"/>
     </marker>
   </defs>
 
-  <rect width="820" height="300" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
-  <text x="410" y="28" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0f172a">32비트 RISC-V(RV32I) 단일 사이클 CPU 데이터패스</text>
+  <!-- Canvas -->
+  <rect x="0.375" y="0.375" width="819.25" height="304.25" rx="0" fill="#ffffff" stroke="#cbd5e1" stroke-width="0.75"/>
 
-  <!-- Instruction side -->
-  <rect x="30" y="64" width="120" height="72" rx="8" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
-  <text x="90" y="92" text-anchor="middle" font-size="12" font-weight="700" fill="#78350f">명령어 메모리</text>
-  <text x="90" y="110" text-anchor="middle" font-size="10" fill="#92400e">32비트 명령어(.hex)</text>
-  <text x="90" y="124" text-anchor="middle" font-size="9.5" font-family="D2Coding, monospace" fill="#92400e">imem[pc &gt;&gt; 2]</text>
+  <!-- Header -->
+  <text x="24" y="25" font-size="13" font-weight="700" fill="#0f172a">32비트 RISC-V(RV32I) 단일 사이클 CPU 데이터패스</text>
+  <text x="796" y="24" text-anchor="end" font-family="D2Coding, monospace" font-size="8" fill="#64748b" letter-spacing="0.06em">DATAPATH · RV32I</text>
+  <line x1="24" y1="35" x2="796" y2="35" stroke="#0f172a" stroke-width="1.2"/>
 
-  <!-- CPU dashed frame -->
-  <rect x="190" y="50" width="420" height="215" rx="10" fill="#ffffff" stroke="#1e293b" stroke-width="1.6" stroke-dasharray="5 3"/>
-  <text x="208" y="70" font-size="11" font-weight="700" fill="#1e293b">CPU 코어 (Lean 4 명세 → SystemVerilog)</text>
+  <!-- Instruction Memory -->
+  <rect x="24" y="72" width="124" height="72" rx="0" fill="#f8fafc" stroke="#1e293b" stroke-width="1.1"/>
+  <rect x="24" y="72" width="3" height="72" fill="#1e3a5f"/>
+  <text x="87" y="96" text-anchor="middle" font-size="11" font-weight="700" fill="#0f172a">명령어 메모리</text>
+  <text x="87" y="114" text-anchor="middle" font-size="9.4" fill="#475569">32비트 명령어(.hex)</text>
+  <text x="87" y="130" text-anchor="middle" font-size="9" font-family="D2Coding, monospace" fill="#1e3a5f">imem[pc &gt;&gt; 2]</text>
+
+  <!-- CPU Core dashed frame -->
+  <rect x="184" y="50" width="424" height="206" rx="0" fill="#f8fafc" stroke="#475569" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="196" y="66" font-size="9.8" font-weight="700" fill="#1e293b">CPU 코어 (Lean 4 명세 → SystemVerilog)</text>
 
   <!-- PC -->
-  <rect x="212" y="164" width="102" height="58" rx="6" fill="#e0f2fe" stroke="#0369a1" stroke-width="1.4"/>
-  <text x="263" y="188" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0c4a6e">PC (32비트)</text>
-  <text x="263" y="206" text-anchor="middle" font-size="9.5" fill="#075985">pc+4 / branch</text>
+  <rect x="202" y="170" width="106" height="58" rx="0" fill="#ffffff" stroke="#1e293b" stroke-width="1.1"/>
+  <rect x="202" y="170" width="3" height="58" fill="#1e3a5f"/>
+  <text x="256" y="194" text-anchor="middle" font-size="10.8" font-weight="700" fill="#0f172a">PC (32비트)</text>
+  <text x="256" y="212" text-anchor="middle" font-size="9" font-family="D2Coding, monospace" fill="#475569">pc+4 / branch</text>
 
   <!-- Decoder -->
-  <rect x="212" y="84" width="120" height="56" rx="6" fill="#f1f5f9" stroke="#334155" stroke-width="1.4"/>
-  <text x="272" y="106" text-anchor="middle" font-size="11.2" font-weight="700" fill="#0f172a">RV32I 디코더</text>
-  <text x="272" y="124" text-anchor="middle" font-size="9.2" fill="#475569">R/I/S/B/U/J · custom-0</text>
+  <rect x="202" y="90" width="124" height="56" rx="0" fill="#ffffff" stroke="#1e293b" stroke-width="1.1"/>
+  <rect x="202" y="90" width="3" height="56" fill="#334155"/>
+  <text x="265" y="113" text-anchor="middle" font-size="10.6" font-weight="700" fill="#0f172a">RV32I 디코더</text>
+  <text x="265" y="130" text-anchor="middle" font-size="8.7" font-family="D2Coding, monospace" fill="#475569">R/I/S/B/U/J · custom-0</text>
 
-  <!-- Registers -->
-  <rect x="364" y="84" width="106" height="68" rx="6" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.4"/>
-  <text x="417" y="106" text-anchor="middle" font-size="11.2" font-weight="700" fill="#4c1d95">레지스터 파일</text>
-  <text x="417" y="124" text-anchor="middle" font-size="9.6" font-family="D2Coding, monospace" fill="#5b21b6">x0..x31 (32b)</text>
-  <text x="417" y="140" text-anchor="middle" font-size="9.2" fill="#6d28d9">x0 == 0 불변식</text>
+  <!-- Register File -->
+  <rect x="356" y="90" width="110" height="66" rx="0" fill="#ffffff" stroke="#1e293b" stroke-width="1.1"/>
+  <rect x="356" y="90" width="3" height="66" fill="#1e3a5f"/>
+  <text x="412" y="111" text-anchor="middle" font-size="10.6" font-weight="700" fill="#0f172a">레지스터 파일</text>
+  <text x="412" y="128" text-anchor="middle" font-size="9.1" font-family="D2Coding, monospace" fill="#1e3a5f">x0..x31 (32b)</text>
+  <text x="412" y="144" text-anchor="middle" font-size="8.8" fill="#475569">x0 == 0 불변식</text>
 
   <!-- ALU -->
-  <rect x="492" y="114" width="96" height="82" rx="6" fill="#ccfbf1" stroke="#0f766e" stroke-width="1.5"/>
-  <text x="540" y="146" text-anchor="middle" font-size="12" font-weight="700" fill="#115e59">ALU (32b)</text>
-  <text x="540" y="164" text-anchor="middle" font-size="9.4" fill="#134e4a">ADD/SUB/SLT/SLL</text>
-  <text x="540" y="180" text-anchor="middle" font-size="9.2" font-family="D2Coding, monospace" fill="#0f766e">zero / lt 플래그</text>
+  <rect x="494" y="114" width="98" height="80" rx="0" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
+  <rect x="494" y="114" width="3" height="80" fill="#0f766e"/>
+  <text x="544" y="144" text-anchor="middle" font-size="11.2" font-weight="700" fill="#0f172a">ALU (32b)</text>
+  <text x="544" y="162" text-anchor="middle" font-size="8.6" font-family="D2Coding, monospace" fill="#475569">ADD/SUB/SLT/SLL</text>
+  <text x="544" y="178" text-anchor="middle" font-size="8.6" font-family="D2Coding, monospace" fill="#0f766e">zero / lt 플래그</text>
 
-  <!-- Jump logic -->
-  <rect x="364" y="182" width="106" height="44" rx="6" fill="#f1f5f9" stroke="#64748b" stroke-width="1.2"/>
-  <text x="417" y="201" text-anchor="middle" font-size="10.2" font-weight="700" fill="#334155">분기 · 즉치수</text>
-  <text x="417" y="216" text-anchor="middle" font-size="9.2" fill="#475569">BEQ/BNE/JAL/R</text>
+  <!-- Branch / Immediate logic -->
+  <rect x="356" y="180" width="110" height="48" rx="0" fill="#f1f5f9" stroke="#475569" stroke-width="1"/>
+  <text x="411" y="200" text-anchor="middle" font-size="10" font-weight="700" fill="#1e293b">분기 · 즉치수</text>
+  <text x="411" y="216" text-anchor="middle" font-size="8.6" font-family="D2Coding, monospace" fill="#475569">BEQ/BNE/JAL/R</text>
 
-  <!-- Data Memory & I/O -->
-  <rect x="650" y="64" width="140" height="106" rx="8" fill="#fef3c7" stroke="#b45309" stroke-width="1.5"/>
-  <text x="720" y="92" text-anchor="middle" font-size="12" font-weight="700" fill="#78350f">데이터 메모리</text>
-  <text x="720" y="112" text-anchor="middle" font-size="9.8" fill="#92400e">바이트 주소 · 4B 정렬</text>
-  <text x="720" y="130" text-anchor="middle" font-size="9.5" font-family="D2Coding, monospace" fill="#92400e">LW / SW (32b)</text>
-  <text x="720" y="148" text-anchor="middle" font-size="9.2" font-family="D2Coding, monospace" fill="#b45309">memAddr % 4 == 0</text>
+  <!-- Data Memory -->
+  <rect x="648" y="60" width="148" height="106" rx="0" fill="#f8fafc" stroke="#1e293b" stroke-width="1.1"/>
+  <rect x="648" y="60" width="3" height="106" fill="#1e3a5f"/>
+  <text x="723" y="87" text-anchor="middle" font-size="11" font-weight="700" fill="#0f172a">데이터 메모리</text>
+  <text x="723" y="106" text-anchor="middle" font-size="9.3" fill="#475569">바이트 주소 · 4B 정렬</text>
+  <text x="723" y="124" text-anchor="middle" font-size="9.2" font-family="D2Coding, monospace" fill="#1e3a5f">LW / SW (32b)</text>
+  <text x="723" y="142" text-anchor="middle" font-size="8.7" font-family="D2Coding, monospace" fill="#64748b">memAddr % 4 == 0</text>
 
-  <rect x="650" y="188" width="140" height="68" rx="8" fill="#ecfdf5" stroke="#047857" stroke-width="1.4"/>
-  <text x="720" y="214" text-anchor="middle" font-size="11.5" font-weight="700" fill="#065f46">MMIO · 코프로세서</text>
-  <text x="720" y="232" text-anchor="middle" font-size="9.6" fill="#047857">화면 버퍼 · 키보드</text>
-  <text x="720" y="246" text-anchor="middle" font-size="9.0" font-family="D2Coding, monospace" fill="#059669">custom-0 / NPU MMIO</text>
+  <!-- MMIO / Coprocessor -->
+  <rect x="648" y="184" width="148" height="72" rx="0" fill="#f8fafc" stroke="#1e293b" stroke-width="1.1"/>
+  <rect x="648" y="184" width="3" height="72" fill="#0f766e"/>
+  <text x="723" y="210" text-anchor="middle" font-size="10.8" font-weight="700" fill="#0f172a">MMIO · 코프로세서</text>
+  <text x="723" y="228" text-anchor="middle" font-size="9.2" fill="#475569">화면 버퍼 · 키보드</text>
+  <text x="723" y="244" text-anchor="middle" font-size="8.6" font-family="D2Coding, monospace" fill="#0f766e">custom-0 / NPU MMIO</text>
 
-  <!-- Wires -->
-  <line x1="150" y1="100" x2="210" y2="100" stroke="#334155" stroke-width="1.6" marker-end="url(#a2)"/>
-  <text x="170" y="93" text-anchor="middle" font-size="9" fill="#475569">instr</text>
+  <!-- Wires (orthogonal) -->
+  <line x1="148" y1="112" x2="200" y2="112" stroke="#334155" stroke-width="1.2" marker-end="url(#a2)"/>
+  <text x="174" y="106" text-anchor="middle" font-family="D2Coding, monospace" font-size="8.5" fill="#475569">instr</text>
 
-  <polyline points="212,193 90,193 90,138" fill="none" stroke="#0369a1" stroke-width="1.5" marker-end="url(#a2)"/>
-  <text x="145" y="187" text-anchor="middle" font-size="9" fill="#0369a1">pc 주소</text>
+  <polyline points="202,199 86,199 86,146" fill="none" stroke="#1e3a5f" stroke-width="1.2" marker-end="url(#a2-navy)"/>
+  <text x="142" y="193" text-anchor="middle" font-size="8.8" fill="#1e3a5f"><tspan font-family="D2Coding, monospace">pc</tspan> 주소</text>
 
-  <line x1="332" y1="112" x2="362" y2="112" stroke="#334155" stroke-width="1.4" marker-end="url(#a2)"/>
-  <line x1="470" y1="132" x2="490" y2="132" stroke="#334155" stroke-width="1.4" marker-end="url(#a2)"/>
-  <polyline points="540,196 540,204 472,204" fill="none" stroke="#0f766e" stroke-width="1.4" marker-end="url(#a2)"/>
-  <line x1="364" y1="204" x2="316" y2="204" stroke="#334155" stroke-width="1.4" marker-end="url(#a2)"/>
+  <line x1="326" y1="118" x2="354" y2="118" stroke="#334155" stroke-width="1.15" marker-end="url(#a2)"/>
+  <line x1="466" y1="134" x2="492" y2="134" stroke="#334155" stroke-width="1.15" marker-end="url(#a2)"/>
+
+  <polyline points="543,194 543,204 468,204" fill="none" stroke="#0f766e" stroke-width="1.15" marker-end="url(#a2-teal)"/>
+  <line x1="356" y1="204" x2="310" y2="204" stroke="#334155" stroke-width="1.15" marker-end="url(#a2)"/>
 
   <!-- Writeback -->
-  <polyline points="540,114 540,76 417,76 417,82" fill="none" stroke="#6d28d9" stroke-width="1.3" marker-end="url(#a2)"/>
-  <text x="478" y="72" text-anchor="middle" font-size="8.8" fill="#6d28d9">ALU 결과 writeback</text>
+  <polyline points="543,114 543,76 411,76 411,88" fill="none" stroke="#1e3a5f" stroke-width="1.15" marker-end="url(#a2-navy)"/>
+  <text x="480" y="72" text-anchor="middle" font-size="8.4" fill="#1e3a5f">ALU 결과 writeback</text>
 
-  <!-- RAM / IO bus -->
-  <line x1="588" y1="140" x2="648" y2="140" stroke="#b45309" stroke-width="1.6" marker-end="url(#a2)"/>
-  <line x1="648" y1="106" x2="588" y2="106" stroke="#b45309" stroke-width="1.4" stroke-dasharray="3 2" marker-end="url(#a2)"/>
-  <line x1="628" y1="140" x2="628" y2="222" stroke="#047857" stroke-width="1.4"/>
-  <line x1="628" y1="222" x2="648" y2="222" stroke="#047857" stroke-width="1.4" marker-end="url(#a2)"/>
+  <!-- Data Memory / MMIO bus -->
+  <line x1="648" y1="124" x2="594" y2="124" stroke="#1e3a5f" stroke-width="1.1" stroke-dasharray="3 2" marker-end="url(#a2-navy)"/>
+  <line x1="592" y1="148" x2="646" y2="148" stroke="#1e3a5f" stroke-width="1.25" marker-end="url(#a2-navy)"/>
+  <circle cx="626" cy="148" r="2.2" fill="#0f766e"/>
+  <polyline points="626,148 626,220 646,220" fill="none" stroke="#0f766e" stroke-width="1.15" marker-end="url(#a2-teal)"/>
 
-  <text x="410" y="286" text-anchor="middle" font-size="9.8" fill="#64748b">Lean 4 명세의 한 스텝(step)과 방출된 SystemVerilog 시뮬레이션 결과를 번역 검증으로 교차 확인</text>
+  <!-- Bottom note band -->
+  <rect x="24" y="270" width="772" height="23" rx="0" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="0.75"/>
+  <rect x="24" y="270" width="3" height="23" fill="#0f172a"/>
+  <text x="410" y="285" text-anchor="middle" font-size="9.3" fill="#0f172a">Lean 4 명세의 한 스텝(step)과 방출된 SystemVerilog 시뮬레이션 결과를 번역 검증으로 교차 확인</text>
 </svg>

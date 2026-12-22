@@ -1,64 +1,79 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 315" font-family="KoPubWorldDotum, sans-serif">
   <defs>
-    <marker id="apmp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
+    <marker id="apmp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#334155"/>
     </marker>
-    <marker id="apmp-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#047857"/>
+    <marker id="apmp-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#0f766e"/>
     </marker>
-    <marker id="apmp-err" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b91c1c"/>
+    <marker id="apmp-err" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#991b1b"/>
     </marker>
   </defs>
 
-  <rect width="820" height="315" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
-  <text x="410" y="28" text-anchor="middle" font-size="14.5" font-weight="700" fill="#0f172a">RV32I 코어와 메모리 버스 사이의 경량 PMP/MPU (8슬롯 병렬 비교기)</text>
+  <!-- Canvas -->
+  <rect x="0.375" y="0.375" width="819.25" height="314.25" rx="0" fill="#ffffff" stroke="#cbd5e1" stroke-width="0.75"/>
+
+  <!-- Header -->
+  <text x="24" y="25" font-size="13" font-weight="700" fill="#0f172a">RV32I 코어와 메모리 버스 사이의 경량 PMP/MPU (8슬롯 병렬 비교기)</text>
+  <text x="796" y="24" text-anchor="end" font-family="D2Coding, monospace" font-size="8" fill="#64748b" letter-spacing="0.06em">MEMORY PROTECTION</text>
+  <line x1="24" y1="35" x2="796" y2="35" stroke="#0f172a" stroke-width="1.2"/>
 
   <!-- CPU Core -->
-  <rect x="34" y="88" width="142" height="106" rx="8" fill="#e0f2fe" stroke="#0369a1" stroke-width="1.5"/>
-  <text x="105" y="114" text-anchor="middle" font-size="12" font-weight="700" fill="#0c4a6e">RV32I 코어</text>
-  <text x="105" y="136" text-anchor="middle" font-size="9.5" fill="#075985">addr [31:0]</text>
-  <text x="105" y="152" text-anchor="middle" font-size="9.5" fill="#075985">kind ∈ {R, W, X}</text>
-  <text x="105" y="168" text-anchor="middle" font-size="9.5" fill="#075985">priv ∈ {M, U}</text>
+  <rect x="28" y="92" width="142" height="106" rx="0" fill="#ffffff" stroke="#1e293b" stroke-width="1.15"/>
+  <rect x="28" y="92" width="3" height="106" fill="#1e3a5f"/>
+  <text x="100" y="118" text-anchor="middle" font-size="11.2" font-weight="700" fill="#0f172a">RV32I 코어</text>
+  <line x1="42" y1="126" x2="158" y2="126" stroke="#e2e8f0" stroke-width="0.8"/>
+  <text x="100" y="143" text-anchor="middle" font-family="D2Coding, monospace" font-size="9.2" fill="#334155">addr [31:0]</text>
+  <text x="100" y="160" text-anchor="middle" font-family="D2Coding, monospace" font-size="9.2" fill="#334155">kind ∈ {R, W, X}</text>
+  <text x="100" y="177" text-anchor="middle" font-family="D2Coding, monospace" font-size="9.2" fill="#334155">priv ∈ {M, U}</text>
 
   <!-- Arrow CPU -> PMP -->
-  <line x1="176" y1="141" x2="218" y2="141" stroke="#334155" stroke-width="1.5" marker-end="url(#apmp)"/>
+  <line x1="170" y1="145" x2="212" y2="145" stroke="#334155" stroke-width="1.25" marker-end="url(#apmp)"/>
 
   <!-- PMP Block -->
-  <rect x="220" y="54" width="330" height="176" rx="10" fill="#ffffff" stroke="#1e293b" stroke-width="1.6"/>
-  <text x="385" y="76" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0f172a">경량 PMP/MPU 검사기 (TLB · 페이지 테이블 없음)</text>
+  <rect x="214" y="54" width="338" height="184" rx="0" fill="#f8fafc" stroke="#1e293b" stroke-width="1.2"/>
+  <text x="383" y="75" text-anchor="middle" font-size="10.8" font-weight="700" fill="#0f172a">경량 PMP/MPU 검사기 (TLB · 페이지 테이블 없음)</text>
+  <line x1="230" y1="82" x2="536" y2="82" stroke="#cbd5e1" stroke-width="0.75"/>
 
   <!-- Slot boxes -->
-  <rect x="240" y="88" width="290" height="24" rx="4" fill="#fef3c7" stroke="#b45309" stroke-width="1.2"/>
-  <text x="385" y="104" text-anchor="middle" font-size="9.2" font-family="D2Coding, monospace" fill="#78350f">slot 0: [base, limit)  R W X  EN  L(lock)</text>
+  <rect x="232" y="92" width="302" height="24" rx="0" fill="#ffffff" stroke="#1e293b" stroke-width="1"/>
+  <rect x="232" y="92" width="3" height="24" fill="#1e3a5f"/>
+  <text x="384" y="108" text-anchor="middle" font-size="9.1" font-family="D2Coding, monospace" fill="#0f172a">slot 0: [base, limit)  R W X  EN  L(lock)</text>
 
-  <rect x="240" y="118" width="290" height="24" rx="4" fill="#fef3c7" stroke="#b45309" stroke-width="1.2"/>
-  <text x="385" y="134" text-anchor="middle" font-size="9.2" font-family="D2Coding, monospace" fill="#78350f">slot 1: [base, limit)  R W X  EN  L(lock)</text>
+  <rect x="232" y="122" width="302" height="24" rx="0" fill="#ffffff" stroke="#1e293b" stroke-width="1"/>
+  <rect x="232" y="122" width="3" height="24" fill="#1e3a5f"/>
+  <text x="384" y="138" text-anchor="middle" font-size="9.1" font-family="D2Coding, monospace" fill="#0f172a">slot 1: [base, limit)  R W X  EN  L(lock)</text>
 
-  <text x="385" y="158" text-anchor="middle" font-size="10" fill="#475569">⋮   (우선순위: 낮은 번호 슬롯 우선)</text>
+  <text x="383" y="162" text-anchor="middle" font-size="9.5" fill="#475569">⋮   (우선순위: 낮은 번호 슬롯 우선)</text>
 
-  <rect x="240" y="168" width="290" height="24" rx="4" fill="#f1f5f9" stroke="#64748b" stroke-width="1.2"/>
-  <text x="385" y="184" text-anchor="middle" font-size="9.2" font-family="D2Coding, monospace" fill="#334155">slot 7: [base, limit)  R W X  EN  L(lock)</text>
+  <rect x="232" y="172" width="302" height="24" rx="0" fill="#f1f5f9" stroke="#64748b" stroke-width="1"/>
+  <rect x="232" y="172" width="3" height="24" fill="#64748b"/>
+  <text x="384" y="188" text-anchor="middle" font-size="9.1" font-family="D2Coding, monospace" fill="#334155">slot 7: [base, limit)  R W X  EN  L(lock)</text>
 
-  <text x="385" y="214" text-anchor="middle" font-size="9.3" font-weight="700" fill="#334155">U-mode 기본 거부(Default Deny) · M-mode L=1 강제</text>
+  <line x1="232" y1="205" x2="534" y2="205" stroke="#cbd5e1" stroke-width="0.75"/>
+  <text x="383" y="222" text-anchor="middle" font-size="9.1" font-weight="700" fill="#1e293b">U-mode 기본 거부(Default Deny) · M-mode <tspan font-family="D2Coding, monospace">L=1</tspan> 강제</text>
 
   <!-- Allow path -->
-  <line x1="550" y1="122" x2="608" y2="122" stroke="#047857" stroke-width="1.6" marker-end="url(#apmp-ok)"/>
-  <text x="579" y="114" text-anchor="middle" font-size="9" font-weight="700" fill="#047857">ALLOW</text>
-  <rect x="610" y="84" width="176" height="76" rx="8" fill="#ecfdf5" stroke="#047857" stroke-width="1.5"/>
-  <text x="698" y="110" text-anchor="middle" font-size="11.5" font-weight="700" fill="#065f46">메모리 · MMIO 버스</text>
-  <text x="698" y="129" text-anchor="middle" font-size="9.3" fill="#047857">RAM · 프레임버퍼 · GPU</text>
-  <text x="698" y="144" text-anchor="middle" font-size="9.3" fill="#047857">NPU · PWM · LiDAR</text>
+  <line x1="552" y1="120" x2="612" y2="120" stroke="#0f766e" stroke-width="1.3" marker-end="url(#apmp-ok)"/>
+  <text x="582" y="113" text-anchor="middle" font-family="D2Coding, monospace" font-size="8.6" font-weight="700" fill="#0f766e">ALLOW</text>
+  <rect x="614" y="82" width="178" height="76" rx="0" fill="#ffffff" stroke="#0f766e" stroke-width="1.15"/>
+  <rect x="614" y="82" width="3" height="76" fill="#0f766e"/>
+  <text x="704" y="108" text-anchor="middle" font-size="10.8" font-weight="700" fill="#0f172a">메모리 · MMIO 버스</text>
+  <text x="704" y="128" text-anchor="middle" font-size="9.2" fill="#475569">RAM · 프레임버퍼 · GPU</text>
+  <text x="704" y="144" text-anchor="middle" font-size="9.2" fill="#475569">NPU · PWM · LiDAR</text>
 
   <!-- Trap path -->
-  <path d="M 550 176 L 584 176 L 584 214 L 608 214" fill="none" stroke="#b91c1c" stroke-width="1.6" marker-end="url(#apmp-err)"/>
-  <text x="579" y="169" text-anchor="middle" font-size="9" font-weight="700" fill="#b91c1c">DENY</text>
-  <rect x="610" y="182" width="176" height="64" rx="8" fill="#fef2f2" stroke="#b91c1c" stroke-width="1.5"/>
-  <text x="698" y="206" text-anchor="middle" font-size="11" font-weight="700" fill="#991b1b">접근 위반 트랩</text>
-  <text x="698" y="224" text-anchor="middle" font-size="9.2" font-family="D2Coding, monospace" fill="#b91c1c">mcause = 1(X) / 5(R) / 7(W)</text>
-  <text x="698" y="238" text-anchor="middle" font-size="8.8" fill="#7f1d1d">버스 쓰기 차단 (we = 0)</text>
+  <path d="M 552 174 L 584 174 L 584 212 L 612 212" fill="none" stroke="#991b1b" stroke-width="1.3" marker-end="url(#apmp-err)"/>
+  <text x="582" y="167" text-anchor="middle" font-family="D2Coding, monospace" font-size="8.6" font-weight="700" fill="#991b1b">DENY</text>
+  <rect x="614" y="178" width="178" height="66" rx="0" fill="#fef2f2" stroke="#991b1b" stroke-width="1.15"/>
+  <rect x="614" y="178" width="3" height="66" fill="#991b1b"/>
+  <text x="704" y="202" text-anchor="middle" font-size="10.6" font-weight="700" fill="#991b1b">접근 위반 트랩</text>
+  <text x="704" y="220" text-anchor="middle" font-size="8.9" font-family="D2Coding, monospace" fill="#991b1b">mcause = 1(X) / 5(R) / 7(W)</text>
+  <text x="704" y="235" text-anchor="middle" font-size="8.6" fill="#7f1d1d">버스 쓰기 차단 (<tspan font-family="D2Coding, monospace">we = 0</tspan>)</text>
 
-  <!-- Bottom note -->
-  <rect x="34" y="260" width="752" height="36" rx="7" fill="#0f172a"/>
-  <text x="410" y="282" text-anchor="middle" font-size="9.8" font-weight="700" fill="#f8fafc">제3권(sw/) 6장 Region [base, limit) + RWX 계약의 실제 하드웨어 근거 — 조합 논리 1사이클 판정 (지터 0)</text>
+  <!-- Bottom note band -->
+  <rect x="28" y="264" width="764" height="32" rx="0" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="0.75"/>
+  <rect x="28" y="264" width="3" height="32" fill="#0f172a"/>
+  <text x="410" y="284" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">제3권(<tspan font-family="D2Coding, monospace">sw/</tspan>) 6장 Region <tspan font-family="D2Coding, monospace">[base, limit) + RWX</tspan> 계약의 실제 하드웨어 근거 — 조합 논리 1사이클 판정 (지터 0)</text>
 </svg>
